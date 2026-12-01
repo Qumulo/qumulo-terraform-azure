@@ -507,6 +507,27 @@ variable "node_replacement_when_changed" {
   nullable    = true
 }
 
+variable "ns_allow_cidrs" {
+  description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag."
+  type        = list(string)
+  default     = null
+  nullable    = true
+}
+
+variable "ns_provision" {
+  description = "OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate <resource_group_name>-search resource group. Requires qumulo provider 1.4.26 or later."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ns_vm_type" {
+  description = "OPTIONAL: Azure VM size for the NeuralSearch appliance. Null keeps the provider default, Standard_D16as_v5."
+  type        = string
+  default     = null
+  nullable    = true
+}
+
 variable "nsg_allow_ingress_icmp" {
   description = "OPTIONAL: Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics."
   type        = bool
