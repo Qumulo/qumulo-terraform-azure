@@ -387,26 +387,133 @@ Contributor and Network Contributor grants the provider would otherwise assign
 
 ## Step 7: Role assignments
 
-Portal, at each scope: **Access control (IAM) → Add → Add role assignment**;
-pick the role, then **Members → Managed identity** (for the identities) or
-**User/Group/Service principal** (for the deployer).
+The assignments are grouped by scope, because in the Portal you open each scope
+once and add all of its assignments there.
 
-| Principal | Role | Scope | Why |
-|---|---|---|---|
-| deployer | Qumulo CNQ Deployer | deployment resource group | everything in step 3 |
-| deployer | Qumulo CNQ Deployer Subscription | subscription | everything in step 4 |
-| deployer | Qumulo CNQ Deployer Network | virtual network | subnet read/join, DNS links, IP availability |
-| node identity | Qumulo CNQ Cluster Node | deployment resource group | floating-IP management |
-| node identity | Qumulo CNQ Subnet Join | virtual network | floating IPs join the subnet |
-| node identity | Key Vault Secrets User (built-in) | deployment resource group | Qumulo Core reads the SAS definitions the provider stored in the vault |
-| node identity | Storage Blob Data Reader (built-in) | deployment resource group | reads deployment assets from blob storage |
-| provisioner identity | App Configuration Data Owner (built-in) | deployment resource group | writes provisioning status keys the provider and operators poll |
-| provisioner identity | Reader (built-in) | deployment resource group | resolves the resources it reports against |
-| provisioner identity | Key Vault Secrets User (built-in) | deployment resource group | matches the grant the provider makes for its own provisioner identities |
+At each scope: **Access control (IAM) → Add → Add role assignment**. Pick the
+role, then choose members:
+- for the node and provisioner identities: **Members → Managed identity**
+- for the deployer: **User, group, or service principal**, or **Managed
+  identity** if the deployer is the `<resource-group>-deployer` identity
+
+Each assignment is one role to one member, so a scope with several rows means
+repeating Add role assignment once per row.
+
+### At the deployment resource group (7 assignments)
+
+| Role | Assign to | Why |
+|---|---|---|
+| Qumulo CNQ Deployer | deployer | everything in step 3. **Set the "What user can do" condition; see [below](#the-what-user-can-do-condition-on-the-qumulo-cnq-deployer-assignment).** |
+| Qumulo CNQ Cluster Node | node identity | floating-IP management |
+| Key Vault Secrets User (built-in) | node identity | Qumulo Core reads the SAS definitions the provider stored in the vault |
+| Storage Blob Data Reader (built-in) | node identity | reads deployment assets from blob storage. With `persistent_storage_resource_group`, assign it on that resource group instead (see [Optional grants](#optional-grants)). |
+| App Configuration Data Owner (built-in) | provisioner identity | writes the provisioning status keys that the provider and operators poll |
+| Reader (built-in) | provisioner identity | resolves the resources it reports against |
+| Key Vault Secrets User (built-in) | provisioner identity | matches the grant the provider makes for its own provisioner identities |
 
 The built-in grants use resource-group scope because the vault, storage
 accounts, and App Configuration store do not exist until the first deploy, so
 they cannot be granted per-resource in advance.
+
+### At the cluster's virtual network (2 assignments)
+
+| Role | Assign to | Why |
+|---|---|---|
+| Qumulo CNQ Deployer Network | deployer | subnet read/join, DNS links, IP availability |
+| Qumulo CNQ Subnet Join | node identity | floating IPs join the subnet |
+
+### At the subscription (1 assignment)
+
+| Role | Assign to | Why |
+|---|---|---|
+| Qumulo CNQ Deployer Subscription | deployer | everything in step 4 |
+
+Some configurations add assignments at other scopes: a persistent-storage
+resource group, a customer Key Vault, private DNS zones, an image gallery, or
+the state storage account. Those are listed under
+[Optional grants](#optional-grants), each with the scope it goes on.
+
+### The "What user can do" condition on the Qumulo CNQ Deployer assignment
+
+When you assign **Qumulo CNQ Deployer**, the Portal adds a **Conditions** tab
+and asks **What user can do**. It asks because the role carries
+`Microsoft.Authorization/roleAssignments/write` and `/delete`, and Azure treats
+any role that can create role assignments as privileged. Constrain it.
+
+**What the deployer actually assigns.** With both `cluster_node_identity_id`
+and `provisioner_identity_id` set, as in this document, the provider creates
+exactly one role assignment:
+
+- **App Configuration Data Reader**, to the deployer itself, on the App
+  Configuration store each create makes. The provider polls deployment status
+  through it. The store does not exist before the deployment, so this
+  assignment cannot be made in advance.
+
+The provider skips its other grants on this path:
+
+- The provisioner grants (App Configuration Data Owner, and the per-run Key
+  Vault secret read) are made only for a system-assigned provisioner identity.
+- The node storage grants are skipped because the roles are pre-configured.
+- Its role-assignment cleanup covers only the system-assigned identities it
+  created itself.
+
+**Portal steps** (in the Add role assignment flow for Qumulo CNQ Deployer):
+
+1. On **Conditions**, under **What user can do**, choose **Allow user to only
+   assign selected roles to selected principals (fewer privileges)**.
+2. Click **Select roles and principals**.
+3. **Roles:** add only **App Configuration Data Reader**.
+4. **Principals:** add only the **deployer principal itself**. That is the
+   `<resource-group>-deployer` managed identity, or the user or service
+   principal that runs terraform.
+5. Apply the same constraint to the **remove** action, so the deployer can
+   remove only that role from itself.
+6. Save the condition, then **Review + assign**.
+
+**The same condition as an expression,** for the CLI (`az role assignment
+create --condition ... --condition-version 2.0`) or Terraform (`condition` and
+`condition_version = "2.0"` on `azurerm_role_assignment`):
+
+```
+(
+ (
+  !(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})
+ )
+ OR
+ (
+  @Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {516239f1-63e1-4d78-a4de-a74fb236a071}
+  AND
+  @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {<deployer-object-id>}
+ )
+)
+AND
+(
+ (
+  !(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})
+ )
+ OR
+ (
+  @Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {516239f1-63e1-4d78-a4de-a74fb236a071}
+  AND
+  @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {<deployer-object-id>}
+ )
+)
+```
+
+- `516239f1-63e1-4d78-a4de-a74fb236a071` is the built-in App Configuration Data
+  Reader role.
+- `<deployer-object-id>` is the deployer's **object (principal) ID**, not its
+  client ID.
+
+**Caveats:**
+
+- This condition fits only the bring-your-own-identity model in this document.
+  Without both identity IDs, the provider assigns several more roles (Virtual
+  Machine Contributor, Network Contributor, a subnet-join role, storage roles),
+  and the condition would block the deployment.
+- If you also deploy `qumulo_threat_detection_azure`, the provider grants Key
+  Vault Secrets User to the threat-detection appliance's identity. Add that role
+  and that principal to the condition.
 
 ## Step 8: Operator (human) read-only access
 
@@ -473,6 +580,13 @@ subnet_id                = "<subnet-resource-id>"
 cluster_node_identity_id = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<rg>-node"
 provisioner_identity_id  = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<rg>-provisioner"
 ```
+
+Only the node and provisioner identities appear in tfvars. The three or four
+`Qumulo CNQ Deployer*` roles stay on the deployer principal, which is whoever
+runs terraform. The provider attaches the node identity to every cluster node
+VM and the provisioner identity to each provisioner VM, so attach neither by
+hand. The runner VM, if any, carries only the deployer identity. The full
+mapping table is in [README.md](README.md#who-holds-what).
 
 Run `terraform` as the deployer principal. If the deployer is a managed
 identity on a runner VM with several identities, pin it with
