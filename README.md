@@ -112,6 +112,40 @@ ssh_public_key_id = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsof
 
 `az sshkey show --name <name> --resource-group <rg> --query id -o tsv` prints the ID. The key must be in `azure_subscription_id`, and the identity running Terraform needs `Microsoft.Compute/sshPublicKeys/read` on it: the Reader role carries it, and `tools/least-privilege` grants the deployer Reader on the key when you pass it the same `ssh_public_key_id`. Terraform reads the key during `plan`, so a missing grant fails the plan before anything is created, with Azure's `AuthorizationFailed` naming the action and the key. If your team keeps private keys in Azure Key Vault, store it there as a secret with `az keyvault secret set --file`; that is also the form Azure Bastion reads for Key Vault logins. Log in with `ssh -i <private key> qumulo@<node-ip>`.
 
+### Changing or rotating the key
+
+The key is written into each node VM's OS profile only when the VM is created. These changes all reach the plan as an in-place update to `qumulo_filesystem_azure`, never a replacement:
+- pointing `ssh_public_key_id` at a different key
+- replacing the public key stored in the same SSH key resource (Terraform re-reads it at every plan)
+- switching between `ssh_public_key_id` and `ssh_public_key_path`
+
+The nodes that already exist keep the old key. Only nodes built afterwards get the new one: scale-out, in-service node replacement, and each provisioner run.
+
+To rotate the key on running nodes, update the configuration and push the new key to each node:
+
+1. Point `ssh_public_key_id` at the new key, or update the public key in the existing SSH key resource, and run `terraform apply`. The apply changes no VMs, but from then on every node built by scale-out or replacement gets the new key.
+2. Push the new public key to each existing node. Either option works:
+   - **Azure CLI.** This uses the VMAccess extension and needs no SSH session:
+     ```sh
+     az vm user update --resource-group <deployment-rg> --name <node-vm> \
+       --username qumulo --ssh-key-value "$(az sshkey show -g <rg> -n <new-key> --query publicKey -o tsv)"
+     ```
+     This appends the key to `/home/qumulo/.ssh/authorized_keys`; the existing key keeps working. It takes about 30 seconds per node VM, with no reboot. The VMAccess extension stays on the VM afterwards, but the provider ignores it: it adds no plan diff and does not block destroy.
+   - **SSH, using the old key.** Append the new public key to `~qumulo/.ssh/authorized_keys` on each node.
+3. Check that the new private key logs in to every node: `ssh -i <new private key> qumulo@<node-ip>`.
+4. Remove the old public key from `authorized_keys` on each node, by editing the file over SSH. Keep the old private key until this step is done.
+
+Both options are changes on the hosts, outside Terraform. Nothing in the plan records them, so keep the configuration pointing at the key the nodes actually carry.
+
+Replacing the nodes is the alternative when you would rather not touch the VMs directly. Change `node_replacement_when_changed` in the same apply as the key:
+
+```hcl
+ssh_public_key_id             = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<new-key>"
+node_replacement_when_changed = "2026-12-15-ssh-key-rotation"
+```
+
+The provider builds a full set of new nodes, moves cluster membership to them in one step, then deletes the old nodes. The cluster stays in service and keeps its data. It is much heavier, though: it takes as long as a fleet roll and changes node IP addresses, so clients should use floating IPs. If you do neither, a later scale-out leaves the cluster with some nodes on each key.
+
 ## Private networking (post-deployment)
 
 The `create_storage_private_endpoint`, `create_keyvault_private_endpoint`, and
