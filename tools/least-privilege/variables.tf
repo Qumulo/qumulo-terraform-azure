@@ -56,6 +56,17 @@ variable "subnet_id" {
   }
 }
 
+variable "capacity_reservation_group_id" {
+  description = "OPTIONAL: Inherited from the wrapper. When set, the deployer gets read and deploy/action on this capacity reservation group so the provider can place node VMs in it."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.capacity_reservation_group_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/capacityReservationGroups/[^/]+$", var.capacity_reservation_group_id))
+    error_message = "capacity_reservation_group_id must be a full capacity reservation group resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/capacityReservationGroups/<name>."
+  }
+}
+
 variable "deployer_principal_id" {
   description = "OPTIONAL: Object ID of an existing principal to use as the deployer (a user, service principal, or the managed identity of a runner VM). When null, the default, this Terraform creates a user-assigned managed identity named <resource_group_name>-deployer instead -- attach it to the terraform runner VM (see the deployer_identity output)."
   type        = string

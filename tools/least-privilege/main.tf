@@ -134,6 +134,12 @@ resource "azurerm_role_definition" "deployer" {
         "Microsoft.Compute/disks/read",
         "Microsoft.Compute/disks/write",
         "Microsoft.Compute/disks/delete",
+        #Destroy and rollback look for a legacy proximity placement group on every cluster and
+        #delete it when found (provider 1.4.32+); without read they log a misleading warning.
+        "Microsoft.Compute/proximityPlacementGroups/read",
+        "Microsoft.Compute/proximityPlacementGroups/delete",
+        #Destroy, rollback, and tag updates look up the cluster's disk encryption set.
+        "Microsoft.Compute/diskEncryptionSets/read",
 
         "Microsoft.Network/networkInterfaces/read",
         "Microsoft.Network/networkInterfaces/write",
@@ -204,9 +210,12 @@ resource "azurerm_role_definition" "deployer" {
         "Microsoft.Insights/DataCollectionRuleAssociations/Read",
         "Microsoft.Insights/DataCollectionRuleAssociations/Write",
         "Microsoft.Insights/DataCollectionRuleAssociations/Delete",
+
+        #Refresh reads deletion protection and destroy checks for locks even when
+        #deletion_protection is off.
+        "Microsoft.Authorization/locks/read",
       ],
       var.deletion_protection ? [
-        "Microsoft.Authorization/locks/read",
         "Microsoft.Authorization/locks/write",
         "Microsoft.Authorization/locks/delete",
       ] : [],
@@ -216,6 +225,11 @@ resource "azurerm_role_definition" "deployer" {
       "Microsoft.KeyVault/vaults/secrets/getSecret/action",
       "Microsoft.KeyVault/vaults/secrets/setSecret/action",
       "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
+      #Recover a soft-deleted secret on write, disable old secret versions after each
+      #provisioner run, and remove the legacy admin-password secret.
+      "Microsoft.KeyVault/vaults/secrets/recover/action",
+      "Microsoft.KeyVault/vaults/secrets/update/action",
+      "Microsoft.KeyVault/vaults/secrets/delete",
       "Microsoft.KeyVault/vaults/storageaccounts/read",
       "Microsoft.KeyVault/vaults/storageaccounts/set/action",
       "Microsoft.KeyVault/vaults/storageaccounts/delete",
@@ -319,9 +333,20 @@ resource "azurerm_role_definition" "deployer_storage" {
         "Microsoft.KeyVault/vaults/write",
         "Microsoft.KeyVault/vaults/delete",
         "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
+
+        #Storage and Key Vault private endpoints live in this group. Destroy and rollback list
+        #and delete them here even when none were enabled, and fail without these rights.
+        "Microsoft.Network/networkInterfaces/read",
+        "Microsoft.Network/privateEndpoints/read",
+        "Microsoft.Network/privateEndpoints/write",
+        "Microsoft.Network/privateEndpoints/delete",
+        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/read",
+        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/write",
+        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/delete",
+
+        "Microsoft.Authorization/locks/read",
       ],
       var.deletion_protection ? [
-        "Microsoft.Authorization/locks/read",
         "Microsoft.Authorization/locks/write",
         "Microsoft.Authorization/locks/delete",
       ] : [],
@@ -331,6 +356,11 @@ resource "azurerm_role_definition" "deployer_storage" {
       "Microsoft.KeyVault/vaults/secrets/getSecret/action",
       "Microsoft.KeyVault/vaults/secrets/setSecret/action",
       "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
+      #Recover a soft-deleted secret on write, disable old secret versions after each
+      #provisioner run, and remove the legacy admin-password secret.
+      "Microsoft.KeyVault/vaults/secrets/recover/action",
+      "Microsoft.KeyVault/vaults/secrets/update/action",
+      "Microsoft.KeyVault/vaults/secrets/delete",
       "Microsoft.KeyVault/vaults/storageaccounts/read",
       "Microsoft.KeyVault/vaults/storageaccounts/set/action",
       "Microsoft.KeyVault/vaults/storageaccounts/delete",
@@ -436,8 +466,42 @@ resource "azurerm_key_vault_access_policy" "deployer_customer_key_vault" {
   tenant_id    = data.azurerm_client_config.current.tenant_id
   object_id    = local.deployer_principal_id
 
-  secret_permissions  = ["Get", "List", "Set", "Delete"]
+  secret_permissions  = ["Get", "List", "Set", "Delete", "Recover"]
   storage_permissions = ["Get", "List", "Set", "Delete", "GetSAS", "ListSAS", "SetSAS", "DeleteSAS"]
+}
+
+#The provider associates every node VM it creates with the capacity reservation group, which
+#Azure authorizes as deploy/action on the group. A custom role's assignable scope cannot be a
+#single resource, so the role is defined on the group's resource group and assigned on the group.
+locals {
+  capacity_reservation_group_rg_id = var.capacity_reservation_group_id == null ? null : regex("(?i)^(/subscriptions/[^/]+/resourceGroups/[^/]+)/", var.capacity_reservation_group_id)[0]
+}
+
+resource "azurerm_role_definition" "deployer_capacity_reservation" {
+  count = var.capacity_reservation_group_id == null ? 0 : 1
+
+  name        = "Qumulo CNQ Deployer Capacity Reservation (${local.suffix})"
+  scope       = local.capacity_reservation_group_rg_id
+  description = "Place CNQ node VMs in a capacity reservation group."
+
+  assignable_scopes = [local.capacity_reservation_group_rg_id]
+
+  permissions {
+    actions = [
+      "Microsoft.Compute/capacityReservationGroups/read",
+      "Microsoft.Compute/capacityReservationGroups/deploy/action",
+    ]
+  }
+}
+
+resource "azurerm_role_assignment" "deployer_capacity_reservation" {
+  count = var.capacity_reservation_group_id == null ? 0 : 1
+
+  scope                            = var.capacity_reservation_group_id
+  role_definition_id               = azurerm_role_definition.deployer_capacity_reservation[0].role_definition_resource_id
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
 }
 
 data "azurerm_key_vault" "admin_password" {

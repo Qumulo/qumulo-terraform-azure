@@ -18,6 +18,7 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Deployer Subscription` | subscription (reads + soft-delete purge) | deployer principal |
 | Custom role `Qumulo CNQ Deployer Network` | cluster virtual network | deployer principal |
 | Custom role `Qumulo CNQ Deployer Storage` (optional) | persistent-storage resource group | deployer principal |
+| Custom role `Qumulo CNQ Deployer Capacity Reservation` (optional) | capacity reservation group | deployer principal |
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
@@ -44,11 +45,13 @@ it is never a tfvars value.
 | `Qumulo CNQ Deployer Subscription` | subscription | deployer | -- |
 | `Qumulo CNQ Deployer Network` | cluster virtual network | deployer | -- |
 | `Qumulo CNQ Deployer Storage` (only with `persistent_storage_resource_group`) | persistent-storage resource group | deployer | -- |
+| `Qumulo CNQ Deployer Capacity Reservation` (only with `capacity_reservation_group_id`) | capacity reservation group | deployer | -- |
 | `Qumulo CNQ Cluster Node` | deployment resource group | node identity `<rg>-node` | `cluster_node_identity_id` |
 | `Qumulo CNQ Subnet Join` | cluster virtual network | node identity `<rg>-node` | `cluster_node_identity_id` |
 
-The four `Deployer` roles belong together on the one principal that runs
-`terraform`. None of them goes on the node or provisioner identity.
+The `Deployer` roles (four of them, or five with a capacity reservation
+group) belong together on the one principal that runs `terraform`. None of
+them goes on the node or provisioner identity.
 
 Built-in roles complete each identity:
 
@@ -127,6 +130,12 @@ az ad user show --id person@example.com --query id -o tsv        # another user
 az ad sp show --id <appId> --query id -o tsv                     # service principal
 az identity show -g <rg> -n <name> --query principalId -o tsv    # managed identity
 ```
+
+## Upgrading
+
+New provider and wrapper releases sometimes need new grants. Before you
+upgrade, check [CHANGELOG.md](CHANGELOG.md) for the release you are moving to,
+then re-apply this module (or edit the roles in the Portal) first.
 
 ## Operators: watching and troubleshooting a deployment
 
