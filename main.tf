@@ -116,7 +116,8 @@ check "floating_ip_reconciler_scope" {
 module "secrets" {
   source = "./modules/secrets"
 
-  admin_pwd_or_keyvault_secret_id = var.admin_pwd_or_keyvault_secret_id
+  admin_pwd_or_keyvault_secret_id       = var.admin_pwd_or_keyvault_secret_id
+  nexus_api_token_or_keyvault_secret_id = var.nexus_api_token_or_keyvault_secret_id
 }
 
 # The public key of an Azure SSH key resource. Only the public key is read; the
@@ -136,6 +137,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   admin_password                          = module.secrets.resolved_password
   allow_cidrs                             = local.allow_cidrs
   availability_zones                      = var.availability_zones
+  capacity_reservation_group_id           = var.capacity_reservation_group_id
   cluster_fqdn                            = var.cluster_fqdn
   cluster_name                            = var.cluster_name
   cluster_node_identity_id                = var.cluster_node_identity_id
@@ -156,13 +158,13 @@ resource "qumulo_filesystem_azure" "cluster" {
   marketplace_image                       = var.marketplace_image
   naming                                  = var.naming
   networking_mode                         = var.networking_mode
-  nexus_registration_key                  = var.nexus_registration_key
   node_count                              = var.node_count
+  node_replacement_when_changed           = var.node_replacement_when_changed
   nsg_allow_ingress_icmp                  = var.nsg_allow_ingress_icmp
   persistent_storage_resource_group       = var.persistent_storage_resource_group
   private_link_appconfig_dns_zone_id      = var.private_link_appconfig_dns_zone_id
   private_link_keyvault_dns_zone_id       = var.private_link_keyvault_dns_zone_id
-  provisioner_custom_image_id             = var.provisioner_custom_image_id
+  provisioner_custom_image_id             = var.custom_image_id
   provisioner_identity_id                 = var.provisioner_identity_id
   provisioner_marketplace_image           = var.provisioner_marketplace_image
   provisioner_vm_type                     = var.provisioner_vm_type

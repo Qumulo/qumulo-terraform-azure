@@ -140,6 +140,18 @@ variable "blob_private_dns_zone_id" {
   }
 }
 
+variable "capacity_reservation_group_id" {
+  description = "OPTIONAL: Full resource ID of an Azure capacity reservation group (/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/capacityReservationGroups/<name>; case-insensitive). Every node VM the provider creates after this is set -- cluster create, scale-out, and node replacement -- is associated with the group, and Azure matches each to the group's reservation for its VM size and availability zone. Existing nodes are never re-associated, so adding, changing, or removing this is an in-place change that only affects node VMs created later. The group needs a reservation for the cluster's vm_type in each availability zone the cluster uses, and changing vm_type needs a reservation for the new size first. The provisioner VM never uses the group. The deploying identity needs Microsoft.Compute/capacityReservationGroups/deploy/action on the group. Requires provider 1.4.26 or later."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.capacity_reservation_group_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/capacityReservationGroups/[^/]+$", var.capacity_reservation_group_id))
+    error_message = "capacity_reservation_group_id must be a full capacity reservation group resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/capacityReservationGroups/<name>."
+  }
+}
+
 variable "cluster_fqdn" {
   description = "OPTIONAL: Fully qualified domain name for Qumulo Core authoritative DNS. When set, the cluster answers DNS queries with floating IPs."
   type        = string
@@ -258,7 +270,7 @@ variable "create_storage_private_endpoint" {
 }
 
 variable "custom_image_id" {
-  description = "OPTIONAL: Custom VM image resource ID for cluster nodes. If omitted, the default Qumulo image (Ubuntu) is used. Mutually exclusive with marketplace_image."
+  description = "OPTIONAL: Custom VM image resource ID for cluster nodes. If omitted, the default Qumulo image (Ubuntu) is used. Also used for the provisioner instance -- there is no separate provisioner_custom_image_id; the provisioner always gets the same image as the cluster nodes. Mutually exclusive with marketplace_image and provisioner_marketplace_image."
   type        = string
   default     = null
   nullable    = true
@@ -266,6 +278,11 @@ variable "custom_image_id" {
   validation {
     condition     = !(var.custom_image_id != null && var.marketplace_image != null)
     error_message = "Set only one of custom_image_id or marketplace_image for cluster nodes, not both."
+  }
+
+  validation {
+    condition     = !(var.custom_image_id != null && var.provisioner_marketplace_image != null)
+    error_message = "custom_image_id now also supplies the provisioner's image (there is no separate provisioner_custom_image_id), so it conflicts with provisioner_marketplace_image. Set only one."
   }
 }
 
@@ -337,6 +354,18 @@ variable "hooks_apply_watch" {
   description = "OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' \"[<hook_name>] ...\" lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out."
   type        = bool
   default     = true
+}
+
+variable "hooks_watch_shell" {
+  description = "OPTIONAL: Which shell runs the apply-side hook watch (see hooks_apply_watch): \"bash\" on Linux and macOS, \"powershell\" (Windows PowerShell 5.1) or \"pwsh\" (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.hooks_watch_shell == null || contains(["bash", "powershell", "pwsh"], var.hooks_watch_shell)
+    error_message = "hooks_watch_shell must be \"bash\", \"powershell\", \"pwsh\", or null for automatic selection."
+  }
 }
 
 variable "key_vault_id" {
@@ -421,26 +450,39 @@ variable "networking_mode" {
 }
 
 variable "nexus_account_id" {
-  description = "OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Only relevant when nexus_api_token is set; omit to let the provider auto-resolve the organization from the token's binding."
+  description = "OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Only relevant when nexus_api_token_or_keyvault_secret_id is set; omit to let the provider auto-resolve the organization from the token's binding."
   type        = number
   default     = null
   nullable    = true
 }
 
-variable "nexus_api_token" {
-  description = "OPTIONAL: Qumulo Nexus API token. When set, the provider auto-mints nexus_registration_key and onboards new clusters to Nexus Fleet automatically; any value supplied to nexus_registration_key is ignored. Leave null (with nexus_registration_key) to skip Nexus onboarding entirely."
+variable "nexus_api_token_or_keyvault_secret_id" {
+  description = "OPTIONAL: Qumulo Nexus API token, provided as plaintext, an Azure Key Vault secret resource ID (<key_vault_resource_id>/secrets/<secret_name>), or a Key Vault secret URI (https://<vault>.vault.azure.net/secrets/<secret_name>/<version>). Resolved the same way as admin_pwd_or_keyvault_secret_id -- see that variable for the URI-version caveat. When set, the provider auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus Fleet automatically. Leave null to skip Nexus onboarding entirely. Best practice is to store the token (it is long-lived) in Key Vault and reference it here rather than passing plaintext."
   type        = string
   sensitive   = true
   default     = null
   nullable    = true
-}
 
-variable "nexus_registration_key" {
-  description = "OPTIONAL: (Deprecated) Qumulo Nexus registration key for remote support. Ignored when nexus_api_token is set on the provider."
-  type        = string
-  sensitive   = true
-  default     = null
-  nullable    = true
+  validation {
+    condition = (
+      var.nexus_api_token_or_keyvault_secret_id == null ||
+
+      # Option A: Valid Azure Key Vault secret ARM resource ID
+      can(regex("^/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/secrets/[^/]+$", var.nexus_api_token_or_keyvault_secret_id)) ||
+
+      # Option B: Valid Azure Key Vault secret URI, e.g. https://<vault>.vault.azure.net/secrets/<name>/<version>
+      can(regex("^https://[a-zA-Z0-9-]+\\.vault\\.(azure\\.net|usgovcloudapi\\.net)/secrets/[a-zA-Z0-9-]+(/[a-zA-Z0-9]+)?/?$", var.nexus_api_token_or_keyvault_secret_id)) ||
+
+      # Option C: Plaintext Nexus API token -- these are fixed-length (80 characters); reject
+      # anything that looks like a copy-paste mistake (a URL or resource ID) rather than silently
+      # treating it as a literal token.
+      (
+        !can(regex("^(https?://|/subscriptions/)", var.nexus_api_token_or_keyvault_secret_id)) &&
+        length(var.nexus_api_token_or_keyvault_secret_id) == 80
+      )
+    )
+    error_message = "The nexus_api_token_or_keyvault_secret_id must be a valid Azure Key Vault secret resource ID (/subscriptions/.../vaults/<vault>/secrets/<secret>), a Key Vault secret URI (https://<vault>.vault.azure.net/secrets/<secret>/<version>), or a plaintext Nexus API token (exactly 80 characters). A value starting with http(s):// or /subscriptions/ that doesn't match either reference format is rejected rather than used as a literal token."
+  }
 }
 
 variable "node_count" {
@@ -468,6 +510,13 @@ variable "node_hooks_files" {
   }
   default  = null
   nullable = true
+}
+
+variable "node_replacement_when_changed" {
+  description = "OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Leave it at its default and this does nothing. When you edit it to a new value (e.g. today's date, a short note, an incrementing number) with no other change, the provider issues a full cluster replace: every node is rebuilt one at a time, with the same vm_type and node_count, exactly as if you had changed vm_type. Use it to force a rebuild for reasons Terraform can't otherwise detect from your configuration -- for example, adopting an underlying disk-layout or tunable fix that only takes effect on newly-built nodes. Requires a provider version that ships node_replacement_when_changed on qumulo_filesystem_azure; check versions.tf."
+  type        = string
+  default     = null
+  nullable    = true
 }
 
 variable "nsg_allow_ingress_icmp" {
@@ -523,18 +572,6 @@ variable "provider_delete_timeout_minutes" {
   type        = number
   default     = null
   nullable    = true
-}
-
-variable "provisioner_custom_image_id" {
-  description = "OPTIONAL: Custom VM image resource ID for the provisioner instance. Defaults to the default Qumulo image. Mutually exclusive with provisioner_marketplace_image."
-  type        = string
-  default     = null
-  nullable    = true
-
-  validation {
-    condition     = !(var.provisioner_custom_image_id != null && var.provisioner_marketplace_image != null)
-    error_message = "Set only one of provisioner_custom_image_id or provisioner_marketplace_image, not both."
-  }
 }
 
 variable "provisioner_hooks_files" {
