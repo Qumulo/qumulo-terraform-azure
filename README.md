@@ -124,6 +124,7 @@ The nodes that already exist keep the old key. Only nodes built afterwards get t
 To rotate the key on running nodes, update the configuration and push the new key to each node:
 
 1. Point `ssh_public_key_id` at the new key, or update the public key in the existing SSH key resource, and run `terraform apply`. The apply changes no VMs, but from then on every node built by scale-out or replacement gets the new key.
+   If you deploy with `tools/least-privilege`, first re-apply it with `ssh_public_key_id` set to the new key. The deployer can read only the key the module last granted, so without this the wrapper plan fails. Updating the public key inside the same SSH key resource needs no re-apply.
 2. Push the new public key to each existing node. Either option works:
    - **Azure CLI.** This uses the VMAccess extension and needs no SSH session:
      ```sh

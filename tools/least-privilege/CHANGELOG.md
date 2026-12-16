@@ -28,7 +28,8 @@ when you upgrade.
 
 Upgrade: set `ssh_public_key_id` in the wrapper's `terraform.tfvars`, then
 re-apply this module before the wrapper plan that switches to the key
-resource.
+resource. Do the same before each later rotation to a different SSH key
+resource: the deployer can read only the key this module last granted.
 
 ## v1.4.5
 
