@@ -99,9 +99,13 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Compute/virtualMachines/write",
           "Microsoft.Compute/virtualMachines/delete",
           "Microsoft.Compute/virtualMachines/extensions/write",
+          "Microsoft.Compute/virtualMachines/extensions/read",
           "Microsoft.Compute/disks/read",
           "Microsoft.Compute/disks/write",
           "Microsoft.Compute/disks/delete",
+          "Microsoft.Compute/proximityPlacementGroups/read",
+          "Microsoft.Compute/proximityPlacementGroups/delete",
+          "Microsoft.Compute/diskEncryptionSets/read",
           "Microsoft.Network/networkInterfaces/read",
           "Microsoft.Network/networkInterfaces/write",
           "Microsoft.Network/networkInterfaces/delete",
@@ -164,13 +168,19 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Insights/DataCollectionRules/Delete",
           "Microsoft.Insights/DataCollectionRuleAssociations/Read",
           "Microsoft.Insights/DataCollectionRuleAssociations/Write",
-          "Microsoft.Insights/DataCollectionRuleAssociations/Delete"
+          "Microsoft.Insights/DataCollectionRuleAssociations/Delete",
+          "Microsoft.Authorization/locks/read",
+          "Microsoft.Authorization/locks/write",
+          "Microsoft.Authorization/locks/delete"
         ],
         "notActions": [],
         "dataActions": [
           "Microsoft.KeyVault/vaults/secrets/getSecret/action",
           "Microsoft.KeyVault/vaults/secrets/setSecret/action",
           "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
+          "Microsoft.KeyVault/vaults/secrets/recover/action",
+          "Microsoft.KeyVault/vaults/secrets/update/action",
+          "Microsoft.KeyVault/vaults/secrets/delete",
           "Microsoft.KeyVault/vaults/storageaccounts/read",
           "Microsoft.KeyVault/vaults/storageaccounts/set/action",
           "Microsoft.KeyVault/vaults/storageaccounts/delete",
@@ -194,6 +204,14 @@ Why each block:
 - **Virtual machines, disks, extensions.** The cluster nodes and the
   provisioner VM, their OS and data disks, and the Azure Monitor agent
   extension the provider installs on the provisioner for log streaming.
+- **Proximity placement group read/delete, disk encryption set read.** Destroy
+  and the automatic rollback after a failed create look for a proximity
+  placement group left by clusters adopted from the older azure-terraform-cnq
+  module, and delete it when they find one (provider 1.4.32 and later). They
+  also look up the cluster's disk encryption set. Both checks run for every
+  cluster. Without read, Azure answers 403 before it answers "not found", and
+  the provider logs a warning that a placement group "was left in place" even
+  though none ever existed. Delete is used only when the group exists.
 - **NICs, NSGs, ASGs, public IPs, and their join actions.** The provider
   creates these directly. In Azure, creating a resource that *references*
   another requires a join action on the referenced resource: a NIC that sits
@@ -239,11 +257,21 @@ Why each block:
   definitions (the `storageaccounts`/`sas` entries are the vault's managed
   storage account API). The wrapper also reads the admin password back when
   it is supplied as a Key Vault reference. The delete entries cover cleanup
-  of SAS definitions at destroy.
-- **Locks (only if you enable deletion protection).** Management locks live
-  under `Microsoft.Authorization`, which Contributor does not carry. Add
-  `Microsoft.Authorization/locks/read`, `/write`, and `/delete` to the actions
-  list only when the wrapper's `deletion_protection` is on.
+  of SAS definitions at destroy. `secrets/recover/action` lets the provider
+  restore a soft-deleted secret it writes again (without it, that provisioner
+  run fails); `secrets/update/action` disables old secret versions after each
+  provisioner run; `secrets/delete` removes the legacy admin-password secret.
+- **Locks.** Management locks live under `Microsoft.Authorization`, which
+  Contributor does not carry. All three are needed whether or not the
+  wrapper's `deletion_protection` is on: refresh reads the deletion-protection
+  state; the wrapper switches protection on and off in place, so that apply
+  needs `/write` and `/delete`; and the provider deletes its
+  `qumulo-deletion-protection` lock before deleting each VM and storage account,
+  protected or not. This lets the deployer remove any lock in the group; use an
+  Azure Policy or a lock at a higher scope for locks it must not remove.
+- **VM extensions.** The provider installs a monitoring agent on the
+  provisioner VM and polls the install, which needs `extensions/read` as well
+  as `/write` (without it you get a warning and no log-streaming confirmation).
 
 ## Step 4: Custom role "Qumulo CNQ Deployer Subscription" (subscription)
 
@@ -388,27 +416,136 @@ Contributor and Network Contributor grants the provider would otherwise assign
 
 ## Step 7: Role assignments
 
-Portal, at each scope: **Access control (IAM) → Add → Add role assignment**;
-pick the role, then **Members → Managed identity** (for the identities) or
-**User/Group/Service principal** (for the deployer).
+The assignments are grouped by scope, because in the Portal you open each scope
+once and add all of its assignments there.
 
-| Principal | Role | Scope | Why |
-|---|---|---|---|
-| deployer | Qumulo CNQ Deployer | deployment resource group | everything in step 3 |
-| deployer | Qumulo CNQ Deployer Subscription | subscription | everything in step 4 |
-| deployer | Qumulo CNQ Deployer Network | virtual network | subnet read/join, DNS links, IP availability |
-| node identity | Qumulo CNQ Cluster Node | deployment resource group | floating-IP management |
-| node identity | Qumulo CNQ Subnet Join | virtual network | floating IPs join the subnet |
-| node identity | Key Vault Secrets User (built-in) | deployment resource group | Qumulo Core reads the SAS definitions the provider stored in the vault |
-| node identity | Storage Blob Data Reader (built-in) | deployment resource group | reads deployment assets from blob storage |
-| provisioner identity | App Configuration Data Owner (built-in) | deployment resource group | writes provisioning status keys the provider and operators poll |
-| deployer | Reader (built-in) | the Azure SSH key named by `ssh_public_key_id`, when set | reads the node public key at plan time, wherever the key lives |
-| provisioner identity | Reader (built-in) | deployment resource group | resolves the resources it reports against |
-| provisioner identity | Key Vault Secrets User (built-in) | deployment resource group | matches the grant the provider makes for its own provisioner identities |
+At each scope: **Access control (IAM) → Add → Add role assignment**. Pick the
+role, then choose members:
+- for the node and provisioner identities: **Members → Managed identity**
+- for the deployer: **User, group, or service principal**, or **Managed
+  identity** if the deployer is the `<resource-group>-deployer` identity
+
+Each assignment is one role to one member, so a scope with several rows means
+repeating Add role assignment once per row.
+
+### At the deployment resource group (7 assignments)
+
+| Role | Assign to | Why |
+|---|---|---|
+| Qumulo CNQ Deployer | deployer | everything in step 3. **Set the "What user can do" condition; see [below](#the-what-user-can-do-condition-on-the-qumulo-cnq-deployer-assignment).** |
+| Qumulo CNQ Cluster Node | node identity | floating-IP management |
+| Key Vault Secrets User (built-in) | node identity | Qumulo Core reads the SAS definitions the provider stored in the vault |
+| Storage Blob Data Reader (built-in) | node identity | reads deployment assets from blob storage. With `persistent_storage_resource_group`, assign it on that resource group instead (see [Optional grants](#optional-grants)). |
+| App Configuration Data Owner (built-in) | provisioner identity | writes the provisioning status keys that the provider and operators poll |
+| Reader (built-in) | provisioner identity | resolves the resources it reports against |
+| Key Vault Secrets User (built-in) | provisioner identity | matches the grant the provider makes for its own provisioner identities |
 
 The built-in grants use resource-group scope because the vault, storage
 accounts, and App Configuration store do not exist until the first deploy, so
 they cannot be granted per-resource in advance.
+
+### At the cluster's virtual network (2 assignments)
+
+| Role | Assign to | Why |
+|---|---|---|
+| Qumulo CNQ Deployer Network | deployer | subnet read/join, DNS links, IP availability |
+| Qumulo CNQ Subnet Join | node identity | floating IPs join the subnet |
+
+### At the subscription (1 assignment)
+
+| Role | Assign to | Why |
+|---|---|---|
+| Qumulo CNQ Deployer Subscription | deployer | everything in step 4 |
+
+Some configurations add assignments at other scopes: a persistent-storage
+resource group, a customer Key Vault, private DNS zones, an image gallery, a
+capacity reservation group, or the state storage account. Those are listed under
+[Optional grants](#optional-grants), each with the scope it goes on.
+
+### The "What user can do" condition on the Qumulo CNQ Deployer assignment
+
+When you assign **Qumulo CNQ Deployer**, the Portal adds a **Conditions** tab
+and asks **What user can do**. It asks because the role carries
+`Microsoft.Authorization/roleAssignments/write` and `/delete`, and Azure treats
+any role that can create role assignments as privileged. Constrain it. (The
+Terraform in this directory sets this condition for you; turn it off with
+`constrain_deployer_role_assignments = false` only if the deployer must grant
+other roles.)
+
+**What the deployer actually assigns.** With both `cluster_node_identity_id`
+and `provisioner_identity_id` set, as in this document, the provider creates
+exactly one role assignment:
+
+- **App Configuration Data Reader**, to the deployer itself, on the App
+  Configuration store each create makes. The provider polls deployment status
+  through it. The store does not exist before the deployment, so this
+  assignment cannot be made in advance.
+
+The provider skips its other grants on this path:
+
+- The provisioner grants (App Configuration Data Owner, and the per-run Key
+  Vault secret read) are made only for a system-assigned provisioner identity.
+- The node storage grants are skipped because the roles are pre-configured.
+- Its role-assignment cleanup covers only the system-assigned identities it
+  created itself.
+
+**Portal steps** (in the Add role assignment flow for Qumulo CNQ Deployer):
+
+1. On **Conditions**, under **What user can do**, choose **Allow user to only
+   assign selected roles to selected principals (fewer privileges)**.
+2. Click **Select roles and principals**.
+3. **Roles:** add only **App Configuration Data Reader**.
+4. **Principals:** add only the **deployer principal itself**. That is the
+   `<resource-group>-deployer` managed identity, or the user or service
+   principal that runs terraform.
+5. Apply the same constraint to the **remove** action, so the deployer can
+   remove only that role from itself.
+6. Save the condition, then **Review + assign**.
+
+**The same condition as an expression,** for the CLI (`az role assignment
+create --condition ... --condition-version 2.0`) or Terraform (`condition` and
+`condition_version = "2.0"` on `azurerm_role_assignment`):
+
+```
+(
+ (
+  !(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})
+ )
+ OR
+ (
+  @Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {516239f1-63e1-4d78-a4de-a74fb236a071}
+  AND
+  @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {<deployer-object-id>}
+ )
+)
+AND
+(
+ (
+  !(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})
+ )
+ OR
+ (
+  @Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {516239f1-63e1-4d78-a4de-a74fb236a071}
+  AND
+  @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {<deployer-object-id>}
+ )
+)
+```
+
+- `516239f1-63e1-4d78-a4de-a74fb236a071` is the built-in App Configuration Data
+  Reader role.
+- `<deployer-object-id>` is the deployer's **object (principal) ID**, not its
+  client ID.
+
+**Caveats:**
+
+- This condition fits only the bring-your-own-identity model in this document.
+  Without both identity IDs, the provider assigns several more roles (Virtual
+  Machine Contributor, Network Contributor, a subnet-join role, storage roles),
+  and the condition would block the deployment.
+- If you also deploy `qumulo_threat_detection_azure`, the provider grants Key
+  Vault Secrets User to the threat-detection appliance's identity. Add that role
+  and that principal to the condition.
 
 ## Step 8: Operator (human) read-only access
 
@@ -439,20 +576,41 @@ executor automatically; in the Portal, add yourself here.)
   provisioner **Key Vault Secrets User** assignments to the vault instead of
   the resource group. On a vault that uses **access policies**, assign the
   deployer **Reader** on the vault (the management-plane read) and add access
-  policies: deployer -- secrets Get/List/Set/Delete and storage
+  policies: deployer -- secrets Get/List/Set/Delete/Recover and storage
   Get/List/Set/Delete/GetSAS/ListSAS/SetSAS/DeleteSAS; node and provisioner
   identities -- secrets Get/List.
 - **Admin password in Key Vault** (`admin_pwd_or_keyvault_secret_id` as a
   secret reference): the deployer reads that secret at apply time, so grant it
   **Key Vault Secrets User** on the secret (RBAC vault) or a secrets **Get**
   access policy (policy vault) -- on whichever vault holds the password, which
-  is often not the deployment's vault.
-- **Separate persistent-storage resource group**: only storage accounts, the
-  Key Vault, and (with deletion protection) their locks land there. Create a
-  reduced copy of the step 3 role containing just the
-  `Microsoft.Resources/subscriptions/resourceGroups/read`, `Microsoft.Storage`,
-  and `Microsoft.KeyVault` blocks (actions and data actions), and assign it
-  there; also move the node identity's Storage Blob Data Reader to that group.
+  is often not the deployment's vault. Also assign **Reader** on that vault:
+  the wrapper looks the vault up before reading the secret, and plan fails
+  without it.
+- **Nexus API token in Key Vault** (`nexus_api_token_or_keyvault_secret_id`
+  as a secret reference; the provider requires a token): the same grants as the
+  admin password, on the vault that holds the token.
+- **Separate persistent-storage resource group** (clusters adopted from
+  azure-terraform-cnq only; a new cluster's storage accounts and Key Vault are
+  always created in the deployment resource group): the adopted cluster's
+  storage accounts and Key Vault live there, and storage private endpoints are
+  placed there. Create a reduced
+  copy of the step 3 role containing just
+  `Microsoft.Resources/subscriptions/resourceGroups/read`, the
+  `Microsoft.Storage` and `Microsoft.KeyVault` blocks (actions and data
+  actions), `Microsoft.Network/networkInterfaces/read`, the
+  `Microsoft.Network/privateEndpoints` block (including the DNS zone groups),
+  and `Microsoft.Authorization/locks/read`, `/write` and `/delete`, and assign it there. The private
+  endpoint rights are needed even if you enable no private endpoints: destroy
+  and rollback list and delete endpoints in this group every time, and destroy
+  fails without them. Also move the node identity's Storage Blob Data Reader to
+  that group.
+- **Capacity reservation group** (wrapper `capacity_reservation_group_id`):
+  the provider places every new node VM in the group, which Azure authorizes
+  as `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group.
+  Create a custom role with `Microsoft.Compute/capacityReservationGroups/read`
+  and `/deploy/action`, with the group's resource group as its assignable
+  scope (a custom role cannot be assignable at a single resource), and assign
+  it to the deployer on the group itself.
 - **Custom VM images** (wrapper `custom_image_id`, which also supplies the
   provisioner's image): creating a VM from an image the deployer cannot read fails
   (`LinkedAuthorizationFailed` on `galleries/images/versions/read`), so assign
@@ -460,12 +618,16 @@ executor automatically; in the Portal, add yourself here.)
   gallery itself, so a refreshed image definition or version deploys without a
   new grant. The gallery may live in another resource group or subscription;
   the assignment goes wherever the image is.
+- **Azure SSH key resource** (wrapper `ssh_public_key_id`): the wrapper reads
+  the node public key at plan time, so assign the deployer **Reader** on that
+  SSH key, wherever it lives. Before rotating to a different key resource,
+  assign Reader on the new key first; the plan fails without it.
 - **Private DNS zones** (wrapper `private_link_*_dns_zone_id`): assign the
   deployer **Private DNS Zone Contributor** on each zone.
 - **AzureAD-authenticated Terraform state**: assign the deployer **Storage
   Blob Data Contributor** on the state storage account.
-- **Deletion protection**: add the lock actions to the step 3 role (and the
-  persistent-storage role if used), as noted in each step.
+- **Deletion protection**: add the lock write and delete actions to the step 3
+  role (and the persistent-storage role if used), as noted in step 3.
 
 ## Wire it into the wrapper
 
@@ -475,6 +637,13 @@ subnet_id                = "<subnet-resource-id>"
 cluster_node_identity_id = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<rg>-node"
 provisioner_identity_id  = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<rg>-provisioner"
 ```
+
+Only the node and provisioner identities appear in tfvars. The three to five
+`Qumulo CNQ Deployer*` roles stay on the deployer principal, which is whoever
+runs terraform. The provider attaches the node identity to every cluster node
+VM and the provisioner identity to each provisioner VM, so attach neither by
+hand. The runner VM, if any, carries only the deployer identity. The full
+mapping table is in [README.md](README.md#who-holds-what).
 
 Run `terraform` as the deployer principal. If the deployer is a managed
 identity on a runner VM with several identities, pin it with
