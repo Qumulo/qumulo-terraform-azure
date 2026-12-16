@@ -97,7 +97,7 @@ VM.
 The shared deployment values -- subscription, subnet, resource group, location,
 tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
 `persistent_storage_resource_group`, `custom_image_id`
-(which also supplies the provisioner's image), and the `*_private_dns_zone_id` zones -- are
+(which also supplies the provisioner's image), `ssh_public_key_id`, and the `*_private_dns_zone_id` zones -- are
 inherited from the wrapper's
 top-level `terraform.tfvars`: this module declares the same variable names, so
 one file supplies both configurations. Fill in this directory's
@@ -245,19 +245,6 @@ here is configured for that subscription only).
 
 ## Known limits
 
-- Provider releases through 1.4.13 have a defect in the pre-created-identity
-  path ([provider #790](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/790),
-  fix in [#795](https://github.com/Qumulo/terraform-provider-qumulo-cloud/pull/795)):
-  the provisioner logs in with the wrong identity and every operation fails.
-  Until a release carries the fix, pass the SAME identity for both
-  `cluster_node_identity_id` and `provisioner_identity_id` and give it the
-  union of both identities' grants.
-- Destroy on current provider releases fails at its final step trying to
-  delete a role this deployment mode never creates
-  ([provider #791](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/791));
-  all deployment resources are removed first. Do not simply re-run destroy
-  ([provider #792](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/792));
-  verify the resource group is empty, then remove the resource from state.
 - Scale-up, node replacement, and destroy run under the same grants; destroy
   of the resource group itself is not granted (this module owns the group).
 - The optional search appliance and threat-detection features are not covered;
@@ -265,3 +252,14 @@ here is configured for that subscription only).
   and, for threat detection, AAD SSH extension and a dedicated vault.
 - Custom role names are tenant-unique; `name_suffix` (default: the resource
   group name) keeps parallel deployments from colliding.
+- **Node VMs must keep exactly one managed identity**, the node identity this
+  module creates. Qumulo Core asks Azure for tokens without naming an
+  identity, so if anything adds a second one (Azure Policy that installs
+  monitoring agents often does), Core uses the wrong identity or none.
+  Floating IPs stop attaching or moving. A node that reboots, upgrades or is
+  replaced cannot read its storage keys from Key Vault, so the cluster cannot
+  form quorum until the extra identity is removed. Only the node logs show it
+  ([provider issue 1166](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/1166),
+  second VM identity breaks BYO node identity). Until that is fixed, exempt
+  the deployment resource group from policies that add identities to VMs, or
+  remove an added identity before any restart or upgrade.

@@ -29,5 +29,5 @@ output "resolved_password" {
 output "resolved_token" {
   value       = local.final_token
   sensitive   = true
-  description = "The resolved Nexus API token, pulled either from the plaintext variable, the Azure Key Vault secret reference, or null if nexus_api_token_or_keyvault_secret_id was not set."
+  description = "The resolved Nexus API token, pulled either from the plaintext variable, the Azure Key Vault secret reference, or null if nexus_api_token_or_keyvault_secret_id was not set (the provider then needs QUMULO_NEXUS_API_TOKEN)."
 }

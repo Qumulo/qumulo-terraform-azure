@@ -101,6 +101,7 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Resources/subscriptions/resourceGroups/read",
           "Microsoft.Resources/subscriptions/resourceGroups/write",
           "Microsoft.Compute/virtualMachines/read",
+          "Microsoft.Compute/sshPublicKeys/read",
           "Microsoft.Compute/virtualMachines/write",
           "Microsoft.Compute/virtualMachines/delete",
           "Microsoft.Compute/virtualMachines/extensions/write",
@@ -623,6 +624,10 @@ executor automatically; in the Portal, add yourself here.)
   gallery itself, so a refreshed image definition or version deploys without a
   new grant. The gallery may live in another resource group or subscription;
   the assignment goes wherever the image is.
+- **Azure SSH key resource** (wrapper `ssh_public_key_id`): the wrapper reads
+  the node public key at plan time, so assign the deployer **Reader** on that
+  SSH key, wherever it lives. Before rotating to a different key resource,
+  assign Reader on the new key first; the plan fails without it.
 - **Private DNS zones** (wrapper `private_link_*_dns_zone_id`): assign the
   deployer **Private DNS Zone Contributor** on each zone.
 - **AzureAD-authenticated Terraform state**: assign the deployer **Storage

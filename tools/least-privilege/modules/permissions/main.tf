@@ -20,6 +20,7 @@ locals {
           "Microsoft.Resources/subscriptions/resourceGroups/write",
 
           "Microsoft.Compute/virtualMachines/read",
+          "Microsoft.Compute/sshPublicKeys/read",
           "Microsoft.Compute/virtualMachines/write",
           "Microsoft.Compute/virtualMachines/delete",
           "Microsoft.Compute/virtualMachines/extensions/write",

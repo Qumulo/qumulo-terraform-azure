@@ -55,8 +55,9 @@ provider "azapi" {
 }
 
 provider "qumulo" {
-  # OPTIONAL: auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus
-  # Fleet automatically. Leave both null to skip Nexus onboarding entirely. The token is resolved
+  # REQUIRED (provider 1.4.24+): a Nexus API token, from nexus_api_token_or_keyvault_secret_id or
+  # the QUMULO_NEXUS_API_TOKEN environment variable. The provider auto-mints a per-cluster Nexus
+  # registration key and onboards new clusters to Nexus Fleet automatically. The token is resolved
   # from Key Vault (or taken as plaintext) by module.secrets, the same mechanism used for the
   # cluster admin password -- see nexus_api_token_or_keyvault_secret_id.
   nexus_api_token  = module.secrets.resolved_token

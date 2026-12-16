@@ -108,6 +108,19 @@ Deployer and Deployer Storage)
   `deployer_caller_object_ids` to the members that run Terraform. The plan
   refuses to continue without it.
 
+**Added: Azure SSH key support** (wrapper `ssh_public_key_id`)
+- Qumulo CNQ Deployer gains `Microsoft.Compute/sshPublicKeys/read`.
+- When `ssh_public_key_id` is set, the deployer also gets Reader on that SSH
+  key resource, wherever it lives. The wrapper reads the key at plan time, and
+  without the grant the plan fails before anything is created.
+- New variable `ssh_public_key_id`, inherited from the wrapper's tfvars, and
+  added to the `wrapper_tfvars` output.
+
+Upgrade: set `ssh_public_key_id` in the wrapper's `terraform.tfvars`, then
+re-apply this module before the wrapper plan that switches to the key
+resource. Do the same before each later rotation to a different SSH key
+resource: the deployer can read only the key this module last granted.
+
 **Added: shared and versioned role definitions**
 - New submodule [`role-definitions`](role-definitions/) creates one set of the
   Qumulo CNQ custom roles to share across deployments, or to stage as a new
