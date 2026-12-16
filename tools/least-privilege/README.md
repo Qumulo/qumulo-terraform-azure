@@ -125,19 +125,10 @@ here is configured for that subscription only).
 
 ## Known limits
 
-- Provider releases through 1.4.13 have a defect in the pre-created-identity
-  path ([provider #790](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/790),
-  fix in [#795](https://github.com/Qumulo/terraform-provider-qumulo-cloud/pull/795)):
-  the provisioner logs in with the wrong identity and every operation fails.
-  Until a release carries the fix, pass the SAME identity for both
-  `cluster_node_identity_id` and `provisioner_identity_id` and give it the
-  union of both identities' grants.
-- Destroy on current provider releases fails at its final step trying to
-  delete a role this deployment mode never creates
-  ([provider #791](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/791));
-  all deployment resources are removed first. Do not simply re-run destroy
-  ([provider #792](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/792));
-  verify the resource group is empty, then remove the resource from state.
+- Older provider defects on this bring-your-own-identity path (the
+  provisioner logging in with the wrong identity, destroy failing on a role it
+  never created, and a re-run destroy dropping the cluster from state) were
+  fixed in 1.4.14 and 1.4.24; the wrapper requires 1.4.26 or later.
 - Scale-up, node replacement, and destroy run under the same grants; destroy
   of the resource group itself is not granted (this module owns the group).
 - The optional search appliance and threat-detection features are not covered;
