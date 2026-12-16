@@ -25,6 +25,27 @@ Each Terraform command writes its provider log and stderr to a log directory for
   - Variable files that come with the ref are removed, and tool configuration stays in a private
     temporary directory.
   - Once cleanup starts, interrupts are ignored, so a cancel cannot cut the destroy short.
+- **Optional steps** (`--step`, repeatable, run in order after the tag edit): each applies one
+  change, re-plans (no changes allowed) and recounts the floating IPs.
+  - `nodes=N`: change `node_count` in place, a scale up or down.
+  - `zones=1,2,3`: change `availability_zones`, which the provider always does as a full
+    replacement.
+  - `nodes=N,zones=Z`: both in one apply, one replacement.
+  - `replace`: the wrapper's replace trigger.
+
+  The full topology sequence, which covers scale up, scale down and replacement in both directions:
+
+  ```
+  --step nodes=3 --step zones=1,2,3 --step zones=1 --step nodes=1
+  ```
+
+  That is 1 node in one zone → 3 nodes (scale up) → 3 nodes across zones (replacement) → 3 nodes in
+  one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
+  used.
+- **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
+  must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
+  Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
+  not in Terraform's logs.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind.
 
 ## `tripwire/scan.sh`

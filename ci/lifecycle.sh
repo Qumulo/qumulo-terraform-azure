@@ -13,6 +13,15 @@
 #     [OIDC lane only] ACTIONS_ID_TOKEN_REQUEST_URL=... ACTIONS_ID_TOKEN_REQUEST_TOKEN=...
 #     bash lifecycle.sh --auth msi|oidc --ref <40-hex commit> --run-id <n> --attempt <n> \
 #                       --log-dir <dir> --owner <tag value> [--provider-version X.Y.Z] [--repo <url>]
+#                       [--step <change>]...
+#   Each --step applies one change after the tag edit, in order, and re-plans after it:
+#     nodes=N          node_count N (1 or 3-24): a scale, or part of a replacement with zones=
+#     zones=1,2,3      availability_zones (a full replacement)
+#     nodes=N,zones=Z  both in one apply (one replacement)
+#     replace          the wrapper's replace trigger (rebuild every node)
+#   After create and after every step, the floating IPs attached to the node NICs are counted and
+#   must equal floating_ip_count: qfsd moves them with the node identity at run time, so a missing
+#   Cluster Node grant shows up there, not in Terraform's logs.
 #
 # Afterwards the caller scans every *.tf.log and *.stderr in the log directory with the tripwire
 # (ci/tripwire/scan.sh); a hit fails the run even when this script passed. MANIFEST.sha256 in the log
@@ -32,6 +41,7 @@ set -uo pipefail
 
 repo="https://github.com/Qumulo/qumulo-terraform-azure.git"
 auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version=""
+steps=()
 
 die() { echo "lifecycle: $*" >&2; exit 3; }
 while [ $# -gt 0 ]; do
@@ -44,6 +54,7 @@ while [ $# -gt 0 ]; do
     --owner) owner=$2; shift 2 ;;
     --provider-version) provider_version=$2; shift 2 ;;
     --repo) repo=$2; shift 2 ;;
+    --step) steps+=("$2"); shift 2 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -55,6 +66,10 @@ done
 [[ "$attempt" =~ ^[0-9]{1,3}$ ]] || die "--attempt must be digits"
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
+for st in "${steps[@]}"; do
+  [[ "$st" =~ ^(replace|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
+    || die "--step must be replace, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
+done
 [[ "$repo" =~ ^https://github\.com/Qumulo/qumulo-terraform-azure(\.git)?$ ]] || die "--repo must be the Azure wrapper"
 [ -n "$log_dir" ] || die "--log-dir is required"
 [ -n "${LP_TFVARS:-}" ] || die "LP_TFVARS is empty"
@@ -205,6 +220,9 @@ tf() { # $1 step name, rest: terraform arguments
   return "$rc"
 }
 vars=(-var-file="$work/ci.tfvars")
+# Optional steps change one setting each through a second file, which outranks the first.
+: >"$work/step.tfvars"
+vars+=(-var-file="$work/step.tfvars")
 
 # --- Destroy and leak check, whatever happened before ---------------------------------------------
 leak=0
@@ -253,6 +271,22 @@ finish() {
 trap finish EXIT
 trap 'result=3; exit' INT TERM
 
+# Floating IPs actually attached: secondary IP configurations across the cluster's node NICs.
+want_floats=$(sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$work/ci.tfvars" | tail -1)
+want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
+check_floats() { # $1 step name
+  local got tries=0
+  [ "$want_floats" -gt 0 ] || return 0
+  # qfsd attaches them after formation; give it up to 15 minutes.
+  while :; do
+    got=$(az network nic list -g "$rg" --query "[?tags.ci_run=='$run_tag' || starts_with(name, '$name-')].ipConfigurations[?primary==\`false\`] | [] | length(@)" -o tsv 2>>"$log_dir/floats.stderr") || got=error
+    [ "$got" = "$want_floats" ] && { step floats "ok ($got attached after $1)"; return 0; }
+    tries=$((tries + 1)); [ "$tries" -ge 30 ] && break
+    sleep 30
+  done
+  step floats "FAILED after $1 ($got attached, want $want_floats)"; result=1
+}
+
 # --- Lifecycle ----------------------------------------------------------------------------------
 if ! tf init init -no-color -backend-config="$work/backend.hcl"; then
   step init FAILED; result=3; exit
@@ -269,6 +303,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
   step apply FAILED; result=1; exit
 fi
 step apply ok
+check_floats create
 
 tf replan plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
 case "$rc" in
@@ -284,5 +319,31 @@ if tf tagedit apply -no-color -auto-approve "${vars[@]}"; then
 else
   step tag-edit FAILED; result=1
 fi
+
+# Each step writes one change to step.tfvars (which outranks the run's own file), applies it,
+# re-plans, and checks the floating IPs.
+for st in "${steps[@]}"; do
+  [ "$result" = 0 ] || break
+  n="${st//[=,]/-}"
+  case "$st" in
+    replace) echo "node_replacement_when_changed = \"$run_tag-$n\"" >>"$work/step.tfvars" ;;
+    *)
+      for kv in ${st//,zones=/ zones=}; do
+        case "$kv" in
+          nodes=*) sed -i '/^node_count *=/d' "$work/step.tfvars"; echo "node_count = ${kv#nodes=}" >>"$work/step.tfvars" ;;
+          zones=*) z=${kv#zones=}; sed -i '/^availability_zones *=/d' "$work/step.tfvars"
+                   echo "availability_zones = [\"${z//,/\", \"}\"]" >>"$work/step.tfvars" ;;
+        esac
+      done ;;
+  esac
+  if tf "step-$n" apply -no-color -auto-approve "${vars[@]}"; then
+    step "$n" ok
+    tf "step-$n-replan" plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
+    [ "$rc" = 0 ] && step replan "ok (no changes)" || { step replan "FAILED after $n"; result=1; }
+    check_floats "$n"
+  else
+    step "$n" FAILED; result=1
+  fi
+done
 
 exit  # the EXIT trap destroys, checks for leftovers and reports
