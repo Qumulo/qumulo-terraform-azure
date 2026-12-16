@@ -450,14 +450,14 @@ variable "networking_mode" {
 }
 
 variable "nexus_account_id" {
-  description = "OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Only relevant when nexus_api_token_or_keyvault_secret_id is set; omit to let the provider auto-resolve the organization from the token's binding."
+  description = "OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Omit to let the provider auto-resolve the organization from the token's binding."
   type        = number
   default     = null
   nullable    = true
 }
 
 variable "nexus_api_token_or_keyvault_secret_id" {
-  description = "OPTIONAL: Qumulo Nexus API token, provided as plaintext, an Azure Key Vault secret resource ID (<key_vault_resource_id>/secrets/<secret_name>), or a Key Vault secret URI (https://<vault>.vault.azure.net/secrets/<secret_name>/<version>). Resolved the same way as admin_pwd_or_keyvault_secret_id -- see that variable for the URI-version caveat. When set, the provider auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus Fleet automatically. Leave null to skip Nexus onboarding entirely. Best practice is to store the token (it is long-lived) in Key Vault and reference it here rather than passing plaintext."
+  description = "REQUIRED unless QUMULO_NEXUS_API_TOKEN is set in the environment: the qumulo provider refuses to run without a Nexus API token (since provider 1.4.24). Qumulo Nexus API token, provided as plaintext, an Azure Key Vault secret resource ID (<key_vault_resource_id>/secrets/<secret_name>), or a Key Vault secret URI (https://<vault>.vault.azure.net/secrets/<secret_name>/<version>). Resolved the same way as admin_pwd_or_keyvault_secret_id -- see that variable for the URI-version caveat. The provider auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus Fleet automatically. Null is accepted only so the token can come from QUMULO_NEXUS_API_TOKEN instead; with neither, plan fails with "Missing Nexus API token". Best practice is to store the token (it is long-lived) in Key Vault and reference it here rather than passing plaintext."
   type        = string
   sensitive   = true
   default     = null
@@ -526,7 +526,7 @@ variable "nsg_allow_ingress_icmp" {
 }
 
 variable "persistent_storage_resource_group" {
-  description = "OPTIONAL: Resource group containing persistent storage accounts and Key Vault, if different from resource_group_name."
+  description = "OPTIONAL: For clusters adopted from azure-terraform-cnq only: the resource group where that cluster's persistent storage accounts already live, when it differs from resource_group_name. It does not place anything: a new cluster's storage accounts and Key Vault are always created in resource_group_name. Leave it null for a new cluster; setting it there makes later updates and destroy look for the accounts in the wrong group and refuse to run."
   type        = string
   default     = null
   nullable    = true

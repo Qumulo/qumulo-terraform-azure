@@ -27,7 +27,7 @@ variable "admin_pwd_or_keyvault_secret_id" {
 }
 
 variable "nexus_api_token_or_keyvault_secret_id" {
-  description = "OPTIONAL: Provide either a plaintext Nexus API token, the resource ID of an Azure Key Vault secret, or a Key Vault secret URI. Null skips Nexus onboarding entirely."
+  description = "OPTIONAL: Provide either a plaintext Nexus API token, the resource ID of an Azure Key Vault secret, or a Key Vault secret URI. Null only when the provider gets the token from QUMULO_NEXUS_API_TOKEN; the provider requires a token."
   type        = string
   sensitive   = true
   default     = null

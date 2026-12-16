@@ -22,7 +22,7 @@
 
 # This module resolves TWO independent secrets the same way: the cluster admin password
 # (admin_pwd_or_keyvault_secret_id, always required) and the Nexus API token
-# (nexus_api_token_or_keyvault_secret_id, optional -- null skips Nexus onboarding). Each gets its
+# (nexus_api_token_or_keyvault_secret_id; null only when QUMULO_NEXUS_API_TOKEN supplies it). Each gets its
 # own parallel set of locals/data sources (pwd_* / token_*) rather than a shared parameterized
 # block, since the two differ in the JSON key they unwrap ("password" vs "token") and in whether
 # null is a valid input. can(regex(...)) safely evaluates to false (not an error) when the
@@ -108,7 +108,7 @@ locals {
     local.token_raw_keyvault_secret
   ) : null
 
-  # Null (the default) passes straight through -- Nexus onboarding is skipped entirely.
+  # Null passes straight through, so the provider can take the token from QUMULO_NEXUS_API_TOKEN.
   final_token = local.token_is_keyvault_ref ? local.token_parsed_keyvault_secret : var.nexus_api_token_or_keyvault_secret_id
 }
 
