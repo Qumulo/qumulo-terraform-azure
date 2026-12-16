@@ -18,6 +18,7 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Deployer Subscription` | subscription (reads + soft-delete purge) | deployer principal |
 | Custom role `Qumulo CNQ Deployer Network` | cluster virtual network | deployer principal |
 | Custom role `Qumulo CNQ Deployer Storage` (optional) | persistent-storage resource group | deployer principal |
+| Custom role `Qumulo CNQ Deployer Capacity Reservation` (optional) | capacity reservation group | deployer principal |
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
@@ -29,6 +30,67 @@ The node and provisioner identity outputs plug into the wrapper's
 the qumulo provider skip all of its own role management: no subscription-scope
 subnet-join custom role, no built-in-role assignments to VM identities, and no
 permission preflight. The `wrapper_tfvars` output lists exactly what to set.
+
+## Who holds what
+
+Three principals take part in a deployment, but the wrapper's `terraform.tfvars`
+names only two of them. The third, the deployer, is whoever runs `terraform`, so
+it is never a tfvars value.
+
+### Roles to principals
+
+| Custom role | Scope | Held by | Appears in wrapper tfvars as |
+|---|---|---|---|
+| `Qumulo CNQ Deployer` | deployment resource group | deployer | -- (it is the principal running terraform) |
+| `Qumulo CNQ Deployer Subscription` | subscription | deployer | -- |
+| `Qumulo CNQ Deployer Network` | cluster virtual network | deployer | -- |
+| `Qumulo CNQ Deployer Storage` (only with `persistent_storage_resource_group`) | persistent-storage resource group | deployer | -- |
+| `Qumulo CNQ Deployer Capacity Reservation` (only with `capacity_reservation_group_id`) | capacity reservation group | deployer | -- |
+| `Qumulo CNQ Cluster Node` | deployment resource group | node identity `<rg>-node` | `cluster_node_identity_id` |
+| `Qumulo CNQ Subnet Join` | cluster virtual network | node identity `<rg>-node` | `cluster_node_identity_id` |
+
+The `Deployer` roles (four of them, or five with a capacity reservation
+group) belong together on the one principal that runs `terraform`. None of
+them goes on the node or provisioner identity.
+
+Built-in roles complete each identity:
+
+| Identity | Built-in roles (deployment resource group unless noted) | Wrapper tfvars |
+|---|---|---|
+| node `<rg>-node` | Key Vault Secrets User (or a Get/List access policy on an access-policy vault); Storage Blob Data Reader (on the persistent-storage resource group when that is set) | `cluster_node_identity_id` |
+| provisioner `<rg>-provisioner` | App Configuration Data Owner; Reader; Key Vault Secrets User (or a Get/List access policy) | `provisioner_identity_id` |
+
+The provisioner has no custom role; it needs only those built-ins.
+
+The `wrapper_tfvars` output prints the two identity IDs. Copy them into the wrapper:
+
+```hcl
+cluster_node_identity_id = "<output cluster_node_identity_id>"   # <rg>-node
+provisioner_identity_id  = "<output provisioner_identity_id>"    # <rg>-provisioner
+```
+
+Set both, or neither. With only one set, the provider still manages roles for
+the other identity, which the narrow deployer cannot do.
+
+### What ends up attached to each VM
+
+| VM | Identity attached | Who attaches it |
+|---|---|---|
+| Terraform runner | deployer `<rg>-deployer` (the `deployer_identity` output), or none if you deploy as a person or service principal through `deployer_principal_id` | you, once, before the first apply. Then pin it: `ARM_CLIENT_ID` + `ARM_USE_MSI=true` for azurerm, `AZURE_CLIENT_ID` for the qumulo provider. See the runner hint in [PERMISSIONS.md](PERMISSIONS.md). |
+| Provisioner VM (transient, one per create, update, scale or replace) | provisioner `<rg>-provisioner` | the provider, from `provisioner_identity_id` |
+| Cluster node VMs | node `<rg>-node` | the provider, from `cluster_node_identity_id`, on create, scale-up and replacement alike |
+
+Do not attach anything by hand to the provisioner or node VMs.
+
+Do not attach the node or provisioner identity to the runner. The deployer
+attaches them to the VMs it builds; the `assign/action` right for that is in the
+`Qumulo CNQ Deployer` role. The runner needs only the deployer identity, and the
+cluster VMs never need the deployer identity.
+
+Humans watching a deploy (`operator_principal_ids`, and the person who ran this
+module) get read-only access at the deployment resource group: Reader, App
+Configuration Data Reader and Log Analytics Reader. They are not attached to any
+VM.
 
 ## Usage
 
@@ -68,6 +130,12 @@ az ad user show --id person@example.com --query id -o tsv        # another user
 az ad sp show --id <appId> --query id -o tsv                     # service principal
 az identity show -g <rg> -n <name> --query principalId -o tsv    # managed identity
 ```
+
+## Upgrading
+
+New provider and wrapper releases sometimes need new grants. Before you
+upgrade, check [CHANGELOG.md](CHANGELOG.md) for the release you are moving to,
+then re-apply this module (or edit the roles in the Portal) first.
 
 ## Operators: watching and troubleshooting a deployment
 
