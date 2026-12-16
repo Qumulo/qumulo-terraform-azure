@@ -32,18 +32,20 @@ Each Terraform command writes its provider log and stderr to a log directory for
     replacement.
   - `nodes=N,zones=Z`: both in one apply, one replacement.
   - `replace`: the wrapper's replace trigger.
+  - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
+    replaced. The deployer needs Reader on the new key first.
 
   The full topology sequence, which covers scale up, scale down and replacement in both directions:
 
   ```
-  --step nodes=3 --step zones=1,2,3 --step zones=1 --step nodes=1
+  --step nodes=3 --step rotate-ssh-key --step zones=1,2,3 --step zones=1 --step nodes=1
   ```
 
-  That is 1 node in one zone → 3 nodes (scale up) → 3 nodes across zones (replacement) → 3 nodes in
-  one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
+  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → 3 nodes across zones
+  (replacement) → 3 nodes in one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
   used.
 - **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
-  must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
+  (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
   not in Terraform's logs.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind.

@@ -19,6 +19,8 @@
 #     zones=1,2,3      availability_zones (a full replacement)
 #     nodes=N,zones=Z  both in one apply (one replacement)
 #     replace          the wrapper's replace trigger (rebuild every node)
+#     rotate-ssh-key   set ssh_public_key_id to $LP_ROTATE_SSH_KEY_ID (an Azure SSH key resource);
+#                      must update in place: fails if any node VM is replaced
 #   After create and after every step, the floating IPs attached to the node NICs are counted and
 #   must equal floating_ip_count: qfsd moves them with the node identity at run time, so a missing
 #   Cluster Node grant shows up there, not in Terraform's logs.
@@ -67,8 +69,12 @@ done
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
 for st in "${steps[@]}"; do
-  [[ "$st" =~ ^(replace|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
-    || die "--step must be replace, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
+  [[ "$st" =~ ^(replace|rotate-ssh-key|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
+    || die "--step must be replace, rotate-ssh-key, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
+  if [ "$st" = rotate-ssh-key ]; then
+    [[ "${LP_ROTATE_SSH_KEY_ID:-}" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Compute/sshPublicKeys/[A-Za-z0-9._-]+$ ]] \
+      || die "--step rotate-ssh-key needs LP_ROTATE_SSH_KEY_ID set to an Azure SSH key resource ID"
+  fi
 done
 [[ "$repo" =~ ^https://github\.com/Qumulo/qumulo-terraform-azure(\.git)?$ ]] || die "--repo must be the Azure wrapper"
 [ -n "$log_dir" ] || die "--log-dir is required"
@@ -274,17 +280,20 @@ trap 'result=3; exit' INT TERM
 # Floating IPs actually attached: secondary IP configurations across the cluster's node NICs.
 want_floats=$(sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$work/ci.tfvars" | tail -1)
 want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
+node_vm_ids() { # the cluster's node VMs as "name vmId", sorted; a replaced node gets a new vmId
+  az vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].[name, vmId]" -o tsv 2>>"$log_dir/vms.stderr" | sort
+}
 check_floats() { # $1 step name
   local got tries=0
   [ "$want_floats" -gt 0 ] || return 0
   # qfsd attaches them after formation; give it up to 15 minutes.
   while :; do
-    got=$(az network nic list -g "$rg" --query "[?tags.ci_run=='$run_tag' || starts_with(name, '$name-')].ipConfigurations[?primary==\`false\`] | [] | length(@)" -o tsv 2>>"$log_dir/floats.stderr") || got=error
+    got=$(az network nic list -g "$rg" --query "[?tags.ci_run=='$run_tag' || starts_with(name, '$name-')].ipConfigurations[] | [?primary!=\`true\`] | length(@)" -o tsv 2>>"$log_dir/floats.stderr") || got=error
     [ "$got" = "$want_floats" ] && { step floats "ok ($got attached after $1)"; return 0; }
     tries=$((tries + 1)); [ "$tries" -ge 30 ] && break
     sleep 30
   done
-  step floats "FAILED after $1 ($got attached, want $want_floats)"; result=1
+  step floats "FAILED after $1 ($got attached, want $want_floats)"; result=1; floats_failed=1
 }
 
 # --- Lifecycle ----------------------------------------------------------------------------------
@@ -322,11 +331,17 @@ fi
 
 # Each step writes one change to step.tfvars (which outranks the run's own file), applies it,
 # re-plans, and checks the floating IPs.
+floats_failed=${floats_failed:-0}
 for st in "${steps[@]}"; do
-  [ "$result" = 0 ] || break
+  # A floating-IP shortfall is recorded but does not stop the remaining steps; anything else does.
+  [ "$result" = 0 ] || [ "$floats_failed" = 1 ] || break
   n="${st//[=,]/-}"
   case "$st" in
     replace) echo "node_replacement_when_changed = \"$run_tag-$n\"" >>"$work/step.tfvars" ;;
+    rotate-ssh-key)
+      vms_before=$(node_vm_ids)
+      sed -i '/^ssh_public_key_id *=/d' "$work/step.tfvars"
+      echo "ssh_public_key_id = \"$LP_ROTATE_SSH_KEY_ID\"" >>"$work/step.tfvars" ;;
     *)
       for kv in ${st//,zones=/ zones=}; do
         case "$kv" in
@@ -341,6 +356,15 @@ for st in "${steps[@]}"; do
     tf "step-$n-replan" plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     [ "$rc" = 0 ] && step replan "ok (no changes)" || { step replan "FAILED after $n"; result=1; }
     check_floats "$n"
+    if [ "$st" = rotate-ssh-key ]; then
+      vms_after=$(node_vm_ids)
+      if [ -n "$vms_before" ] && [ "$vms_before" = "$vms_after" ]; then
+        step rotation "ok (no node replaced: $(printf '%s\n' "$vms_after" | wc -l) VMs unchanged)"
+      else
+        step rotation "FAILED (node VMs changed or could not be listed)"; result=1
+        printf 'before:\n%s\nafter:\n%s\n' "$vms_before" "$vms_after" >"$log_dir/rotation-vms.txt"
+      fi
+    fi
   else
     step "$n" FAILED; result=1
   fi
