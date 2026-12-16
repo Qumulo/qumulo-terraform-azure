@@ -138,16 +138,16 @@ hooks_watch_shell = null
 # disable_keyvault_public_network_access  - (OPTIONAL) Disable public network access to the Key Vault the provider creates.
 # networking_mode                         - (OPTIONAL) Network management mode for cluster nodes ("host_managed" default or "qumulo_managed").
 # nsg_allow_ingress_icmp                  - (OPTIONAL) Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics.
-# persistent_storage_resource_group       - (OPTIONAL) Resource group containing persistent storage accounts and Key Vault, if different from resource_group_name.
+# persistent_storage_resource_group       - (OPTIONAL) For clusters adopted from azure-terraform-cnq only: where their storage accounts already live. Leave null for a new cluster.
 # private_link_appconfig_dns_zone_id      - (OPTIONAL) Resource ID of the privatelink.azconfig.io private DNS zone.
 # private_link_keyvault_dns_zone_id       - (OPTIONAL) Resource ID of the privatelink.vaultcore.azure.net private DNS zone.
 # marketplace_image / provisioner_marketplace_image - (OPTIONAL) Azure Marketplace image specs. Defaults to Ubuntu if unset. See examples/azure-rhel.tf for a populated RHEL 8/9 example, e.g.:
 #   marketplace_image = [{ publisher = "RedHat", offer = "RHEL", sku = "9-lvm-gen2", version = "latest" }]
 # naming                                  - (OPTIONAL) Custom naming templates for Azure resources.
-# nexus_api_token_or_keyvault_secret_id   - (OPTIONAL) Qumulo Nexus API token (provider-level), as plaintext, a Key Vault secret resource ID, or a Key Vault secret
-#                                            URI -- resolved the same way as admin_pwd_or_keyvault_secret_id. When set, auto-mints a per-cluster Nexus registration
-#                                            key and onboards to Nexus Fleet automatically.
-# nexus_account_id                        - (OPTIONAL) Qumulo Nexus organization ID (provider-level). Only relevant when nexus_api_token_or_keyvault_secret_id is set; omit to auto-resolve from the token.
+# nexus_api_token_or_keyvault_secret_id   - (REQUIRED unless QUMULO_NEXUS_API_TOKEN is set) Qumulo Nexus API token (provider-level), as plaintext, a Key Vault
+#                                            secret resource ID, or a Key Vault secret URI -- resolved the same way as admin_pwd_or_keyvault_secret_id. The provider
+#                                            requires a token (1.4.24+); it auto-mints a per-cluster Nexus registration key and onboards to Nexus Fleet.
+# nexus_account_id                        - (OPTIONAL) Qumulo Nexus organization ID (provider-level). Omit to auto-resolve from the token.
 # disable_appconfig_public_network_access = true
 # disable_keyvault_public_network_access  = true
 networking_mode                       = null
