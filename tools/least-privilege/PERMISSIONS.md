@@ -98,6 +98,7 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Compute/virtualMachines/write",
           "Microsoft.Compute/virtualMachines/delete",
           "Microsoft.Compute/virtualMachines/extensions/write",
+          "Microsoft.Compute/virtualMachines/extensions/read",
           "Microsoft.Compute/disks/read",
           "Microsoft.Compute/disks/write",
           "Microsoft.Compute/disks/delete",
@@ -167,7 +168,9 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Insights/DataCollectionRuleAssociations/Read",
           "Microsoft.Insights/DataCollectionRuleAssociations/Write",
           "Microsoft.Insights/DataCollectionRuleAssociations/Delete",
-          "Microsoft.Authorization/locks/read"
+          "Microsoft.Authorization/locks/read",
+          "Microsoft.Authorization/locks/write",
+          "Microsoft.Authorization/locks/delete"
         ],
         "notActions": [],
         "dataActions": [
@@ -258,11 +261,16 @@ Why each block:
   run fails); `secrets/update/action` disables old secret versions after each
   provisioner run; `secrets/delete` removes the legacy admin-password secret.
 - **Locks.** Management locks live under `Microsoft.Authorization`, which
-  Contributor does not carry. `locks/read` is always needed: refresh reads the
-  deletion-protection state and destroy checks for locks before deleting VMs
-  and storage accounts, even with `deletion_protection` off (without it you get
-  warnings, not failures). Add `Microsoft.Authorization/locks/write` and
-  `/delete` only when the wrapper's `deletion_protection` is on.
+  Contributor does not carry. All three are needed whether or not the
+  wrapper's `deletion_protection` is on: refresh reads the deletion-protection
+  state; the wrapper switches protection on and off in place, so that apply
+  needs `/write` and `/delete`; and the provider deletes its
+  `qumulo-deletion-protection` lock before deleting each VM and storage account,
+  protected or not. This lets the deployer remove any lock in the group; use an
+  Azure Policy or a lock at a higher scope for locks it must not remove.
+- **VM extensions.** The provider installs a monitoring agent on the
+  provisioner VM and polls the install, which needs `extensions/read` as well
+  as `/write` (without it you get a warning and no log-streaming confirmation).
 
 ## Step 4: Custom role "Qumulo CNQ Deployer Subscription" (subscription)
 
@@ -458,7 +466,10 @@ capacity reservation group, or the state storage account. Those are listed under
 When you assign **Qumulo CNQ Deployer**, the Portal adds a **Conditions** tab
 and asks **What user can do**. It asks because the role carries
 `Microsoft.Authorization/roleAssignments/write` and `/delete`, and Azure treats
-any role that can create role assignments as privileged. Constrain it.
+any role that can create role assignments as privileged. Constrain it. (The
+Terraform in this directory sets this condition for you; turn it off with
+`constrain_deployer_role_assignments = false` only if the deployer must grant
+other roles.)
 
 **What the deployer actually assigns.** With both `cluster_node_identity_id`
 and `provisioner_identity_id` set, as in this document, the provider creates
@@ -571,15 +582,23 @@ executor automatically; in the Portal, add yourself here.)
   secret reference): the deployer reads that secret at apply time, so grant it
   **Key Vault Secrets User** on the secret (RBAC vault) or a secrets **Get**
   access policy (policy vault) -- on whichever vault holds the password, which
-  is often not the deployment's vault.
-- **Separate persistent-storage resource group**: storage accounts, the Key
-  Vault, their private endpoints, and their locks land there. Create a reduced
+  is often not the deployment's vault. Also assign **Reader** on that vault:
+  the wrapper looks the vault up before reading the secret, and plan fails
+  without it.
+- **Nexus API token in Key Vault** (`nexus_api_token_or_keyvault_secret_id`
+  as a secret reference; the provider requires a token): the same grants as the
+  admin password, on the vault that holds the token.
+- **Separate persistent-storage resource group** (clusters adopted from
+  azure-terraform-cnq only; a new cluster's storage accounts and Key Vault are
+  always created in the deployment resource group): the adopted cluster's
+  storage accounts and Key Vault live there, and storage private endpoints are
+  placed there. Create a reduced
   copy of the step 3 role containing just
   `Microsoft.Resources/subscriptions/resourceGroups/read`, the
   `Microsoft.Storage` and `Microsoft.KeyVault` blocks (actions and data
   actions), `Microsoft.Network/networkInterfaces/read`, the
   `Microsoft.Network/privateEndpoints` block (including the DNS zone groups),
-  and `Microsoft.Authorization/locks/read`, and assign it there. The private
+  and `Microsoft.Authorization/locks/read`, `/write` and `/delete`, and assign it there. The private
   endpoint rights are needed even if you enable no private endpoints: destroy
   and rollback list and delete endpoints in this group every time, and destroy
   fails without them. Also move the node identity's Storage Blob Data Reader to

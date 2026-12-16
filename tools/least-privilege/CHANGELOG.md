@@ -18,7 +18,10 @@ when you upgrade.
 
 ## Unreleased
 
-Brings the grants in line with qumulo provider 1.4.38.
+Brings the grants in line with qumulo provider 1.4.39. Everything below was
+checked by a full create, update and destroy of a new cluster as a deployer
+holding only these grants, with no refused calls. The persistent-storage,
+capacity-reservation and customer-vault grants were not part of that run.
 
 **Added: Qumulo CNQ Deployer** (deployment resource group)
 - `Microsoft.Compute/proximityPlacementGroups/read` and `/delete`. Since
@@ -29,9 +32,12 @@ Brings the grants in line with qumulo provider 1.4.38.
 - `Microsoft.Compute/diskEncryptionSets/read`. Destroy, rollback and tag
   updates look up the cluster's disk encryption set. Without it they log a
   warning.
-- `Microsoft.Authorization/locks/read` is now granted even with
-  `deletion_protection` off. Refresh and destroy read locks either way.
-  Without it they log warnings.
+- `Microsoft.Authorization/locks/read`. Refresh and destroy read locks
+  whether or not deletion protection is on. Without it they log warnings.
+- `Microsoft.Compute/virtualMachines/extensions/read`. The provider installs
+  a monitoring agent on the provisioner VM and polls the install, which reads
+  the extension. Without it, the provider logs a warning and carries on
+  without confirming log streaming.
 - Data actions `Microsoft.KeyVault/vaults/secrets/recover/action`,
   `/update/action` and `/delete`. Without recover, a provisioner run fails when
   it rewrites a soft-deleted secret. Update disables old secret versions;
@@ -55,6 +61,52 @@ only when `persistent_storage_resource_group` is set)
 
 **Changed: customer Key Vault with access policies**
 - The deployer's secret permissions add `Recover`.
+
+**Added: read access the wrapper needs to referenced Key Vaults**
+- `Reader` on the vault holding the admin password. The wrapper looks the
+  vault up before reading the secret, which needs
+  `Microsoft.KeyVault/vaults/read`. **Without it, plan fails.** Not added
+  for the customer vault (`key_vault_id`), which already has it.
+- New inputs `nexus_api_token_or_keyvault_secret_id` and
+  `nexus_key_vault_id`, matching the wrapper's. Provider 1.4.39 requires a
+  Nexus API token. When it is kept in Key Vault, the deployer gets
+  `Key Vault Secrets User` on the secret (or a `Get` access policy) and
+  `Reader` on its vault.
+
+**Changed: lock write and delete are now always granted** (Qumulo CNQ
+Deployer and Deployer Storage)
+- `Microsoft.Authorization/locks/write` and `/delete` no longer depend on
+  `deletion_protection`. The wrapper switches deletion protection in place,
+  so the apply that turns it on or off needs these rights; a grant tied to
+  the variable would be missing in exactly that apply. The provider also
+  deletes its `qumulo-deletion-protection` lock before deleting each VM and
+  storage account, protected or not; without `/delete` those calls are
+  refused (warnings only).
+- **Effect:** the deployer can add and remove any management lock in those
+  resource groups, including locks you add yourself. Use an Azure Policy, or
+  a lock at a higher scope, if the deployer must not remove one.
+- `deletion_protection` is still accepted here, so the shared
+  `terraform.tfvars` keeps working, but it no longer changes any grant.
+
+**Changed: the Qumulo CNQ Deployer assignment now carries a condition**
+- The Deployer role needs `roleAssignments/write` and `/delete` at the
+  deployment resource group, because the provider grants the principal
+  running Terraform App Configuration Data Reader. Until now the Terraform
+  path set no condition (only the Portal steps in PERMISSIONS.md did), so
+  anyone holding a deployer token could assign themselves Owner on the group.
+- The module now sets the condition: the deployer can create and delete only
+  App Configuration Data Reader assignments, and only for itself.
+- **On upgrade, Terraform replaces the Deployer assignment** to add the
+  condition. The deployer has no rights in the group for a few seconds, so
+  apply the module when no deployment is running.
+- **Setups where the deployer must grant other roles fail with the
+  condition**, for example `qumulo_threat_detection_azure`, which grants Key
+  Vault Secrets User to its appliance identity. Set
+  `constrain_deployer_role_assignments = false` for those until the module
+  supports them.
+- With a group as the deployer (`deployer_principal_type = "Group"`), set
+  `deployer_caller_object_ids` to the members that run Terraform. The plan
+  refuses to continue without it.
 
 ## v1.4.5
 

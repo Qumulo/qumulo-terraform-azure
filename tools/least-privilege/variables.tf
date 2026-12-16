@@ -16,6 +16,24 @@ variable "admin_pwd_or_keyvault_secret_id" {
   sensitive   = true
 }
 
+variable "nexus_api_token_or_keyvault_secret_id" {
+  description = "OPTIONAL: The wrapper's nexus_api_token_or_keyvault_secret_id. When it references a Key Vault secret, the deployer is granted read access to it (Key Vault Secrets User on the secret, or a Get access policy) and Reader on its vault. A plaintext token grants nothing and is not used."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "nexus_key_vault_id" {
+  description = "OPTIONAL: Resource ID of the Key Vault holding the Nexus API token, needed only when nexus_api_token_or_keyvault_secret_id is a secret URI, which does not name the vault's resource group."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.nexus_key_vault_id != null || var.nexus_api_token_or_keyvault_secret_id == null || !startswith(coalesce(var.nexus_api_token_or_keyvault_secret_id, "-"), "https://")
+    error_message = "nexus_api_token_or_keyvault_secret_id is a Key Vault secret URI, which does not carry the vault's resource group. Set nexus_key_vault_id to that vault's resource ID."
+  }
+}
+
 variable "azure_subscription_id" {
   description = "Subscription the deployment lands in."
   type        = string
@@ -84,8 +102,25 @@ variable "deployer_principal_type" {
   }
 }
 
+variable "constrain_deployer_role_assignments" {
+  description = "Put a condition on the Qumulo CNQ Deployer assignment so the deployer can create and delete only one kind of role assignment: App Configuration Data Reader for itself, the one the provider makes. Leave true. Set false only if something else the deployer runs needs other role assignments in the deployment resource group (for example qumulo_threat_detection_azure, which grants Key Vault Secrets User to its appliance identity); then extend the condition instead if you can, as PERMISSIONS.md describes."
+  type        = bool
+  default     = true
+}
+
+variable "deployer_caller_object_ids" {
+  description = "OPTIONAL: Object IDs of the principals that actually run Terraform as the deployer, which the provider grants App Configuration Data Reader. Defaults to the deployer's own principal, which is right for the created identity, a service principal, or a user. Required when deployer_principal_type is Group: list the members (users or service principals) that run Terraform, since the provider assigns the role to the caller, not the group."
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition     = var.deployer_caller_object_ids == null || alltrue([for id in coalesce(var.deployer_caller_object_ids, []) : can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", id))])
+    error_message = "deployer_caller_object_ids must be object IDs (GUIDs)."
+  }
+}
+
 variable "deletion_protection" {
-  description = "Grant the lock actions the provider needs when the wrapper's deletion_protection is enabled (management locks on VMs and storage accounts)."
+  description = "Kept so the wrapper's terraform.tfvars, which sets it, still applies here. It no longer changes any grant: the lock write and delete actions are always granted, because the wrapper switches deletion_protection in place and that apply needs them."
   type        = bool
   default     = false
 }
