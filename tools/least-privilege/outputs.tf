@@ -23,13 +23,19 @@ output "deployer_identity" {
 }
 
 output "deployer_role_definition_ids" {
-  description = "The custom role definitions granted to the deployer principal."
+  description = "The custom role definitions granted to the deployer principal, created here or supplied in role_definitions."
   value = {
-    resource_group     = azurerm_role_definition.deployer.role_definition_resource_id
-    subscription       = azurerm_role_definition.deployer_subscription.role_definition_resource_id
-    network            = azurerm_role_definition.deployer_network.role_definition_resource_id
-    persistent_storage = var.persistent_storage_resource_group == null ? null : azurerm_role_definition.deployer_storage[0].role_definition_resource_id
+    resource_group       = local.role_definition_ids.deployer
+    subscription         = local.role_definition_ids.deployer_subscription
+    network              = local.role_definition_ids.deployer_network
+    persistent_storage   = var.persistent_storage_resource_group == null ? null : local.role_definition_ids.deployer_storage
+    capacity_reservation = var.capacity_reservation_group_id == null ? null : local.role_definition_ids.deployer_capacity_reservation
   }
+}
+
+output "role_definition_ids" {
+  description = "Every custom role this deployment uses, by role key (null for roles it does not need)."
+  value       = local.role_definition_ids
 }
 
 output "wrapper_tfvars" {

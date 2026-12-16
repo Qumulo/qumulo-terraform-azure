@@ -108,6 +108,24 @@ Deployer and Deployer Storage)
   `deployer_caller_object_ids` to the members that run Terraform. The plan
   refuses to continue without it.
 
+**Added: shared and versioned role definitions**
+- New submodule [`role-definitions`](role-definitions/) creates one set of the
+  Qumulo CNQ custom roles to share across deployments, or to stage as a new
+  version before an upgrade. Role definition IDs are derived from the
+  subscription, role and `name_suffix`, so they are known before apply.
+- New input `role_definitions`: give it the submodule's `role_definitions`
+  output and this module creates no roles, only identities and assignments.
+  The plan fails if a role is missing or lacks an action this deployment
+  needs.
+- **Nothing changes unless you set `role_definitions`.** Role names, IDs and
+  assignments stay as they are; the role definitions gained a `count`, and
+  `moved` blocks carry existing state across.
+- Moving the cluster node identity to another set creates its new
+  assignments before deleting the old ones, so running clusters keep
+  floating-IP rights throughout.
+- The module, and the submodule, now need Terraform 1.11 or later, the same
+  as the wrapper.
+
 ## v1.4.5
 
 - Removed `provisioner_custom_image_id`. `custom_image_id` now also supplies

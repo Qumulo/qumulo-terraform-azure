@@ -128,136 +128,120 @@ resource "azurerm_user_assigned_identity" "provisioner" {
 }
 
 #=======================================================================================
+# Custom roles. By default this module creates its own set for the deployment, named with
+# name_suffix. Set role_definitions to use an existing set instead -- for example one created once
+# by the role-definitions submodule and shared by several deployments, or a versioned set staged for
+# an upgrade. The permissions themselves live in modules/permissions, which both paths read.
+#=======================================================================================
+
+module "permissions" {
+  source = "./modules/permissions"
+
+  include_soft_delete_purge = var.include_soft_delete_purge
+}
+
+locals {
+  create_role_definitions = var.role_definitions == null
+  role_permissions        = module.permissions.roles
+
+  #The roles this deployment assigns. Storage and capacity reservation only when used.
+  required_role_keys = concat(
+    ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
+    var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
+    var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+  )
+
+  #Supplied definitions may be given as a GUID or any role-definition resource ID; assignments use
+  #the subscription-scoped form, which also resolves roles defined at a management group.
+  supplied_role_guids = local.create_role_definitions ? {} : {
+    for k, v in var.role_definitions : k => lower(regex("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$", v)[0])
+  }
+
+  role_definition_ids = local.create_role_definitions ? {
+    deployer                      = azurerm_role_definition.deployer[0].role_definition_resource_id
+    deployer_subscription         = azurerm_role_definition.deployer_subscription[0].role_definition_resource_id
+    deployer_network              = azurerm_role_definition.deployer_network[0].role_definition_resource_id
+    subnet_join                   = azurerm_role_definition.subnet_join[0].role_definition_resource_id
+    cluster_node                  = azurerm_role_definition.cluster_node[0].role_definition_resource_id
+    deployer_storage              = try(azurerm_role_definition.deployer_storage[0].role_definition_resource_id, null)
+    deployer_capacity_reservation = try(azurerm_role_definition.deployer_capacity_reservation[0].role_definition_resource_id, null)
+    } : {
+    for k in keys(module.permissions.roles) : k => (
+      contains(keys(local.supplied_role_guids), k)
+      ? "/subscriptions/${var.azure_subscription_id}/providers/Microsoft.Authorization/roleDefinitions/${local.supplied_role_guids[k]}"
+      : null
+    )
+  }
+}
+
+#Existing users keep their roles: these addresses gained a count, nothing is replaced.
+moved {
+  from = azurerm_role_definition.deployer
+  to   = azurerm_role_definition.deployer[0]
+}
+
+moved {
+  from = azurerm_role_definition.deployer_subscription
+  to   = azurerm_role_definition.deployer_subscription[0]
+}
+
+moved {
+  from = azurerm_role_definition.deployer_network
+  to   = azurerm_role_definition.deployer_network[0]
+}
+
+moved {
+  from = azurerm_role_definition.subnet_join
+  to   = azurerm_role_definition.subnet_join[0]
+}
+
+moved {
+  from = azurerm_role_definition.cluster_node
+  to   = azurerm_role_definition.cluster_node[0]
+}
+
+#Each supplied definition must grant at least what this deployment's settings need (
+#include_soft_delete_purge change the lists). Wildcards and NotActions are honoured; extra rights
+#are the owner's choice and are allowed.
+data "azurerm_role_definition" "supplied" {
+  for_each = local.create_role_definitions ? {} : { for k in local.required_role_keys : k => local.supplied_role_guids[k] if contains(keys(local.supplied_role_guids), k) }
+
+  role_definition_id = each.value
+  scope              = local.subscription_scope
+
+  lifecycle {
+    postcondition {
+      condition = alltrue(concat(
+        [for a in local.role_permissions[each.key].actions :
+          anytrue([for p in flatten(self.permissions[*].actions) : can(regex("(?i)^${replace(replace(p, ".", "\\."), "*", ".*")}$", a))]) &&
+          !anytrue([for p in flatten(self.permissions[*].not_actions) : can(regex("(?i)^${replace(replace(p, ".", "\\."), "*", ".*")}$", a))])
+        ],
+        [for a in local.role_permissions[each.key].data_actions :
+          anytrue([for p in flatten(self.permissions[*].data_actions) : can(regex("(?i)^${replace(replace(p, ".", "\\."), "*", ".*")}$", a))]) &&
+          !anytrue([for p in flatten(self.permissions[*].not_data_actions) : can(regex("(?i)^${replace(replace(p, ".", "\\."), "*", ".*")}$", a))])
+        ],
+      ))
+      error_message = "The role definition supplied for ${each.key} (${self.name}) lacks actions this deployment needs. Re-create it with the role-definitions submodule using the same include_soft_delete_purge setting, or see PERMISSIONS.md."
+    }
+  }
+}
+
+#=======================================================================================
 # Custom role: deployer, resource-group scope
 #=======================================================================================
 
 resource "azurerm_role_definition" "deployer" {
-  name        = "Qumulo CNQ Deployer (${local.suffix})"
+  count = local.create_role_definitions ? 1 : 0
+
+  name        = "${local.role_permissions.deployer.name} (${local.suffix})"
   scope       = local.resource_group_id
-  description = "Minimum resource-group permissions to deploy and operate a CNQ cluster with the qumulo terraform provider and wrapper."
+  description = local.role_permissions.deployer.description
 
   assignable_scopes = [local.resource_group_id]
 
   permissions {
-    actions = concat(
-      [
-        "Microsoft.Resources/subscriptions/resourceGroups/read",
-        "Microsoft.Resources/subscriptions/resourceGroups/write",
-
-        "Microsoft.Compute/virtualMachines/read",
-        "Microsoft.Compute/virtualMachines/write",
-        "Microsoft.Compute/virtualMachines/delete",
-        "Microsoft.Compute/virtualMachines/extensions/write",
-        #Polling the provisioner's monitoring-agent install (and Threat Detection's SSH extension) reads
-        #the extension; without it the provider warns and loses log streaming confirmation.
-        "Microsoft.Compute/virtualMachines/extensions/read",
-        "Microsoft.Compute/disks/read",
-        "Microsoft.Compute/disks/write",
-        "Microsoft.Compute/disks/delete",
-        #Destroy and rollback look for a legacy proximity placement group on every cluster and
-        #delete it when found (provider 1.4.32+); without read they log a misleading warning.
-        "Microsoft.Compute/proximityPlacementGroups/read",
-        "Microsoft.Compute/proximityPlacementGroups/delete",
-        #Destroy, rollback, and tag updates look up the cluster's disk encryption set.
-        "Microsoft.Compute/diskEncryptionSets/read",
-
-        "Microsoft.Network/networkInterfaces/read",
-        "Microsoft.Network/networkInterfaces/write",
-        "Microsoft.Network/networkInterfaces/delete",
-        "Microsoft.Network/networkInterfaces/join/action",
-        "Microsoft.Network/networkSecurityGroups/read",
-        "Microsoft.Network/networkSecurityGroups/write",
-        "Microsoft.Network/networkSecurityGroups/delete",
-        "Microsoft.Network/networkSecurityGroups/join/action",
-        "Microsoft.Network/applicationSecurityGroups/read",
-        "Microsoft.Network/applicationSecurityGroups/write",
-        "Microsoft.Network/applicationSecurityGroups/delete",
-        "Microsoft.Network/applicationSecurityGroups/joinIpConfiguration/action",
-        "Microsoft.Network/publicIPAddresses/read",
-        "Microsoft.Network/publicIPAddresses/write",
-        "Microsoft.Network/publicIPAddresses/delete",
-        "Microsoft.Network/publicIPAddresses/join/action",
-
-        "Microsoft.Network/privateEndpoints/read",
-        "Microsoft.Network/privateEndpoints/write",
-        "Microsoft.Network/privateEndpoints/delete",
-        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/read",
-        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/write",
-        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/delete",
-
-        "Microsoft.Storage/storageAccounts/read",
-        "Microsoft.Storage/storageAccounts/write",
-        "Microsoft.Storage/storageAccounts/delete",
-        "Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action",
-        "Microsoft.Storage/storageAccounts/listKeys/action",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/read",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/write",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/delete",
-
-        "Microsoft.KeyVault/vaults/read",
-        "Microsoft.KeyVault/vaults/write",
-        "Microsoft.KeyVault/vaults/delete",
-        "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
-        "Microsoft.AppConfiguration/configurationStores/read",
-        "Microsoft.AppConfiguration/configurationStores/write",
-        "Microsoft.AppConfiguration/configurationStores/delete",
-        "Microsoft.AppConfiguration/configurationStores/PrivateEndpointConnectionsApproval/action",
-        "Microsoft.AppConfiguration/configurationStores/keyValues/action",
-        "Microsoft.AppConfiguration/configurationStores/keyValues/write",
-        "Microsoft.AppConfiguration/configurationStores/keyValues/delete",
-
-        "Microsoft.ManagedIdentity/userAssignedIdentities/read",
-        "Microsoft.ManagedIdentity/userAssignedIdentities/write",
-        "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
-
-        "Microsoft.Authorization/roleAssignments/read",
-        "Microsoft.Authorization/roleAssignments/write",
-        "Microsoft.Authorization/roleAssignments/delete",
-        "Microsoft.Authorization/permissions/read",
-
-        "Microsoft.OperationalInsights/workspaces/read",
-        "Microsoft.OperationalInsights/workspaces/write",
-        "Microsoft.OperationalInsights/workspaces/delete",
-        "Microsoft.OperationalInsights/workspaces/tables/read",
-        "Microsoft.OperationalInsights/workspaces/tables/write",
-        "Microsoft.OperationalInsights/workspaces/sharedKeys/action",
-        "Microsoft.Insights/DataCollectionEndpoints/Read",
-        "Microsoft.Insights/DataCollectionEndpoints/Write",
-        "Microsoft.Insights/DataCollectionEndpoints/Delete",
-        "Microsoft.Insights/DataCollectionRules/Read",
-        "Microsoft.Insights/DataCollectionRules/Write",
-        "Microsoft.Insights/DataCollectionRules/Delete",
-        "Microsoft.Insights/DataCollectionRuleAssociations/Read",
-        "Microsoft.Insights/DataCollectionRuleAssociations/Write",
-        "Microsoft.Insights/DataCollectionRuleAssociations/Delete",
-
-        #Refresh reads deletion protection and destroy checks for locks even when
-        #deletion_protection is off.
-        "Microsoft.Authorization/locks/read",
-        #Always granted: deletion_protection is switched in place, so the apply that turns it on or
-        #off needs these rights, and the provider deletes its lock before each VM and storage-account
-        #delete whether or not protection is on.
-        "Microsoft.Authorization/locks/write",
-        "Microsoft.Authorization/locks/delete",
-      ],
-    )
-
-    data_actions = [
-      "Microsoft.KeyVault/vaults/secrets/getSecret/action",
-      "Microsoft.KeyVault/vaults/secrets/setSecret/action",
-      "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
-      #Recover a soft-deleted secret on write, disable old secret versions after each
-      #provisioner run, and remove the legacy admin-password secret.
-      "Microsoft.KeyVault/vaults/secrets/recover/action",
-      "Microsoft.KeyVault/vaults/secrets/update/action",
-      "Microsoft.KeyVault/vaults/secrets/delete",
-      "Microsoft.KeyVault/vaults/storageaccounts/read",
-      "Microsoft.KeyVault/vaults/storageaccounts/set/action",
-      "Microsoft.KeyVault/vaults/storageaccounts/delete",
-      "Microsoft.KeyVault/vaults/storageaccounts/sas/read",
-      "Microsoft.KeyVault/vaults/storageaccounts/sas/set/action",
-      "Microsoft.KeyVault/vaults/storageaccounts/sas/delete",
-    ]
+    actions      = local.role_permissions.deployer.actions
+    data_actions = local.role_permissions.deployer.data_actions
   }
 }
 
@@ -266,27 +250,17 @@ resource "azurerm_role_definition" "deployer" {
 #=======================================================================================
 
 resource "azurerm_role_definition" "deployer_subscription" {
-  name        = "Qumulo CNQ Deployer Subscription (${local.suffix})"
+  count = local.create_role_definitions ? 1 : 0
+
+  name        = "${local.role_permissions.deployer_subscription.name} (${local.suffix})"
   scope       = local.subscription_scope
-  description = "Subscription-level permissions for CNQ deployment: reads that have no resource-group scope, and soft-delete purges."
+  description = local.role_permissions.deployer_subscription.description
 
   assignable_scopes = [local.subscription_scope]
 
   permissions {
-    actions = concat(
-      [
-        "Microsoft.Resources/subscriptions/read",
-        "Microsoft.Resources/subscriptions/resources/read",
-        "Microsoft.Compute/skus/read",
-      ],
-      var.include_soft_delete_purge ? [
-        "Microsoft.KeyVault/deletedVaults/read",
-        "Microsoft.KeyVault/locations/deletedVaults/read",
-        "Microsoft.KeyVault/locations/deletedVaults/purge/action",
-        "Microsoft.AppConfiguration/locations/deletedConfigurationStores/read",
-        "Microsoft.AppConfiguration/locations/deletedConfigurationStores/purge/action",
-      ] : [],
-    )
+    actions      = local.role_permissions.deployer_subscription.actions
+    data_actions = local.role_permissions.deployer_subscription.data_actions
   }
 }
 
@@ -295,33 +269,32 @@ resource "azurerm_role_definition" "deployer_subscription" {
 #=======================================================================================
 
 resource "azurerm_role_definition" "deployer_network" {
-  name        = "Qumulo CNQ Deployer Network (${local.suffix})"
+  count = local.create_role_definitions ? 1 : 0
+
+  name        = "${local.role_permissions.deployer_network.name} (${local.suffix})"
   scope       = local.vnet_id
-  description = "Read and join the CNQ cluster's subnet, and link private DNS zones to its virtual network."
+  description = local.role_permissions.deployer_network.description
 
   assignable_scopes = [local.vnet_id]
 
   permissions {
-    actions = [
-      "Microsoft.Network/virtualNetworks/join/action",
-      "Microsoft.Network/virtualNetworks/subnets/read",
-      "Microsoft.Network/virtualNetworks/subnets/join/action",
-      "Microsoft.Network/virtualNetworks/checkIpAddressAvailability/read",
-    ]
+    actions      = local.role_permissions.deployer_network.actions
+    data_actions = local.role_permissions.deployer_network.data_actions
   }
 }
 
 resource "azurerm_role_definition" "subnet_join" {
-  name        = "Qumulo CNQ Subnet Join (${local.suffix})"
+  count = local.create_role_definitions ? 1 : 0
+
+  name        = "${local.role_permissions.subnet_join.name} (${local.suffix})"
   scope       = local.vnet_id
-  description = "Join the CNQ cluster's subnet."
+  description = local.role_permissions.subnet_join.description
 
   assignable_scopes = [local.vnet_id]
 
   permissions {
-    actions = [
-      "Microsoft.Network/virtualNetworks/subnets/join/action",
-    ]
+    actions      = local.role_permissions.subnet_join.actions
+    data_actions = local.role_permissions.subnet_join.data_actions
   }
 }
 
@@ -330,66 +303,17 @@ resource "azurerm_role_definition" "subnet_join" {
 #=======================================================================================
 
 resource "azurerm_role_definition" "deployer_storage" {
-  count = var.persistent_storage_resource_group == null ? 0 : 1
+  count = local.create_role_definitions && var.persistent_storage_resource_group != null ? 1 : 0
 
-  name        = "Qumulo CNQ Deployer Storage (${local.suffix})"
+  name        = "${local.role_permissions.deployer_storage.name} (${local.suffix})"
   scope       = local.persistent_storage_scope
-  description = "Minimum permissions on the persistent-storage resource group: storage accounts, the Key Vault, and their locks."
+  description = local.role_permissions.deployer_storage.description
 
   assignable_scopes = [local.persistent_storage_scope]
 
   permissions {
-    actions = concat(
-      [
-        "Microsoft.Resources/subscriptions/resourceGroups/read",
-        "Microsoft.Storage/storageAccounts/read",
-        "Microsoft.Storage/storageAccounts/write",
-        "Microsoft.Storage/storageAccounts/delete",
-        "Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action",
-        "Microsoft.Storage/storageAccounts/listKeys/action",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/read",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/write",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/delete",
-        "Microsoft.KeyVault/vaults/read",
-        "Microsoft.KeyVault/vaults/write",
-        "Microsoft.KeyVault/vaults/delete",
-        "Microsoft.KeyVault/vaults/PrivateEndpointConnectionsApproval/action",
-
-        #Storage and Key Vault private endpoints live in this group. Destroy and rollback list
-        #and delete them here even when none were enabled, and fail without these rights.
-        "Microsoft.Network/networkInterfaces/read",
-        "Microsoft.Network/privateEndpoints/read",
-        "Microsoft.Network/privateEndpoints/write",
-        "Microsoft.Network/privateEndpoints/delete",
-        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/read",
-        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/write",
-        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups/delete",
-
-        "Microsoft.Authorization/locks/read",
-        #Always granted: deletion_protection is switched in place, so the apply that turns it on or
-        #off needs these rights, and the provider deletes its lock before each VM and storage-account
-        #delete whether or not protection is on.
-        "Microsoft.Authorization/locks/write",
-        "Microsoft.Authorization/locks/delete",
-      ],
-    )
-
-    data_actions = [
-      "Microsoft.KeyVault/vaults/secrets/getSecret/action",
-      "Microsoft.KeyVault/vaults/secrets/setSecret/action",
-      "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
-      #Recover a soft-deleted secret on write, disable old secret versions after each
-      #provisioner run, and remove the legacy admin-password secret.
-      "Microsoft.KeyVault/vaults/secrets/recover/action",
-      "Microsoft.KeyVault/vaults/secrets/update/action",
-      "Microsoft.KeyVault/vaults/secrets/delete",
-      "Microsoft.KeyVault/vaults/storageaccounts/read",
-      "Microsoft.KeyVault/vaults/storageaccounts/set/action",
-      "Microsoft.KeyVault/vaults/storageaccounts/delete",
-      "Microsoft.KeyVault/vaults/storageaccounts/sas/read",
-      "Microsoft.KeyVault/vaults/storageaccounts/sas/set/action",
-      "Microsoft.KeyVault/vaults/storageaccounts/sas/delete",
-    ]
+    actions      = local.role_permissions.deployer_storage.actions
+    data_actions = local.role_permissions.deployer_storage.data_actions
   }
 }
 
@@ -398,19 +322,17 @@ resource "azurerm_role_definition" "deployer_storage" {
 #=======================================================================================
 
 resource "azurerm_role_definition" "cluster_node" {
-  name        = "Qumulo CNQ Cluster Node (${local.suffix})"
+  count = local.create_role_definitions ? 1 : 0
+
+  name        = "${local.role_permissions.cluster_node.name} (${local.suffix})"
   scope       = local.resource_group_id
-  description = "Minimum permissions for Qumulo Core's floating-IP management on cluster node NICs."
+  description = local.role_permissions.cluster_node.description
 
   assignable_scopes = [local.resource_group_id]
 
   permissions {
-    actions = [
-      "Microsoft.Network/networkInterfaces/read",
-      "Microsoft.Network/networkInterfaces/write",
-      "Microsoft.Network/applicationSecurityGroups/joinIpConfiguration/action",
-      "Microsoft.Network/networkSecurityGroups/join/action",
-    ]
+    actions      = local.role_permissions.cluster_node.actions
+    data_actions = local.role_permissions.cluster_node.data_actions
   }
 }
 
@@ -457,7 +379,7 @@ locals {
 
 resource "azurerm_role_assignment" "deployer_resource_group" {
   scope                            = local.resource_group_id
-  role_definition_id               = azurerm_role_definition.deployer.role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.deployer
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
@@ -477,7 +399,7 @@ resource "azurerm_role_assignment" "deployer_persistent_storage" {
   count = var.persistent_storage_resource_group == null ? 0 : 1
 
   scope                            = local.persistent_storage_scope
-  role_definition_id               = azurerm_role_definition.deployer_storage[0].role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.deployer_storage
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
@@ -485,7 +407,7 @@ resource "azurerm_role_assignment" "deployer_persistent_storage" {
 
 resource "azurerm_role_assignment" "deployer_subscription" {
   scope                            = local.subscription_scope
-  role_definition_id               = azurerm_role_definition.deployer_subscription.role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.deployer_subscription
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
@@ -493,7 +415,7 @@ resource "azurerm_role_assignment" "deployer_subscription" {
 
 resource "azurerm_role_assignment" "deployer_network" {
   scope                            = local.vnet_id
-  role_definition_id               = azurerm_role_definition.deployer_network.role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.deployer_network
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
@@ -547,19 +469,17 @@ locals {
 }
 
 resource "azurerm_role_definition" "deployer_capacity_reservation" {
-  count = var.capacity_reservation_group_id == null ? 0 : 1
+  count = local.create_role_definitions && var.capacity_reservation_group_id != null ? 1 : 0
 
-  name        = "Qumulo CNQ Deployer Capacity Reservation (${local.suffix})"
+  name        = "${local.role_permissions.deployer_capacity_reservation.name} (${local.suffix})"
   scope       = local.capacity_reservation_group_rg_id
-  description = "Place CNQ node VMs in a capacity reservation group."
+  description = local.role_permissions.deployer_capacity_reservation.description
 
   assignable_scopes = [local.capacity_reservation_group_rg_id]
 
   permissions {
-    actions = [
-      "Microsoft.Compute/capacityReservationGroups/read",
-      "Microsoft.Compute/capacityReservationGroups/deploy/action",
-    ]
+    actions      = local.role_permissions.deployer_capacity_reservation.actions
+    data_actions = local.role_permissions.deployer_capacity_reservation.data_actions
   }
 }
 
@@ -567,7 +487,7 @@ resource "azurerm_role_assignment" "deployer_capacity_reservation" {
   count = var.capacity_reservation_group_id == null ? 0 : 1
 
   scope                            = var.capacity_reservation_group_id
-  role_definition_id               = azurerm_role_definition.deployer_capacity_reservation[0].role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.deployer_capacity_reservation
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
@@ -703,16 +623,28 @@ resource "azurerm_role_assignment" "operator_log_reader" {
 
 resource "azurerm_role_assignment" "node_nics" {
   scope                            = local.resource_group_id
-  role_definition_id               = azurerm_role_definition.cluster_node.role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.cluster_node
   principal_id                     = azurerm_user_assigned_identity.cluster_node.principal_id
   skip_service_principal_aad_check = true
+
+  #Running clusters use this role (floating IPs). Moving to another role definition set replaces
+  #the assignment; create the new one first so the node identity never goes without it.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "node_subnet_join" {
   scope                            = local.vnet_id
-  role_definition_id               = azurerm_role_definition.subnet_join.role_definition_resource_id
+  role_definition_id               = local.role_definition_ids.subnet_join
   principal_id                     = azurerm_user_assigned_identity.cluster_node.principal_id
   skip_service_principal_aad_check = true
+
+  #Running clusters use this role (floating IPs). Moving to another role definition set replaces
+  #the assignment; create the new one first so the node identity never goes without it.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "node_key_vault_secrets" {

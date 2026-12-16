@@ -131,6 +131,58 @@ az ad sp show --id <appId> --query id -o tsv                     # service princ
 az identity show -g <rg> -n <name> --query principalId -o tsv    # managed identity
 ```
 
+## Sharing one set of roles across deployments
+
+By default each run of this module creates its own copy of the custom roles,
+named with `name_suffix`. With several clusters, or when a separate team owns
+role definitions, create one set with the
+[`role-definitions`](role-definitions/) submodule and point each deployment at
+it:
+
+```
+# Once, by whoever owns role definitions (needs roleDefinitions/write on every
+# assignable scope):
+cd role-definitions
+terraform init
+terraform apply -var azure_subscription_id=<sub> -var name_suffix=shared
+terraform output -json role_definitions
+```
+
+Then, in this directory's `terraform.tfvars`:
+
+```
+role_definitions = {
+  deployer              = "<id from the output>"
+  deployer_subscription = "<id>"
+  deployer_network      = "<id>"
+  subnet_join           = "<id>"
+  cluster_node          = "<id>"
+  deployer_storage      = "<id>"   # when persistent_storage_resource_group is set
+}
+```
+
+This module then creates only the identities and role assignments. The plan
+fails if a role is missing or does not grant an action this deployment needs.
+Create the set with the same `include_soft_delete_purge` setting your
+deployments use.
+
+The submodule's definition IDs are derived from the subscription, role and
+`name_suffix`, so they are known in advance. A platform team can name them in a
+role-assignment condition that lets application teams assign only these roles.
+
+**Changing the roles later:**
+- Re-apply the shared set to change it in place for every deployment at once.
+- Or stage a new version: apply the submodule again with a new `name_suffix`
+  (for example in a second module block), point deployments at it one at a
+  time, and remove the old set when nothing uses it. Azure refuses to delete a
+  role that is still assigned. Moving the node identity to the new set creates
+  its new assignments before deleting the old ones, so running clusters keep
+  their floating-IP rights.
+- The submodule's `fingerprint` output changes exactly when the rights change.
+
+Custom roles that carry data actions cannot be assignable at a management
+group, so `assignable_scopes` takes subscriptions and resource groups only.
+
 ## Upgrading
 
 New provider and wrapper releases sometimes need new grants. Before you

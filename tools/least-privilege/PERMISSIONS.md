@@ -29,6 +29,12 @@ principal, or the managed identity of a runner VM. (The Terraform in this
 directory creates a `<rg>-deployer` managed identity for that purpose by
 default; in the Portal, decide up front which principal deploys.)
 
+**Several deployments?** The custom roles above can be created once and shared
+by every deployment, instead of once per deployment: see "Sharing one set of
+roles across deployments" in the [README](README.md). In the Portal, that means
+creating each custom role once, with the subscription as its assignable scope,
+and skipping steps 3-6 for later deployments.
+
 ## Before you start
 
 You need rights to create resource groups, managed identities, custom roles,

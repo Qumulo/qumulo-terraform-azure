@@ -185,8 +185,28 @@ variable "include_soft_delete_purge" {
   default     = true
 }
 
+variable "role_definitions" {
+  description = "OPTIONAL: Use existing custom role definitions instead of creating a set for this deployment. A map of role key => role definition GUID or resource ID, for example the role_definitions output of the role-definitions submodule. Keys: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set. Each definition must be assignable at the scope it is used and grant at least this deployment's actions; the plan fails otherwise. Null, the default, creates the roles here as before."
+  type        = map(string)
+  default     = null
+
+  validation {
+    condition     = var.role_definitions == null || alltrue([for k, v in coalesce(var.role_definitions, {}) : contains(["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation"], k) && can(regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", v))])
+    error_message = "role_definitions keys must be role keys (deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation) and each value a role definition GUID or resource ID."
+  }
+
+  validation {
+    condition = var.role_definitions == null || length(setsubtract(concat(
+      ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
+      var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
+      var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+    ), keys(coalesce(var.role_definitions, {})))) == 0
+    error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set."
+  }
+}
+
 variable "name_suffix" {
-  description = "OPTIONAL: Suffix making custom role names unique in the tenant. Defaults to resource_group_name."
+  description = "OPTIONAL: Suffix making custom role names unique in the tenant when this module creates the roles. Defaults to resource_group_name. Unused with role_definitions."
   type        = string
   default     = null
 }
