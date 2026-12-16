@@ -1,0 +1,46 @@
+# CI scripts
+
+Scripts for testing the wrapper's least-privilege path: deploy a real cluster as the deployer
+identity that `tools/least-privilege` creates, holding only those grants, and fail on any call Azure
+refuses. Workflows call these scripts from the default branch, never from the ref under test.
+
+## `lifecycle.sh`
+
+Runs one cluster lifecycle as the deployer:
+
+1. plan and create
+2. re-plan, which must show no changes
+3. a tag edit
+4. destroy
+5. a leftovers check
+
+Each Terraform command writes its provider log and stderr to a log directory for the tripwire.
+
+- **Login:** `--auth msi` (a runner VM with the deployer identity attached, as customers run it) or
+  `--auth oidc` (GitHub OIDC; needs `id-token: write`).
+- **Inputs:** run it under `env -i` with only `LP_TFVARS`, `LP_BACKEND` and the deployer's `ARM_*`
+  IDs. The header documents every argument.
+- **Safety:**
+  - Inputs are validated, and the ref under test must be a full commit hash.
+  - Variable files that come with the ref are removed, and tool configuration stays in a private
+    temporary directory.
+  - Once cleanup starts, interrupts are ignored, so a cancel cannot cut the destroy short.
+- **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind.
+
+## `tripwire/scan.sh`
+
+Scans the logs for refused Azure calls, using a fixed-string match against
+`tripwire/azure-patterns.txt`. Most least-privilege gaps are only warnings to Terraform, so any hit
+fails the run, even when Terraform succeeded.
+
+```
+ci/tripwire/scan.sh <log dir>/*.tf.log <log dir>/*.stderr
+```
+
+- **Exit codes:** `0` clean, `1` refused calls found, `2` unreadable input, every input empty, or no
+  patterns.
+- **Output:** stdout lists only the refused Azure actions, so it is safe for a public log. The
+  matching lines go to a mode-0600 file under `RUNNER_TEMP`; never upload that file from a public
+  repository.
+- **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
+  the Azure Activity Log, so the provider log is the only record.
