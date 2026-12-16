@@ -125,10 +125,6 @@ here is configured for that subscription only).
 
 ## Known limits
 
-- Older provider defects on this bring-your-own-identity path (the
-  provisioner logging in with the wrong identity, destroy failing on a role it
-  never created, and a re-run destroy dropping the cluster from state) were
-  fixed in 1.4.14 and 1.4.24; the wrapper requires 1.4.26 or later.
 - Scale-up, node replacement, and destroy run under the same grants; destroy
   of the resource group itself is not granted (this module owns the group).
 - The optional search appliance and threat-detection features are not covered;
