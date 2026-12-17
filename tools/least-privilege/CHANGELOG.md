@@ -96,9 +96,29 @@ Deployer and Deployer Storage)
   anyone holding a deployer token could assign themselves Owner on the group.
 - The module now sets the condition: the deployer can create and delete only
   App Configuration Data Reader assignments, and only for itself.
-- **On upgrade, Terraform replaces the Deployer assignment** to add the
-  condition. The deployer has no rights in the group for a few seconds, so
-  apply the module when no deployment is running.
+- **Upgrading from v1.4.5 takes a planned wait of up to 30 minutes.**
+  Azure cannot add a condition to an existing assignment, and refuses a
+  second assignment of the same role at the same scope. So the first apply
+  stops with `RoleAssignmentExists` on `deployer_resource_group` and changes
+  nothing. When no deployment needs Terraform for the next 30 minutes,
+  remove the old assignment and apply again, with the same var files as
+  always:
+
+  ```
+  terraform destroy -target=azurerm_role_assignment.deployer_resource_group \
+    -var-file=../../terraform.tfvars -var-file=terraform.tfvars
+  terraform apply -var-file=../../terraform.tfvars -var-file=terraform.tfvars
+  ```
+
+  Azure can take up to about 30 minutes to honour a principal's assignment
+  after one at the same scope was deleted (about 25 in testing). Until
+  then the deployer is refused in the group. Running clusters are not
+  affected; only Terraform runs as the deployer are. Before the next one,
+  check that a `terraform plan` of the deployment, run as the deployer,
+  completes without authorization errors.
+- The same applies whenever the condition changes later, for example when
+  you change `deployer_caller_object_ids` or
+  `constrain_deployer_role_assignments`.
 - **Setups where the deployer must grant other roles fail with the
   condition**, for example `qumulo_threat_detection_azure`, which grants Key
   Vault Secrets User to its appliance identity. Set

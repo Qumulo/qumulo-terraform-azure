@@ -390,6 +390,9 @@ resource "azurerm_role_assignment" "deployer_resource_group" {
   #Moving to another role definition set (role_definitions) replaces this assignment. Create the new
   #one first: deleting a principal's assignment and recreating it at the same scope left the deployer
   #without working rights for about 25 minutes in testing, though the new assignment existed at once.
+  #A condition change keeps the same role and scope, which Azure refuses as a duplicate
+  #(RoleAssignmentExists) before anything is deleted. That is deliberate: the CHANGELOG gives the
+  #targeted destroy that takes the outage at a time the operator chooses.
   lifecycle {
     create_before_destroy = true
 
