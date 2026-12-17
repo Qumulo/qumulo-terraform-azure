@@ -109,6 +109,11 @@ terraform init
 terraform apply -var-file=../../terraform.tfvars -var-file=terraform.tfvars
 ```
 
+Azure can take up to about 30 minutes to honour assignments to custom roles it
+has just created. Until then the deployer is refused, so wait before the first
+deployment, and check that a `terraform plan` of the deployment, run as the
+deployer, completes without authorization errors.
+
 Terraform warns about the wrapper file's variables this module does not declare
 ("Value for undeclared variable"); the warnings are expected and harmless. To
 override an inherited value, set it in this directory's file -- the second
@@ -173,11 +178,18 @@ role-assignment condition that lets application teams assign only these roles.
 **Changing the roles later:**
 - Re-apply the shared set to change it in place for every deployment at once.
 - Or stage a new version: apply the submodule again with a new `name_suffix`
-  (for example in a second module block), point deployments at it one at a
-  time, and remove the old set when nothing uses it. Azure refuses to delete a
-  role that is still assigned. Moving to the new set creates each new
-  assignment before deleting the old one, so running clusters keep their
-  floating-IP rights and the deployer keeps its rights.
+  (for example in a second module block), **wait at least 30 minutes**, then
+  point deployments at it one at a time, and remove the old set when nothing
+  uses it. Azure refuses to delete a role that is still assigned. Moving to a
+  set that Azure already honours creates each new assignment before deleting
+  the old one, so running clusters keep their floating-IP rights and the
+  deployer keeps its rights.
+- Moving too soon after a set is created leaves the deployer and the cluster
+  node identity without working rights for up to about 30 minutes: the old
+  assignments are gone and Azure is not yet honouring the new ones. Removing
+  `role_definitions` to go back to this module's own roles always does this,
+  because it creates the roles in the same apply. Do it when no deployment
+  needs Terraform for the next 30 minutes and no node is likely to fail over.
 - The submodule's `fingerprint` output changes exactly when the rights change.
 
 Custom roles that carry data actions cannot be assignable at a management

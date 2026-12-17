@@ -13,8 +13,9 @@ when you upgrade.
 - **Portal users:** edit each custom role listed in the entry (**Access
   control (IAM) → Roles →** the role **→ Edit → JSON**) and add the new
   actions. [PERMISSIONS.md](PERMISSIONS.md) always holds the current full JSON.
-- Azure can take a few minutes to apply a changed role. Apply the module
-  before you upgrade the wrapper or provider that needs the new grants.
+- Azure can take a few minutes to apply a changed role, and up to about 30
+  minutes to honour assignments to a role it has just created. Apply the
+  module before you upgrade the wrapper or provider that needs the new grants.
 
 ## Unreleased
 
@@ -158,6 +159,12 @@ resource: the deployer can read only the key this module last granted.
   keep floating-IP rights, and Terraform can keep managing the deployment.
   Deleting an assignment and then recreating it at the same scope left the
   deployer without working rights for about 25 minutes in testing.
+- **Wait at least 30 minutes after creating a role set before moving a
+  deployment onto it.** Assignments to newly created roles took more than 20
+  minutes to work in testing, and the move deletes the old assignments
+  straight away. Going back to the module's own roles (removing
+  `role_definitions`) creates new roles in the same apply, so it always has
+  this gap: do it when no deployment needs Terraform for the next 30 minutes.
 - The module, and the submodule, now need Terraform 1.11 or later, the same
   as the wrapper.
 
