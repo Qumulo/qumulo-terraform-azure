@@ -46,6 +46,10 @@ Each Terraform command writes its provider log and stderr to a log directory for
   `role_definitions`): start the run with `--step hold=20 --step hold=20 --step float-reattach`,
   apply the move during the first hold and the move back during the second. Every later step runs
   as the deployer under the new grants, so a gap in its rights fails the hold or the destroy.
+  Both sets must have existed for at least 30 minutes: Azure can take that long to honour
+  assignments to a newly created role, and the move deletes the old assignments straight away.
+  Moving to the module's own roles creates them in the same apply, so that move always shows a
+  gap; test it only to measure one.
   Run this when the module's roles or assignments change, not on every run; the plan check below
   runs every time.
 
