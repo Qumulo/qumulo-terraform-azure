@@ -133,9 +133,11 @@ resource: the deployer can read only the key this module last granted.
 - **Nothing changes unless you set `role_definitions`.** Role names, IDs and
   assignments stay as they are; the role definitions gained a `count`, and
   `moved` blocks carry existing state across.
-- Moving the cluster node identity to another set creates its new
-  assignments before deleting the old ones, so running clusters keep
-  floating-IP rights throughout.
+- Moving to another set creates each new assignment before deleting the old
+  one, for both the deployer and the cluster node identity. Running clusters
+  keep floating-IP rights, and Terraform can keep managing the deployment.
+  Deleting an assignment and then recreating it at the same scope left the
+  deployer without working rights for about 25 minutes in testing.
 - The module, and the submodule, now need Terraform 1.11 or later, the same
   as the wrapper.
 

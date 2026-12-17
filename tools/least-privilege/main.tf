@@ -387,7 +387,12 @@ resource "azurerm_role_assignment" "deployer_resource_group" {
   condition         = var.constrain_deployer_role_assignments ? local.deployer_role_assignment_condition : null
   condition_version = var.constrain_deployer_role_assignments ? "2.0" : null
 
+  #Moving to another role definition set (role_definitions) replaces this assignment. Create the new
+  #one first: deleting a principal's assignment and recreating it at the same scope left the deployer
+  #without working rights for about 25 minutes in testing, though the new assignment existed at once.
   lifecycle {
+    create_before_destroy = true
+
     precondition {
       condition     = !var.constrain_deployer_role_assignments || local.deployer_principal_type != "Group" || var.deployer_caller_object_ids != null
       error_message = "With a Group as the deployer, set deployer_caller_object_ids to the members that run Terraform: the provider grants App Configuration Data Reader to the caller, and the condition must name it."
@@ -403,6 +408,11 @@ resource "azurerm_role_assignment" "deployer_persistent_storage" {
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "deployer_subscription" {
@@ -411,6 +421,11 @@ resource "azurerm_role_assignment" "deployer_subscription" {
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "deployer_network" {
@@ -419,6 +434,11 @@ resource "azurerm_role_assignment" "deployer_network" {
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 data "azurerm_key_vault" "customer" {
@@ -504,6 +524,11 @@ resource "azurerm_role_assignment" "deployer_capacity_reservation" {
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 data "azurerm_key_vault" "admin_password" {

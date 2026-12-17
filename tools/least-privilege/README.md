@@ -175,9 +175,9 @@ role-assignment condition that lets application teams assign only these roles.
 - Or stage a new version: apply the submodule again with a new `name_suffix`
   (for example in a second module block), point deployments at it one at a
   time, and remove the old set when nothing uses it. Azure refuses to delete a
-  role that is still assigned. Moving the node identity to the new set creates
-  its new assignments before deleting the old ones, so running clusters keep
-  their floating-IP rights.
+  role that is still assigned. Moving to the new set creates each new
+  assignment before deleting the old one, so running clusters keep their
+  floating-IP rights and the deployer keeps its rights.
 - The submodule's `fingerprint` output changes exactly when the rights change.
 
 Custom roles that carry data actions cannot be assignable at a management
