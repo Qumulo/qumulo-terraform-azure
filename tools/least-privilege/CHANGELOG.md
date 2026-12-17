@@ -13,8 +13,9 @@ when you upgrade.
 - **Portal users:** edit each custom role listed in the entry (**Access
   control (IAM) → Roles →** the role **→ Edit → JSON**) and add the new
   actions. [PERMISSIONS.md](PERMISSIONS.md) always holds the current full JSON.
-- Azure can take a few minutes to apply a changed role. Apply the module
-  before you upgrade the wrapper or provider that needs the new grants.
+- Azure can take a few minutes to apply a changed role, and up to about 30
+  minutes to honour assignments to a role it has just created. Apply the
+  module before you upgrade the wrapper or provider that needs the new grants.
 
 ## Unreleased
 
@@ -96,9 +97,29 @@ Deployer and Deployer Storage)
   anyone holding a deployer token could assign themselves Owner on the group.
 - The module now sets the condition: the deployer can create and delete only
   App Configuration Data Reader assignments, and only for itself.
-- **On upgrade, Terraform replaces the Deployer assignment** to add the
-  condition. The deployer has no rights in the group for a few seconds, so
-  apply the module when no deployment is running.
+- **Upgrading from v1.4.5 takes a planned wait of up to 30 minutes.**
+  Azure cannot add a condition to an existing assignment, and refuses a
+  second assignment of the same role at the same scope. So the first apply
+  stops with `RoleAssignmentExists` on `deployer_resource_group` and changes
+  nothing. When no deployment needs Terraform for the next 30 minutes,
+  remove the old assignment and apply again, with the same var files as
+  always:
+
+  ```
+  terraform destroy -target=azurerm_role_assignment.deployer_resource_group \
+    -var-file=../../terraform.tfvars -var-file=terraform.tfvars
+  terraform apply -var-file=../../terraform.tfvars -var-file=terraform.tfvars
+  ```
+
+  Azure can take up to about 30 minutes to honour a principal's assignment
+  after one at the same scope was deleted (about 25 in testing). Until
+  then the deployer is refused in the group. Running clusters are not
+  affected; only Terraform runs as the deployer are. Before the next one,
+  check that a `terraform plan` of the deployment, run as the deployer,
+  completes without authorization errors.
+- The same applies whenever the condition changes later, for example when
+  you change `deployer_caller_object_ids` or
+  `constrain_deployer_role_assignments`.
 - **Setups where the deployer must grant other roles fail with the
   condition**, for example `qumulo_threat_detection_azure`, which grants Key
   Vault Secrets User to its appliance identity. Set
@@ -120,6 +141,32 @@ Upgrade: set `ssh_public_key_id` in the wrapper's `terraform.tfvars`, then
 re-apply this module before the wrapper plan that switches to the key
 resource. Do the same before each later rotation to a different SSH key
 resource: the deployer can read only the key this module last granted.
+
+**Added: shared and versioned role definitions**
+- New submodule [`role-definitions`](role-definitions/) creates one set of the
+  Qumulo CNQ custom roles to share across deployments, or to stage as a new
+  version before an upgrade. Role definition IDs are derived from the
+  subscription, role and `name_suffix`, so they are known before apply.
+- New input `role_definitions`: give it the submodule's `role_definitions`
+  output and this module creates no roles, only identities and assignments.
+  The plan fails if a role is missing or lacks an action this deployment
+  needs.
+- **Nothing changes unless you set `role_definitions`.** Role names, IDs and
+  assignments stay as they are; the role definitions gained a `count`, and
+  `moved` blocks carry existing state across.
+- Moving to another set creates each new assignment before deleting the old
+  one, for both the deployer and the cluster node identity. Running clusters
+  keep floating-IP rights, and Terraform can keep managing the deployment.
+  Deleting an assignment and then recreating it at the same scope left the
+  deployer without working rights for about 25 minutes in testing.
+- **Wait at least 30 minutes after creating a role set before moving a
+  deployment onto it.** Assignments to newly created roles took more than 20
+  minutes to work in testing, and the move deletes the old assignments
+  straight away. Going back to the module's own roles (removing
+  `role_definitions`) creates new roles in the same apply, so it always has
+  this gap: do it when no deployment needs Terraform for the next 30 minutes.
+- The module, and the submodule, now need Terraform 1.11 or later, the same
+  as the wrapper.
 
 ## v1.4.5
 
