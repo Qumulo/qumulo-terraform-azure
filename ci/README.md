@@ -34,6 +34,20 @@ Each Terraform command writes its provider log and stderr to a log directory for
   - `replace`: the wrapper's replace trigger.
   - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
     replaced. The deployer needs Reader on the new key first.
+  - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
+    every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
+    example moving the deployment onto a shared role set, and the later steps run under the new
+    grants.
+  - `float-reattach`: delete one floating IP from a node NIC and require Qumulo Core to put it back
+    within 20 minutes. The plain count only proves the node identity's rights when the floating IPs
+    were first attached; this proves them now.
+
+  Moving a running deployment between role sets (the least-privilege module's
+  `role_definitions`): start the run with `--step hold=20 --step hold=20 --step float-reattach`,
+  apply the move during the first hold and the move back during the second. Every later step runs
+  as the deployer under the new grants, so a gap in its rights fails the hold or the destroy.
+  Run this when the module's roles or assignments change, not on every run; the plan check below
+  runs every time.
 
   The full topology sequence, which covers scale up, scale down and replacement in both directions:
 
@@ -49,6 +63,17 @@ Each Terraform command writes its provider log and stderr to a log directory for
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
   not in Terraform's logs.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind.
+
+## `assignment-replacements.sh`
+
+`assignment-replacements.sh PLAN_JSON` fails when a plan replaces a role assignment delete-first.
+Azure can leave the principal without working rights for up to about 25 minutes after its
+assignment is deleted and recreated at the same scope, even though the new one exists at once. A
+replaced assignment must be planned create-then-delete (`create_before_destroy`).
+
+Give it `terraform show -json` of each least-privilege plan that may replace assignments: the
+upgrade from the last release, and the move to and from a shared role set. It needs a plan, not
+an apply.
 
 ## `tripwire/scan.sh`
 

@@ -21,6 +21,11 @@
 #     replace          the wrapper's replace trigger (rebuild every node)
 #     rotate-ssh-key   set ssh_public_key_id to $LP_ROTATE_SSH_KEY_ID (an Azure SSH key resource);
 #                      must update in place: fails if any node VM is replaced
+#     hold=M           keep the cluster up M minutes (1-60), counting floating IPs every 30 s; fails
+#                      if any count falls short. An admin can change the grants meanwhile (e.g. move
+#                      the deployment onto shared role definitions) and the later steps run under them
+#     float-reattach   delete one floating IP from a node NIC and require qfsd to put it back within
+#                      20 minutes: proves the node identity's Cluster Node rights now, not just at create
 #   After create and after every step, the floating IPs attached to the node NICs are counted and
 #   must equal floating_ip_count: qfsd moves them with the node identity at run time, so a missing
 #   Cluster Node grant shows up there, not in Terraform's logs.
@@ -69,8 +74,8 @@ done
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
 for st in "${steps[@]}"; do
-  [[ "$st" =~ ^(replace|rotate-ssh-key|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
-    || die "--step must be replace, rotate-ssh-key, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
+  [[ "$st" =~ ^(replace|rotate-ssh-key|float-reattach|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
+    || die "--step must be replace, rotate-ssh-key, hold=M, float-reattach, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
   if [ "$st" = rotate-ssh-key ]; then
     [[ "${LP_ROTATE_SSH_KEY_ID:-}" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Compute/sshPublicKeys/[A-Za-z0-9._-]+$ ]] \
       || die "--step rotate-ssh-key needs LP_ROTATE_SSH_KEY_ID set to an Azure SSH key resource ID"
@@ -283,17 +288,64 @@ want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it
 node_vm_ids() { # the cluster's node VMs as "name vmId", sorted; a replaced node gets a new vmId
   az vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].[name, vmId]" -o tsv 2>>"$log_dir/vms.stderr" | sort
 }
+count_floats() {
+  # Listing NICs without read rights returns an empty list, not an error, so no node NICs at all
+  # is a failed read, not zero floating IPs.
+  az network nic list -g "$rg" -o json 2>>"$log_dir/floats.stderr" | jq -er --arg t "$run_tag" --arg p "$name-" \
+    '[.[] | select(.tags.ci_run == $t or (.name | startswith($p)))] |
+     if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
+    2>>"$log_dir/floats.stderr"
+}
 check_floats() { # $1 step name
   local got tries=0
   [ "$want_floats" -gt 0 ] || return 0
   # qfsd attaches them after formation; give it up to 15 minutes.
   while :; do
-    got=$(az network nic list -g "$rg" --query "[?tags.ci_run=='$run_tag' || starts_with(name, '$name-')].ipConfigurations[] | [?primary!=\`true\`] | length(@)" -o tsv 2>>"$log_dir/floats.stderr") || got=error
+    got=$(count_floats) || got=error
     [ "$got" = "$want_floats" ] && { step floats "ok ($got attached after $1)"; return 0; }
     tries=$((tries + 1)); [ "$tries" -ge 30 ] && break
     sleep 30
   done
   step floats "FAILED after $1 ($got attached, want $want_floats)"; result=1; floats_failed=1
+}
+
+hold_floats() { # $1 minutes
+  local end got low="$want_floats" errors=0
+  end=$(( $(date +%s) + $1 * 60 ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    if got=$(count_floats) && [[ "$got" =~ ^[0-9]+$ ]]; then
+      echo "$(date -u +%H:%M:%S) $got" >>"$log_dir/hold.log"
+      [ "$got" -lt "$low" ] && low=$got
+    else
+      errors=$((errors + 1)); echo "$(date -u +%H:%M:%S) error" >>"$log_dir/hold.log"
+    fi
+    sleep 30
+  done
+  if [ "$low" = "$want_floats" ] && [ "$errors" -lt 5 ]; then
+    step hold "ok ($1 min, $want_floats floating IPs throughout)"
+  else
+    step hold "FAILED (lowest count $low, $errors failed reads; see hold.log)"; result=1; floats_failed=1
+  fi
+}
+float_reattach() {
+  local pick nic cfg t0 got tries=0
+  [ "$want_floats" -gt 0 ] || { step float-reattach "skipped (no floating IPs)"; return; }
+  pick=$(az network nic list -g "$rg" -o json 2>>"$log_dir/float-reattach.log" | jq -r --arg t "$run_tag" --arg p "$name-" \
+    '[.[] | select(.tags.ci_run == $t or (.name | startswith($p))) | .name as $n | .ipConfigurations[] | select(.primary != true) | "\($n) \(.name)"] | first // empty')
+  read -r nic cfg <<<"$pick"
+  if [ -z "$nic" ] || [ -z "$cfg" ]; then step float-reattach "FAILED (no floating IP found)"; result=1; return; fi
+  if ! az network nic ip-config delete -g "$rg" --nic-name "$nic" -n "$cfg" >>"$log_dir/float-reattach.log" 2>&1; then
+    step float-reattach "FAILED (could not delete $cfg from $nic)"; result=1; return
+  fi
+  t0=$(date +%s)
+  echo "$(date -u +%H:%M:%S) deleted $cfg from $nic" >>"$log_dir/float-reattach.log"
+  while :; do
+    sleep 15
+    got=$(count_floats) || got=error
+    [ "$got" = "$want_floats" ] && { step float-reattach "ok (put back after $(( $(date +%s) - t0 )) s)"; return; }
+    tries=$((tries + 1)); [ "$tries" -ge 80 ] && break
+  done
+  step float-reattach "FAILED (not put back within 20 min; $got attached)"; result=1; floats_failed=1
 }
 
 # --- Lifecycle ----------------------------------------------------------------------------------
@@ -336,6 +388,10 @@ for st in "${steps[@]}"; do
   # A floating-IP shortfall is recorded but does not stop the remaining steps; anything else does.
   [ "$result" = 0 ] || [ "$floats_failed" = 1 ] || break
   n="${st//[=,]/-}"
+  case "$st" in
+    hold=*) hold_floats "${st#hold=}"; continue ;;
+    float-reattach) float_reattach; continue ;;
+  esac
   case "$st" in
     replace) echo "node_replacement_when_changed = \"$run_tag-$n\"" >>"$work/step.tfvars" ;;
     rotate-ssh-key)
