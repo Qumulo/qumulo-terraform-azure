@@ -18,7 +18,11 @@
 #     [rotate-ssh-key only] LP_ROTATE_SSH_KEY_ID=...
 #     bash lifecycle.sh --auth msi|oidc --ref <40-hex commit> --run-id <n> --attempt <n> \
 #                       --log-dir <new dir> --owner <tag value> [--provider-version X.Y.Z] [--repo <url>]
-#                       [--step <change>]...
+#                       [--require-merged] [--wait-lock-minutes N] [--step <change>]...
+#   --require-merged      the commit must be on main or carry a tag (for main and release runs; a pull
+#                         request head is on a branch only)
+#   --wait-lock-minutes N how long to wait for the apply lock (0-360, default 0: one try)
+#   The named step lists in ci/presets/ (one --step value per line) are what workflows pass.
 #   Each --step applies one change after the tag edit, in order, and re-plans after it:
 #     nodes=N          node_count N (1 or 3-24): a scale, or part of a replacement with zones=
 #     zones=1,2,3      availability_zones (a full replacement)
@@ -36,7 +40,13 @@
 #   Cluster Node grant shows up there, not in Terraform's logs.
 #
 # The lane (m for msi, o for oidc) is part of the deployment name, the ci_run tag and the state key,
-# so both lanes can run in the same workflow run without sharing anything.
+# so runs never share names, tags or state. They do share the fixed resource group, which takes one
+# deployment at a time: the apply lock. Before init the script takes a 60-second lease on the blob
+# ci-lock/apply in the backend's storage account (creating the blob if it is missing), writes
+# holder=<ci_run> and since=<time> into its metadata, renews it every 15 s, and releases it after the
+# leftovers check. A run that cannot take it within --wait-lock-minutes ends not tested. A run that
+# loses it (no successful renewal for 45 s) stops Terraform, destroys, and ends not tested. The lock
+# keeps honest runs apart; the deployer can break it, so nothing trusts it to say what is live.
 #
 # Afterwards the caller runs the tripwire on the log directory's manifest:
 #   ci/tripwire/scan.sh -m <log dir>/MANIFEST.sha256 -o <private file>
@@ -69,7 +79,7 @@ set -uo pipefail
 # any of it runs: an edit to this file while it runs changes nothing.
 main() {
 repo="https://github.com/Qumulo/qumulo-terraform-azure.git"
-auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version=""
+auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version="" require_merged=0 wait_lock=0
 steps=()
 
 die() { echo "lifecycle: $*" >&2; exit 3; }
@@ -83,6 +93,8 @@ while [ $# -gt 0 ]; do
     --owner) owner=${2-}; shift 2 || die "--owner needs a value" ;;
     --provider-version) provider_version=${2-}; shift 2 || die "--provider-version needs a value" ;;
     --repo) repo=${2-}; shift 2 || die "--repo needs a value" ;;
+    --require-merged) require_merged=1; shift ;;
+    --wait-lock-minutes) wait_lock=${2-}; shift 2 || die "--wait-lock-minutes needs a value" ;;
     --step) steps+=("${2-}"); shift 2 || die "--step needs a value" ;;
     *) die "unknown argument $1" ;;
   esac
@@ -105,6 +117,7 @@ for st in "${steps[@]}"; do
   fi
 done
 [[ "$repo" =~ ^https://github\.com/Qumulo/qumulo-terraform-azure(\.git)?$ ]] || die "--repo must be the Azure wrapper"
+[[ "$wait_lock" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$wait_lock" -le 360 ] || die "--wait-lock-minutes must be 0-360"
 [ -n "$log_dir" ] || die "--log-dir is required"
 [ -n "${LP_TFVARS:-}" ] || die "LP_TFVARS is empty"
 [ -n "${LP_BACKEND:-}" ] || die "LP_BACKEND is empty"
@@ -112,6 +125,8 @@ done
 if printf '%s\n' "$LP_BACKEND" | grep -v -E -q '^[[:space:]]*($|#|(storage_account_name|container_name|resource_group_name)[[:space:]]*=)'; then
   die "LP_BACKEND may set only storage_account_name, container_name and resource_group_name"
 fi
+lock_account=$(printf '%s\n' "$LP_BACKEND" | sed -n 's/^[[:space:]]*storage_account_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+[[ "$lock_account" =~ ^[a-z0-9]{3,24}$ ]] || die "LP_BACKEND has no valid storage_account_name (the state and the apply lock live there)"
 # The resource groups are needed for the leftovers check; read them before any credential exists.
 tfvar() { printf '%s\n' "$LP_TFVARS" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
 rg=$(tfvar resource_group_name)
@@ -129,7 +144,7 @@ if [ "$auth" = oidc ]; then
   # Terraform and its providers cannot mint GitHub tokens for other audiences.
   export -n ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
 fi
-for tool in git terraform az jq curl sha256sum setsid timeout; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
+for tool in git terraform az jq curl sha256sum setsid timeout pkill; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 
 # Per-run name: "lp" + lane letter + run id in base 36 + "-" + attempt. The wrapper allows 15
 # characters. The run id has no leading zero, so bash reads it as decimal.
@@ -194,6 +209,7 @@ az_login() {
   login_at=$(date +%s)
 }
 az_fresh() { # az keeps the OIDC login only until its access token expires; log in again after 40 min
+  lock_check
   [ "$auth" = oidc ] || return 0
   [ $(( $(date +%s) - login_at )) -lt 2400 ] && return 0
   az_login >>"$log_dir/az-login.log" 2>&1 || echo "$(date -u +%H:%M:%S) re-login failed" >>"$log_dir/az-login.log"
@@ -232,6 +248,11 @@ if ! { git -c advice.detachedHead=false clone --quiet --no-checkout "$repo" "$wo
        && [ -n "$(GIT_NO_LAZY_FETCH=1 git -C "$work/wrapper" for-each-ref --count=1 --contains "$ref" refs/remotes/origin refs/tags)" ] \
        && git -C "$work/wrapper" -c advice.detachedHead=false checkout --quiet "$ref"; } >"$log_dir/clone.log" 2>&1; then
   step checkout "FAILED (not a commit on the wrapper's branches or tags)"; echo "RESULT not-tested"; exit 3
+fi
+if [ "$require_merged" = 1 ] \
+   && ! GIT_NO_LAZY_FETCH=1 git -C "$work/wrapper" merge-base --is-ancestor "$ref" origin/main 2>>"$log_dir/clone.log" \
+   && [ -z "$(GIT_NO_LAZY_FETCH=1 git -C "$work/wrapper" tag --points-at "$ref" 2>>"$log_dir/clone.log")" ]; then
+  step checkout "FAILED (not on main and not tagged)"; echo "RESULT not-tested"; exit 3
 fi
 step checkout "${ref:0:12}"
 cd "$work/wrapper" || exit 3
@@ -303,6 +324,7 @@ tf() { # $1 log name (unique per run), rest: terraform arguments
     [ -f "$scratch_logs/$f" ] || : >"$scratch_logs/$f"
     mv "$scratch_logs/$f" "$log_dir/$f" && (cd "$log_dir" && sha256sum "$f") >>"$log_dir/MANIFEST.sha256"
   done
+  lock_check
   return "$rc"
 }
 lock_error() { grep -q -F 'Error acquiring the state lock' "$log_dir/$1.stderr" 2>/dev/null; }
@@ -353,6 +375,7 @@ finish() {
     check_group "$rg" deployment
     [ -n "$storage_rg" ] && check_group "$storage_rg" storage
   fi
+  release_lock
   [ -n "$refresher" ] && kill "$refresher" 2>/dev/null
   cd / && rm -rf "$work"
   case "$result" in
@@ -442,7 +465,75 @@ float_reattach() {
   step float-reattach "FAILED (not put back within 20 min; $got attached)"; result=1; floats_failed=1
 }
 
+# --- The apply lock -----------------------------------------------------------------------------
+# The renewer keeps its own az login (its own config directory), so it never races the script's
+# own az calls and can log in again on its own schedule.
+lease_id="" renewer="" lock_lost="$work/lock.lost"
+lock_az() { # az storage blob <args> against ci-lock in the backend's account, as the renewer's login
+  AZURE_CONFIG_DIR="$work/azure-lock" timeout 60 az storage blob "$@" \
+    --account-name "$lock_account" --container-name ci-lock --auth-mode login --only-show-errors
+}
+lock_login() { mkdir -p "$work/azure-lock" && ( export AZURE_CONFIG_DIR="$work/azure-lock"; az_login ); }
+lock_check() { # outside cleanup, a lost lock stops the run: the trap destroys and reports not tested
+  [ "$tf_session" = 0 ] && [ -f "$lock_lost" ] || return 0
+  step lock "LOST (no renewal for 45 s; stopping and destroying)"; result=3; exit
+}
+acquire_lock() {
+  local end t
+  lock_login >>"$log_dir/lock.log" 2>&1 || return 1
+  : >"$work/empty"
+  # Create the blob only if it is missing; an existing blob makes this fail, which is fine.
+  lock_az upload -n apply -f "$work/empty" --if-none-match '*' >>"$log_dir/lock.log" 2>&1 || true
+  end=$(( $(date +%s) + wait_lock * 60 ))
+  while :; do
+    lease_id=$(lock_az lease acquire -b apply --lease-duration 60 -o tsv 2>>"$log_dir/lock.log") || lease_id=""
+    [[ "$lease_id" =~ ^[0-9a-fA-F-]{36}$ ]] && break
+    lease_id=""
+    [ "$(date +%s)" -lt "$end" ] || return 1
+    sleep 15
+  done
+  echo "$(date -u +%H:%M:%S) acquired" >>"$log_dir/lock.log"
+  lock_az metadata update -n apply --lease-id "$lease_id" --metadata "holder=$run_tag" "since=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    >>"$log_dir/lock.log" 2>&1 || echo "$(date -u +%H:%M:%S) could not write the holder" >>"$log_dir/lock.log"
+  local parent=$$
+  ( s=""
+    trap '[ -n "$s" ] && kill "$s" 2>/dev/null; exit 0' TERM
+    last_ok=$(date +%s) login_at=$(date +%s)
+    while kill -0 "$parent" 2>/dev/null; do
+      sleep 15 & s=$!; wait "$s"
+      if [ "$auth" = oidc ] && [ $(( $(date +%s) - login_at )) -ge 2400 ]; then
+        lock_login && login_at=$(date +%s)
+      fi
+      if lock_az lease renew -b apply --lease-id "$lease_id"; then
+        last_ok=$(date +%s)
+      elif [ $(( $(date +%s) - last_ok )) -ge 45 ]; then
+        echo "$(date -u +%H:%M:%S) lost" ; : >"$lock_lost"
+        # Stop the apply or plan in progress (a direct child of the script); the script then sees the
+        # flag and destroys. The cleanup destroy runs under setsid, so it is never a direct child.
+        pkill -INT -P "$parent" -x terraform
+        exit 0
+      fi
+    done ) </dev/null >>"$log_dir/lock.log" 2>&1 &
+  renewer=$!
+}
+release_lock() {
+  [ -n "$lease_id" ] || return 0
+  [ -n "$renewer" ] && { kill "$renewer" 2>/dev/null; wait "$renewer" 2>/dev/null; }
+  renewer=""
+  [ -f "$lock_lost" ] && return 0
+  if lock_az lease release -b apply --lease-id "$lease_id" >>"$log_dir/lock.log" 2>&1; then
+    echo "$(date -u +%H:%M:%S) released" >>"$log_dir/lock.log"
+  else
+    echo "$(date -u +%H:%M:%S) release failed; the lease lapses within 60 s" >>"$log_dir/lock.log"
+  fi
+}
+
 # --- Lifecycle ----------------------------------------------------------------------------------
+if ! acquire_lock; then
+  step lock "FAILED (not had within $wait_lock min)"; result=3; exit
+fi
+step lock ok
+
 if ! tf init init -no-color -backend-config="$work/backend.hcl"; then
   step init FAILED; result=3; exit
 fi

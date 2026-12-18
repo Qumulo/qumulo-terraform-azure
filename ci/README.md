@@ -39,6 +39,18 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
     when the job ends; optionally `TMPDIR`.
 
   The header documents every argument. `--log-dir` must not exist yet.
+- **Main and release runs:** pass `--require-merged`, and the commit must also be on `main` or carry a
+  tag. A pull request head is on a branch only, so leave it off for those runs.
+- **The apply lock:** runs share the fixed resource group, which takes one deployment at a time. Before
+  `init` the script takes a 60-second lease on the blob `ci-lock/apply` in the backend's storage
+  account (creating it if missing), writes `holder=<ci_run>` and `since=<time>` into its metadata,
+  renews it every 15 s, and releases it after the leftovers check. `--wait-lock-minutes N` (default
+  0, one try) is how long to wait for it; a run that cannot take it ends not tested. A run that
+  loses it (no successful renewal for 45 s) stops Terraform, destroys, and ends not tested. The
+  deployer needs Storage Blob Data Contributor on the `ci-lock` container. The lock keeps honest
+  runs apart; the deployer can break it, so nothing trusts it to say what is live.
+- **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
+  workflows pass instead of free-form steps. `basic` has none; `topology` is the full sequence below.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -78,7 +90,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   Run this when the module's roles or assignments change, not on every run; the plan check below
   runs every time.
 
-  The full topology sequence, which covers scale up, scale down and replacement in both directions:
+  The full topology sequence (`ci/presets/topology`), which covers scale up, scale down and
+  replacement in both directions:
 
   ```
   --step nodes=3 --step rotate-ssh-key --step zones=1,2,3 --step zones=1 --step nodes=1
