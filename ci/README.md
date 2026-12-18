@@ -2,7 +2,7 @@
 
 Scripts for testing the wrapper's least-privilege path: deploy a real cluster as the deployer
 identity that `tools/least-privilege` creates, holding only those grants, and fail on any call Azure
-refuses. Workflows call these scripts from the default branch, never from the ref under test.
+refuses. Workflows run the scripts in the commit under test.
 
 ## `lifecycle.sh`
 
@@ -19,10 +19,10 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
 
 - **Trust:** the code under test runs with the deployer's rights, as the same user as the script. It
   can read the deployer's tokens and change the logs, so the script defeats accidents, not a
-  determined attacker. The full commit hash pins exactly what runs; trust comes from the caller
-  passing only a reviewed commit (a release tag, `main`, or a pull request head approved at that
-  exact commit), on a fresh runner per job. The script checks only that the commit is on one of the
-  wrapper's own branches or tags, so commits from forks are refused.
+  determined attacker, and the commit under test could change the script itself. The full commit
+  hash pins exactly what runs; trust comes from who can push: only commits on the wrapper's own
+  branches and tags (members with write access), each job on a fresh runner. The script checks
+  that the commit is on one of those branches or tags, so commits from forks are refused.
 - **Login:** `--auth msi` (a runner VM with the deployer identity attached, as customers run it) or
   `--auth oidc` (GitHub OIDC; needs `id-token: write`). The lane's letter (`m` or `o`) is part of the
   deployment name, the `ci_run` tag and the state key, so both lanes can run in one workflow run.
@@ -60,8 +60,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
 - **Cancelling:** once cleanup starts, the script ignores INT, TERM, HUP and PIPE and runs the
   destroy in its own session, so a signal sent to the job's process group does not reach it. A
   runner that kills the whole process tree (GitHub does, about 10 s after a cancel) still cuts the
-  destroy short; the scheduled sweep catches that. In a workflow, give the job a cancel timeout or
-  put the destroy in its own `always()` step.
+  destroy short; the scheduled sweep catches that. In a workflow, mark the job and the step that
+  runs the script `always()` so a cancel does not signal it, and stop it at a deadline with
+  `timeout --preserve-status --signal=INT`: the script then destroys and its exit code comes through.
 - **Optional steps** (`--step`, repeatable, run in order after the tag edit): each applies one
   change, re-plans (no changes allowed) and recounts the floating IPs.
   - `nodes=N`: change `node_count` in place, a scale up or down.
@@ -108,6 +109,33 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   leftovers check could not run.
 - **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
   detail. Never upload it from a public repository; publish only stdout.
+- **Stdout:** every line has the shape `printf '%-14s %s'` of a label and a status (the label padded
+  to 14 columns, one space, the status), except the `RESULT` lines. This is the complete list; a
+  public log filter may pass exactly these and withhold anything else, so a change here is a change
+  to that filter. `<n>` is a decimal number; `<step>` is a `--step` value with `=` and `,` turned
+  into `-` (for example `nodes-3-zones-1-2-3`); `<hex12>` is the first 12 hex digits of the commit.
+
+  | label | status |
+  |---|---|
+  | `login` | `ok`, `FAILED` |
+  | `checkout` | `<hex12>`, `FAILED (not a commit on the wrapper's branches or tags)`, `FAILED (not on main and not tagged)` |
+  | `lock` | `ok`, `FAILED (not had within <n> min)`, `LOST (no renewal for 45 s; stopping and destroying)` |
+  | `init` | `ok`, `FAILED` |
+  | `plan` | `ok`, `FAILED`, `FAILED (state locked)` |
+  | `apply` | `ok`, `FAILED` |
+  | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
+  | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
+  | `tag-edit` | `ok`, `FAILED` |
+  | `<step>` | `ok`, `FAILED` |
+  | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
+  | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
+  | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
+  | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
+  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` for `deployment` |
+
+  Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
+  follows the other when something was left behind). Errors in the arguments or inputs go to
+  stderr (`lifecycle: ...`), never stdout.
 
 ## `assignment-replacements.sh`
 
@@ -143,7 +171,17 @@ step that made the call instead.
 - **Exit codes:** `0` clean, `1` refused calls found, `2` unreadable input, a digest mismatch, every
   input empty, or no patterns.
 - **Output:** stdout carries only counts and the refused actions that look like Azure operation
-  names (anything else is counted, not printed), so it is safe for a public log. The matching
+  names (anything else is counted, not printed), so it is safe for a public log. The complete list
+  of stdout lines:
+  - `tripwire: clean (<n> non-empty of <n> files scanned)`
+  - `tripwire: <n> refused-call line(s); Azure operations refused:`
+  - one line per refused action: spaces, a count, a space, then either an operation name matching
+    `^[A-Za-z][A-Za-z0-9]*(\.[A-Za-z0-9]+)+(/[A-Za-z0-9._-]+)+$` (at most 200 characters) or
+    `(text withheld: not an Azure operation name)`
+  - `  (no action named in the matching lines, e.g. a data-plane, Graph or policy refusal; read the hits file)`
+  - `tripwire: scrubbed lines in the hits file (do not upload from a public repository)`
+
+  Errors (exit 2) go to stderr. The matching
   lines go to a new mode-0600 file under `RUNNER_TEMP` (or `-o`; one is required); never upload
   that file from a public repository.
 - **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Least-privilege lifecycle test for the Azure wrapper: deploy one cluster as the deployer, re-plan,
 # edit tags, destroy, and check nothing is left. The same script serves every lane (managed identity
-# on a runner VM, or GitHub OIDC). Run it from a trusted copy (the default branch), never from the
-# ref under test.
+# on a runner VM, or GitHub OIDC). Workflows run the copy in the commit under test, like the rest of
+# that commit's code: see the known limit below.
 #
 # Run under env -i with only what it needs, so no operator login or profile leaks in:
 #
@@ -54,7 +54,8 @@
 # the run even when this script passed.
 #
 # Stdout: one line per step and final RESULT lines, with generic labels only (no resource group,
-# NIC or IP configuration names). Everything else goes to the log directory, which is private:
+# NIC or IP configuration names). ci/README.md lists every line it can print; public log filters are
+# built from that list, so a new label or word must be added there. Everything else goes to the log directory, which is private:
 # never upload it from a public repository.
 # Exit: 0 pass; 1 fail (the wrapper or its grants); 3 not tested (setup, infrastructure, or the
 # script stopped before its last step); 4 leak (something was left behind, or the check could not
@@ -69,9 +70,10 @@
 # read and write everything this script can: the work directory (az's token cache, the OIDC token
 # file), the log directory and its manifest, and this script's environment. In the oidc lane az's
 # login also puts the short-lived federated token on its command line. The script defeats accidents,
-# not a determined attacker. Trust comes from the caller: pass only a reviewed ref (a release tag,
-# main, or the head of a pull request a reviewer approved at that exact commit), and run each job on
-# a fresh runner. The script checks only that the commit is on one of the wrapper's branches or tags.
+# not a determined attacker, and the commit under test could just as well change this script. Trust
+# comes from who can push: run only commits on the wrapper's own branches and tags (members with write
+# access, never forks), each job on a fresh runner. The script checks only that the commit is on one
+# of those branches or tags (and, with --require-merged, on main or tagged).
 # shellcheck disable=SC2317,SC2329  # finish, early_cleanup and check_group run from traps
 set -uo pipefail
 
