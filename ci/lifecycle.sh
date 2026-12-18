@@ -2,17 +2,22 @@
 # Least-privilege lifecycle test for the Azure wrapper: deploy one cluster as the deployer, re-plan,
 # edit tags, destroy, and check nothing is left. The same script serves every lane (managed identity
 # on a runner VM, or GitHub OIDC). Run it from a trusted copy (the default branch), never from the
-# ref under test, so a change under test cannot edit its own verdict.
+# ref under test.
 #
 # Run under env -i with only what it needs, so no operator login or profile leaks in:
 #
 #   env -i PATH=/usr/local/bin:/usr/bin:/bin \
+#     [RUNNER_TRACKING_ID=...]  pass it through on Actions runners, so the runner can still find and
+#                               stop this script's processes when the job ends (not a secret)
+#     [TMPDIR=...]              where the private work directory goes (default /tmp)
 #     LP_TFVARS="..."     layer 1's runner_tfvars output (no secrets: the password is a vault reference)
-#     LP_BACKEND="..."    layer 1's runs_backend_hcl output (storage location only, no auth keys)
+#     LP_BACKEND="..."    layer 1's runs_backend_hcl output: storage_account_name, container_name and
+#                         resource_group_name only; any other setting is refused
 #     ARM_CLIENT_ID=... ARM_TENANT_ID=... ARM_SUBSCRIPTION_ID=...      the deployer
 #     [OIDC lane only] ACTIONS_ID_TOKEN_REQUEST_URL=... ACTIONS_ID_TOKEN_REQUEST_TOKEN=...
+#     [rotate-ssh-key only] LP_ROTATE_SSH_KEY_ID=...
 #     bash lifecycle.sh --auth msi|oidc --ref <40-hex commit> --run-id <n> --attempt <n> \
-#                       --log-dir <dir> --owner <tag value> [--provider-version X.Y.Z] [--repo <url>]
+#                       --log-dir <new dir> --owner <tag value> [--provider-version X.Y.Z] [--repo <url>]
 #                       [--step <change>]...
 #   Each --step applies one change after the tag edit, in order, and re-plans after it:
 #     nodes=N          node_count N (1 or 3-24): a scale, or part of a replacement with zones=
@@ -30,22 +35,39 @@
 #   must equal floating_ip_count: qfsd moves them with the node identity at run time, so a missing
 #   Cluster Node grant shows up there, not in Terraform's logs.
 #
-# Afterwards the caller scans every *.tf.log and *.stderr in the log directory with the tripwire
-# (ci/tripwire/scan.sh); a hit fails the run even when this script passed. MANIFEST.sha256 in the log
-# directory holds each log's digest taken the moment its step ended; verify it before scanning.
+# The lane (m for msi, o for oidc) is part of the deployment name, the ci_run tag and the state key,
+# so both lanes can run in the same workflow run without sharing anything.
 #
-# Stdout: one line per step and final RESULT lines. Everything else goes to the log directory.
-# Exit: 0 pass; 1 fail (the wrapper or its grants); 3 not tested (setup or infrastructure);
-# 4 leak (something was left behind, or the check could not run; reported over any other result).
-# A SIGKILL (for example a CI runner's final kill after a cancel) skips cleanup entirely; the
-# scheduled sweep is what catches that case.
+# Afterwards the caller runs the tripwire on the log directory's manifest:
+#   ci/tripwire/scan.sh -m <log dir>/MANIFEST.sha256 -o <private file>
+# It checks each log against the digest taken the moment its step ended, then scans it; a hit fails
+# the run even when this script passed.
 #
-# Known limit: the wrapper code under test runs as the same user, with the deployer's rights. The
-# script keeps inputs, logs and tool config out of the checkout and hashes each log as its step ends,
-# which defeats accidental and casual interference, not a determined attacker. That is why only
-# reviewed refs (release tags, main, or a PR a reviewer approved) are ever passed in.
+# Stdout: one line per step and final RESULT lines, with generic labels only (no resource group,
+# NIC or IP configuration names). Everything else goes to the log directory, which is private:
+# never upload it from a public repository.
+# Exit: 0 pass; 1 fail (the wrapper or its grants); 3 not tested (setup, infrastructure, or the
+# script stopped before its last step); 4 leak (something was left behind, or the check could not
+# run; reported over any other result).
+#
+# Cancelling: once cleanup starts, the script ignores INT, TERM, HUP and PIPE, and runs the destroy
+# in its own session, so a signal sent to the job's process group does not reach it. A runner that
+# kills the whole process tree (GitHub kills it about 10 s after a cancel) still cuts the destroy
+# short, as does any SIGKILL; the scheduled sweep is what catches that case.
+#
+# Known limit: the wrapper code under test runs as the same user, with the deployer's rights. It can
+# read and write everything this script can: the work directory (az's token cache, the OIDC token
+# file), the log directory and its manifest, and this script's environment. In the oidc lane az's
+# login also puts the short-lived federated token on its command line. The script defeats accidents,
+# not a determined attacker. Trust comes from the caller: pass only a reviewed ref (a release tag,
+# main, or the head of a pull request a reviewer approved at that exact commit), and run each job on
+# a fresh runner. The script checks only that the commit is on one of the wrapper's branches or tags.
+# shellcheck disable=SC2317,SC2329  # finish, early_cleanup and check_group run from traps
 set -uo pipefail
 
+# Everything is inside main, called on the script's last line, so bash has read the whole file before
+# any of it runs: an edit to this file while it runs changes nothing.
+main() {
 repo="https://github.com/Qumulo/qumulo-terraform-azure.git"
 auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version=""
 steps=()
@@ -53,24 +75,25 @@ steps=()
 die() { echo "lifecycle: $*" >&2; exit 3; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --auth) auth=$2; shift 2 ;;
-    --ref) ref=$2; shift 2 ;;
-    --run-id) run_id=$2; shift 2 ;;
-    --attempt) attempt=$2; shift 2 ;;
-    --log-dir) log_dir=$2; shift 2 ;;
-    --owner) owner=$2; shift 2 ;;
-    --provider-version) provider_version=$2; shift 2 ;;
-    --repo) repo=$2; shift 2 ;;
-    --step) steps+=("$2"); shift 2 ;;
+    --auth) auth=${2-}; shift 2 || die "--auth needs a value" ;;
+    --ref) ref=${2-}; shift 2 || die "--ref needs a value" ;;
+    --run-id) run_id=${2-}; shift 2 || die "--run-id needs a value" ;;
+    --attempt) attempt=${2-}; shift 2 || die "--attempt needs a value" ;;
+    --log-dir) log_dir=${2-}; shift 2 || die "--log-dir needs a value" ;;
+    --owner) owner=${2-}; shift 2 || die "--owner needs a value" ;;
+    --provider-version) provider_version=${2-}; shift 2 || die "--provider-version needs a value" ;;
+    --repo) repo=${2-}; shift 2 || die "--repo needs a value" ;;
+    --step) steps+=("${2-}"); shift 2 || die "--step needs a value" ;;
     *) die "unknown argument $1" ;;
   esac
 done
 
-# Inputs are checked before anything runs; none is interpolated anywhere unchecked.
+# Inputs are checked before anything runs. LP_TFVARS and LP_BACKEND are written into files as given;
+# everything else that reaches a file or command is checked here first.
 [[ "$auth" =~ ^(msi|oidc)$ ]] || die "--auth must be msi or oidc"
 [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || die "--ref must be a full 40-character commit hash"
-[[ "$run_id" =~ ^[0-9]{1,20}$ ]] || die "--run-id must be digits"
-[[ "$attempt" =~ ^[0-9]{1,3}$ ]] || die "--attempt must be digits"
+[[ "$run_id" =~ ^[1-9][0-9]{0,15}$ ]] || die "--run-id must be a number without leading zeros"
+[[ "$attempt" =~ ^[1-9][0-9]{0,2}$ ]] || die "--attempt must be a number without leading zeros"
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
 for st in "${steps[@]}"; do
@@ -85,23 +108,51 @@ done
 [ -n "$log_dir" ] || die "--log-dir is required"
 [ -n "${LP_TFVARS:-}" ] || die "LP_TFVARS is empty"
 [ -n "${LP_BACKEND:-}" ] || die "LP_BACKEND is empty"
-# The script owns the backend's key and authentication; LP_BACKEND carries only the storage location.
-if printf '%s\n' "$LP_BACKEND" | grep -E -q '^[[:space:]]*(key|use_msi|use_oidc|use_cli|client_id|tenant_id|subscription_id)[[:space:]]*='; then
-  die "LP_BACKEND must not set key or authentication settings"
+# The script owns the backend's key and authentication; LP_BACKEND may only say where the state lives.
+if printf '%s\n' "$LP_BACKEND" | grep -v -E -q '^[[:space:]]*($|#|(storage_account_name|container_name|resource_group_name)[[:space:]]*=)'; then
+  die "LP_BACKEND may set only storage_account_name, container_name and resource_group_name"
 fi
+# The resource groups are needed for the leftovers check; read them before any credential exists.
+tfvar() { printf '%s\n' "$LP_TFVARS" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
+rg=$(tfvar resource_group_name)
+storage_rg=$(tfvar persistent_storage_resource_group)
+[[ "$rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has no valid resource_group_name"
+[ -z "$storage_rg" ] || [[ "$storage_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid persistent_storage_resource_group"
+want_floats=$(printf '%s\n' "$LP_TFVARS" | sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' | tail -1)
+want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
 [[ "${ARM_CLIENT_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && [[ "${ARM_TENANT_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && [[ "${ARM_SUBSCRIPTION_ID:-}" =~ ^[0-9a-f-]{36}$ ]] \
   || die "ARM_CLIENT_ID, ARM_TENANT_ID and ARM_SUBSCRIPTION_ID must be GUIDs"
 if [ "$auth" = oidc ]; then
   [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] \
     || die "--auth oidc needs ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN (a job with id-token: write)"
+  # Kept as shell variables for fetch_oidc only: nothing this script starts inherits them, so
+  # Terraform and its providers cannot mint GitHub tokens for other audiences.
+  export -n ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
 fi
-for tool in git terraform az jq curl sha256sum; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
+for tool in git terraform az jq curl sha256sum setsid timeout; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
+
+# Per-run name: "lp" + lane letter + run id in base 36 + "-" + attempt. The wrapper allows 15
+# characters. The run id has no leading zero, so bash reads it as decimal.
+lane=${auth:0:1}
+b36() { local n=$1 d=0123456789abcdefghijklmnopqrstuvwxyz s=""; while [ "$n" -gt 0 ]; do s="${d:n%36:1}$s"; n=$((n / 36)); done; echo "${s:-0}"; }
+name="lp${lane}$(b36 "$run_id")-$attempt"
+[ "${#name}" -le 15 ] || die "deployment name $name is longer than 15 characters"
+run_tag="${run_id}-${attempt}-${lane}"   # carries the attempt, so a retry never inherits an earlier attempt's leftovers
+state_key="lp/azure/${run_tag}.tfstate"
+created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 umask 077
-mkdir -p "$log_dir" || die "cannot create $log_dir"
+# A new directory every run: an old run's logs must never be appended to or scanned with this one's.
+mkdir -m 700 -- "$log_dir" || die "cannot create $log_dir (it must not exist yet)"
 log_dir=$(cd "$log_dir" && pwd)
+: >"$log_dir/MANIFEST.sha256"
 work=$(mktemp -d) || die "mktemp failed"
-# Logs are written to a directory the wrapper cannot predict, then moved out and hashed per step.
+refresher=""
+# Until the full cleanup below takes over, any exit removes the work directory (az's token cache and
+# the OIDC token) and stops the token refresher, keeping the exit status.
+early_cleanup() { [ -n "$refresher" ] && kill "$refresher" 2>/dev/null; cd / && rm -rf "$work"; }
+trap early_cleanup EXIT
+trap 'exit 3' INT TERM HUP
 scratch_logs=$(mktemp -d "$work/l.XXXXXXXXXX") || die "mktemp failed"
 
 # Tool configuration lives in the run's own directory, never a shared or operator one.
@@ -110,59 +161,77 @@ export TF_PLUGIN_CACHE_DIR="$work/plugins" TF_IN_AUTOMATION=1 TF_INPUT=0 CHECKPO
 mkdir -p "$HOME" "$AZURE_CONFIG_DIR" "$TF_PLUGIN_CACHE_DIR"
 : >"$TF_CLI_CONFIG_FILE"
 
-# Per-run name: "lp" + run id in base 36 + "-" + attempt. The wrapper allows 15 characters.
-b36() { local n=$1 d=0123456789abcdefghijklmnopqrstuvwxyz s=""; while [ "$n" -gt 0 ]; do s="${d:n%36:1}$s"; n=$((n / 36)); done; echo "${s:-0}"; }
-name="lp$(b36 "$run_id")-$attempt"
-[ "${#name}" -le 15 ] || die "deployment name $name is longer than 15 characters"
-run_tag="${run_id}-${attempt}"   # ci_run carries the attempt, so a retry never inherits an earlier attempt's leftovers
-state_key="lp/azure/${run_tag}.tfstate"
-created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-step() { printf '%-12s %s\n' "$1" "$2"; }
-result=0    # 0 pass, 1 fail, 3 not tested
-applied=0   # set before the first apply, so the destroy runs whatever happens next
-refresher=""
+step() { printf '%-14s %s\n' "$1" "$2"; }
+result=0      # 0 pass, 1 fail, 3 not tested
+completed=0   # set on the last line of the lifecycle; a run that stops anywhere else is not a pass
+applied=0     # set before the first apply, so the destroy runs whatever happens next
 
 # --- Login -------------------------------------------------------------------------------------
 export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" ARM_USE_AZUREAD=true
 token_file="$work/oidc.token"
 fetch_oidc() { # write a fresh GitHub OIDC token for Entra ID to $token_file; never printed
-  local t
-  t=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-        "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=api://AzureADTokenExchange" | jq -r .value) || return 1
+  local t tmp
+  # The request token goes to curl on stdin, never on its command line.
+  t=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+        | curl -fsS --max-time 30 --retry 3 -H @- \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=api://AzureADTokenExchange" | jq -r .value) || return 1
   [ -n "$t" ] && [ "$t" != null ] || return 1
-  printf '%s' "$t" >"$token_file.new" && mv "$token_file.new" "$token_file"
+  tmp=$(mktemp "$work/tok.XXXXXXXXXX") || return 1
+  printf '%s' "$t" >"$tmp" && mv "$tmp" "$token_file"
 }
+login_at=0
 az_login() {
   if [ "$auth" = msi ]; then
-    az login --identity --client-id "$ARM_CLIENT_ID" --allow-no-subscriptions
+    timeout 300 az login --identity --client-id "$ARM_CLIENT_ID" --allow-no-subscriptions || return 1
   else
-    fetch_oidc && az login --service-principal -u "$ARM_CLIENT_ID" --tenant "$ARM_TENANT_ID" \
-      --federated-token "$(cat "$token_file")" --allow-no-subscriptions
+    # az has no option that reads the token from a file, so this one stays on its command line for
+    # the few seconds the login takes. The token lasts minutes; the OIDC lane runs only on runners
+    # nobody else uses.
+    fetch_oidc && timeout 300 az login --service-principal -u "$ARM_CLIENT_ID" --tenant "$ARM_TENANT_ID" \
+      --federated-token "$(cat "$token_file")" --allow-no-subscriptions || return 1
   fi
+  timeout 120 az account set --subscription "$ARM_SUBSCRIPTION_ID" || return 1
+  login_at=$(date +%s)
+}
+az_fresh() { # az keeps the OIDC login only until its access token expires; log in again after 40 min
+  [ "$auth" = oidc ] || return 0
+  [ $(( $(date +%s) - login_at )) -lt 2400 ] && return 0
+  az_login >>"$log_dir/az-login.log" 2>&1 || echo "$(date -u +%H:%M:%S) re-login failed" >>"$log_dir/az-login.log"
 }
 if [ "$auth" = msi ]; then
   export ARM_USE_MSI=true AZURE_TOKEN_CREDENTIALS=ManagedIdentityCredential
 else
   # azurerm reads ARM_OIDC_TOKEN_FILE_PATH; the qumulo provider and azapi (azidentity) read
   # AZURE_FEDERATED_TOKEN_FILE. GitHub's tokens are short-lived, so a background loop keeps the
-  # file fresh for the whole run.
+  # file fresh for the whole run, and stops by itself if this script is gone.
   export ARM_USE_OIDC=true ARM_OIDC_TOKEN_FILE_PATH="$token_file" AZURE_FEDERATED_TOKEN_FILE="$token_file"
   export AZURE_TOKEN_CREDENTIALS=WorkloadIdentityCredential
 fi
-if ! az_login >"$log_dir/az-login.log" 2>&1 || ! az account set --subscription "$ARM_SUBSCRIPTION_ID" >>"$log_dir/az-login.log" 2>&1; then
-  step login FAILED; echo "RESULT not-tested"; rm -rf "$work"; exit 3
+if ! az_login >"$log_dir/az-login.log" 2>&1; then
+  step login FAILED; echo "RESULT not-tested"; exit 3
 fi
 if [ "$auth" = oidc ]; then
-  ( while sleep 240; do fetch_oidc || true; done ) &
+  parent=$$
+  # No stdout, so it never holds the caller's pipe open; stopping it also stops its sleep.
+  ( s=""
+    trap '[ -n "$s" ] && kill "$s" 2>/dev/null; exit 0' TERM
+    while kill -0 "$parent" 2>/dev/null; do
+      if fetch_oidc; then d=240; else d=15; fi
+      sleep "$d" & s=$!; wait "$s"
+    done ) </dev/null >/dev/null 2>>"$log_dir/oidc-refresh.log" &
   refresher=$!
 fi
 step login ok
 
 # --- Wrapper checkout and run configuration ------------------------------------------------------
-if ! { git -c advice.detachedHead=false clone --quiet --filter=blob:none "$repo" "$work/wrapper" \
+# A full clone, not a partial one: in a partial clone, checking out an unknown commit fetches it by
+# id, and GitHub serves commits from every fork of the repository that way. The commit must be on
+# one of the wrapper's own branches or tags.
+if ! { git -c advice.detachedHead=false clone --quiet --no-checkout "$repo" "$work/wrapper" \
+       && GIT_NO_LAZY_FETCH=1 git -C "$work/wrapper" cat-file -e "$ref^{commit}" \
+       && [ -n "$(GIT_NO_LAZY_FETCH=1 git -C "$work/wrapper" for-each-ref --count=1 --contains "$ref" refs/remotes/origin refs/tags)" ] \
        && git -C "$work/wrapper" -c advice.detachedHead=false checkout --quiet "$ref"; } >"$log_dir/clone.log" 2>&1; then
-  step checkout FAILED; echo "RESULT not-tested"; [ -n "$refresher" ] && kill "$refresher"; rm -rf "$work"; exit 3
+  step checkout "FAILED (not a commit on the wrapper's branches or tags)"; echo "RESULT not-tested"; exit 3
 fi
 step checkout "${ref:0:12}"
 cd "$work/wrapper" || exit 3
@@ -213,16 +282,22 @@ EOF
   } >"$work/ci.tfvars"
 }
 write_vars ""
-rg=$(sed -n 's/^[[:space:]]*resource_group_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$work/ci.tfvars" | head -1)
-storage_rg=$(sed -n 's/^[[:space:]]*persistent_storage_resource_group[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$work/ci.tfvars" | head -1)
-[[ "$rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has no valid resource_group_name"
-[ -z "$storage_rg" ] || [[ "$storage_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid persistent_storage_resource_group"
 
-# One Terraform command: provider log and stderr per step, moved out of reach and hashed when it ends.
-tf() { # $1 step name, rest: terraform arguments
+# One Terraform command: provider log and stderr per step, moved into the log directory and hashed
+# the moment it ends. (TF_LOG_PATH is in the environment of everything Terraform starts, so the
+# scratch directory hides nothing from the code under test; it only keeps the logs in one place.)
+# Set tf_session=1 to run Terraform in its own session, out of reach of signals sent to the job's
+# process group.
+tf_session=0
+tf() { # $1 log name (unique per run), rest: terraform arguments
   local s=$1 rc f; shift
-  TF_LOG_PROVIDER=INFO TF_LOG_PATH="$scratch_logs/$s.tf.log" \
-    terraform "$@" >"$scratch_logs/$s.stdout" 2>"$scratch_logs/$s.stderr"
+  if [ "$tf_session" = 1 ]; then
+    TF_LOG_PROVIDER=INFO TF_LOG_PATH="$scratch_logs/$s.tf.log" \
+      setsid -w terraform "$@" >"$scratch_logs/$s.stdout" 2>"$scratch_logs/$s.stderr" </dev/null
+  else
+    TF_LOG_PROVIDER=INFO TF_LOG_PATH="$scratch_logs/$s.tf.log" \
+      terraform "$@" >"$scratch_logs/$s.stdout" 2>"$scratch_logs/$s.stderr"
+  fi
   rc=$?
   for f in "$s.tf.log" "$s.stdout" "$s.stderr"; do
     [ -f "$scratch_logs/$f" ] || : >"$scratch_logs/$f"
@@ -230,6 +305,7 @@ tf() { # $1 step name, rest: terraform arguments
   done
   return "$rc"
 }
+lock_error() { grep -q -F 'Error acquiring the state lock' "$log_dir/$1.stderr" 2>/dev/null; }
 vars=(-var-file="$work/ci.tfvars")
 # Optional steps change one setting each through a second file, which outranks the first.
 : >"$work/step.tfvars"
@@ -237,26 +313,32 @@ vars+=(-var-file="$work/step.tfvars")
 
 # --- Destroy and leak check, whatever happened before ---------------------------------------------
 leak=0
-check_group() { # $1 resource group: anything tagged with this run attempt, or named for it
-  local g=$1 left
-  if ! left=$(az resource list -g "$g" \
+check_group() { # $1 resource group: anything tagged with this run attempt, or named for it.
+  # $2 its label on stdout; the group's name stays in the log directory.
+  local g=$1 label=$2 left
+  if ! left=$(timeout 300 az resource list -g "$g" \
         --query "[?tags.ci_run=='$run_tag' || name=='$name' || starts_with(name, '$name-')].[type, name]" \
         -o tsv 2>>"$log_dir/leftovers.stderr"); then
-    step leftovers "UNKNOWN in $g (listing failed)"; leak=1; return
+    step leftovers "UNKNOWN in the $label group (listing failed)"; leak=1; return
   fi
   if [ -n "$left" ]; then
-    printf '%s\t%s\n' "$g" "$left" >>"$log_dir/leftovers.tsv"
-    step leftovers "FOUND $(printf '%s\n' "$left" | wc -l) in $g (see leftovers.tsv)"; leak=1
+    printf '%s\n' "$left" | awk -v g="$g" '{ print g "\t" $0 }' >>"$log_dir/leftovers.tsv"
+    step leftovers "FOUND $(printf '%s\n' "$left" | wc -l) in the $label group (see leftovers.tsv)"; leak=1
   else
-    step leftovers "none in $g"
+    step leftovers "none in the $label group"
   fi
 }
 finish() {
-  # Cleanup must not be cut short: further INT and TERM are ignored from here on (terraform inherits
-  # that, so the destroy completes). Only SIGKILL can stop it; the scheduled sweep covers that.
-  trap '' INT TERM
+  # Cleanup must not be cut short. INT, TERM, HUP and PIPE are ignored from here on (with PIPE
+  # ignored, a vanished stdout only makes printf fail), and Terraform runs in its own session,
+  # because Terraform handles INT and TERM itself whatever it inherits. Only a kill of the whole
+  # process tree, or SIGKILL, can stop it; the scheduled sweep covers that.
+  trap '' INT TERM HUP PIPE
   trap - EXIT
+  [ "$completed" = 1 ] || [ "$result" != 0 ] || result=3
   if [ "$applied" = 1 ]; then
+    tf_session=1
+    az_fresh
     if tf destroy destroy -auto-approve -no-color "${vars[@]}"; then
       step destroy ok
     elif tf destroy-retry destroy -auto-approve -no-color -refresh=false "${vars[@]}"; then
@@ -264,10 +346,12 @@ finish() {
     else
       step destroy FAILED; [ "$result" = 0 ] && result=1
     fi
-    # Re-login so the listing never runs on an expired token, then check both groups.
+    # Stop the refresher first so two writers never race on the token file, then log in again so
+    # the listing never runs on an expired token, and check both groups.
+    [ -n "$refresher" ] && kill "$refresher" 2>/dev/null; refresher=""
     az_login >>"$log_dir/az-login.log" 2>&1 || true
-    check_group "$rg"
-    [ -n "$storage_rg" ] && check_group "$storage_rg"
+    check_group "$rg" deployment
+    [ -n "$storage_rg" ] && check_group "$storage_rg" storage
   fi
   [ -n "$refresher" ] && kill "$refresher" 2>/dev/null
   cd / && rm -rf "$work"
@@ -280,27 +364,34 @@ finish() {
   exit "$result"
 }
 trap finish EXIT
-trap 'result=3; exit' INT TERM
+trap 'result=3; exit' INT TERM HUP
 
-# Floating IPs actually attached: secondary IP configurations across the cluster's node NICs.
-want_floats=$(sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$work/ci.tfvars" | tail -1)
-want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
+# A node NIC of this run attempt: named for it, attached to one of its node VMs (the same "-node-"
+# rule node_vm_ids uses), and not tagged for any other run. Counting and the float-reattach delete
+# both use it, so nothing outside this deployment is ever touched.
+# shellcheck disable=SC2016  # a jq program: $p and $t are jq variables
+owned_nic='def owned: (.name | startswith($p))
+  and ((.virtualMachine.id // "") | split("/") | last | (startswith($p) and contains("-node-")))
+  and ((.tags.ci_run // $t) == $t);'
 node_vm_ids() { # the cluster's node VMs as "name vmId", sorted; a replaced node gets a new vmId
-  az vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].[name, vmId]" -o tsv 2>>"$log_dir/vms.stderr" | sort
+  timeout 300 az vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].[name, vmId]" -o tsv 2>>"$log_dir/vms.stderr" | sort
 }
 count_floats() {
   # Listing NICs without read rights returns an empty list, not an error, so no node NICs at all
   # is a failed read, not zero floating IPs.
-  az network nic list -g "$rg" -o json 2>>"$log_dir/floats.stderr" | jq -er --arg t "$run_tag" --arg p "$name-" \
-    '[.[] | select(.tags.ci_run == $t or (.name | startswith($p)))] |
-     if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
-    2>>"$log_dir/floats.stderr"
+  timeout 300 az network nic list -g "$rg" -o json 2>>"$log_dir/floats.stderr" \
+    | jq -er --arg t "$run_tag" --arg p "$name-" "$owned_nic"'
+        [.[] | select(owned)] |
+        if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
+      2>>"$log_dir/floats.stderr"
 }
-check_floats() { # $1 step name
+floats_failed=0
+check_floats() { # $1 step label
   local got tries=0
   [ "$want_floats" -gt 0 ] || return 0
   # qfsd attaches them after formation; give it up to 15 minutes.
   while :; do
+    az_fresh
     got=$(count_floats) || got=error
     [ "$got" = "$want_floats" ] && { step floats "ok ($got attached after $1)"; return 0; }
     tries=$((tries + 1)); [ "$tries" -ge 30 ] && break
@@ -308,11 +399,11 @@ check_floats() { # $1 step name
   done
   step floats "FAILED after $1 ($got attached, want $want_floats)"; result=1; floats_failed=1
 }
-
 hold_floats() { # $1 minutes
   local end got low="$want_floats" errors=0
   end=$(( $(date +%s) + $1 * 60 ))
   while [ "$(date +%s)" -lt "$end" ]; do
+    az_fresh
     if got=$(count_floats) && [[ "$got" =~ ^[0-9]+$ ]]; then
       echo "$(date -u +%H:%M:%S) $got" >>"$log_dir/hold.log"
       [ "$got" -lt "$low" ] && low=$got
@@ -330,17 +421,20 @@ hold_floats() { # $1 minutes
 float_reattach() {
   local pick nic cfg t0 got tries=0
   [ "$want_floats" -gt 0 ] || { step float-reattach "skipped (no floating IPs)"; return; }
-  pick=$(az network nic list -g "$rg" -o json 2>>"$log_dir/float-reattach.log" | jq -r --arg t "$run_tag" --arg p "$name-" \
-    '[.[] | select(.tags.ci_run == $t or (.name | startswith($p))) | .name as $n | .ipConfigurations[] | select(.primary != true) | "\($n) \(.name)"] | first // empty')
+  az_fresh
+  pick=$(timeout 300 az network nic list -g "$rg" -o json 2>>"$log_dir/float-reattach.log" \
+    | jq -r --arg t "$run_tag" --arg p "$name-" "$owned_nic"'
+        [.[] | select(owned) | .name as $n | .ipConfigurations[] | select(.primary != true) | "\($n) \(.name)"] | first // empty')
   read -r nic cfg <<<"$pick"
-  if [ -z "$nic" ] || [ -z "$cfg" ]; then step float-reattach "FAILED (no floating IP found)"; result=1; return; fi
-  if ! az network nic ip-config delete -g "$rg" --nic-name "$nic" -n "$cfg" >>"$log_dir/float-reattach.log" 2>&1; then
-    step float-reattach "FAILED (could not delete $cfg from $nic)"; result=1; return
+  if [ -z "$nic" ] || [ -z "$cfg" ]; then step float-reattach "FAILED (no floating IP found on this run's node NICs)"; result=1; return; fi
+  echo "$(date -u +%H:%M:%S) deleting $cfg from $nic" >>"$log_dir/float-reattach.log"
+  if ! timeout 600 az network nic ip-config delete -g "$rg" --nic-name "$nic" -n "$cfg" >>"$log_dir/float-reattach.log" 2>&1; then
+    step float-reattach "FAILED (could not delete a floating IP; see float-reattach.log)"; result=1; return
   fi
   t0=$(date +%s)
-  echo "$(date -u +%H:%M:%S) deleted $cfg from $nic" >>"$log_dir/float-reattach.log"
   while :; do
     sleep 15
+    az_fresh
     got=$(count_floats) || got=error
     [ "$got" = "$want_floats" ] && { step float-reattach "ok (put back after $(( $(date +%s) - t0 )) s)"; return; }
     tries=$((tries + 1)); [ "$tries" -ge 80 ] && break
@@ -355,7 +449,9 @@ fi
 step init ok
 
 if ! tf plan plan -no-color "${vars[@]}" -out="$work/create.tfplan"; then
-  step plan FAILED; result=1; exit
+  # Another run holding this state is a setup problem, not a verdict on the wrapper.
+  if lock_error plan; then step plan "FAILED (state locked)"; result=3; else step plan FAILED; result=1; fi
+  exit
 fi
 step plan ok
 
@@ -382,19 +478,25 @@ else
 fi
 
 # Each step writes one change to step.tfvars (which outranks the run's own file), applies it,
-# re-plans, and checks the floating IPs.
-floats_failed=${floats_failed:-0}
+# re-plans, and checks the floating IPs. Logs and the replace trigger carry the step's position,
+# so a step given twice gets its own logs and really applies twice.
+i=0
 for st in "${steps[@]}"; do
+  i=$((i + 1))
   # A floating-IP shortfall is recorded but does not stop the remaining steps; anything else does.
   [ "$result" = 0 ] || [ "$floats_failed" = 1 ] || break
   n="${st//[=,]/-}"
+  log="step$i-$n"
   case "$st" in
     hold=*) hold_floats "${st#hold=}"; continue ;;
     float-reattach) float_reattach; continue ;;
   esac
   case "$st" in
-    replace) echo "node_replacement_when_changed = \"$run_tag-$n\"" >>"$work/step.tfvars" ;;
+    replace)
+      sed -i '/^node_replacement_when_changed *=/d' "$work/step.tfvars"
+      echo "node_replacement_when_changed = \"$run_tag-$i\"" >>"$work/step.tfvars" ;;
     rotate-ssh-key)
+      az_fresh
       vms_before=$(node_vm_ids)
       sed -i '/^ssh_public_key_id *=/d' "$work/step.tfvars"
       echo "ssh_public_key_id = \"$LP_ROTATE_SSH_KEY_ID\"" >>"$work/step.tfvars" ;;
@@ -407,12 +509,13 @@ for st in "${steps[@]}"; do
         esac
       done ;;
   esac
-  if tf "step-$n" apply -no-color -auto-approve "${vars[@]}"; then
+  if tf "$log" apply -no-color -auto-approve "${vars[@]}"; then
     step "$n" ok
-    tf "step-$n-replan" plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
-    [ "$rc" = 0 ] && step replan "ok (no changes)" || { step replan "FAILED after $n"; result=1; }
+    tf "$log-replan" plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
+    if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
     if [ "$st" = rotate-ssh-key ]; then
+      az_fresh
       vms_after=$(node_vm_ids)
       if [ -n "$vms_before" ] && [ "$vms_before" = "$vms_after" ]; then
         step rotation "ok (no node replaced: $(printf '%s\n' "$vms_after" | wc -l) VMs unchanged)"
@@ -426,4 +529,7 @@ for st in "${steps[@]}"; do
   fi
 done
 
+completed=1
 exit  # the EXIT trap destroys, checks for leftovers and reports
+}
+main "$@"; exit

@@ -14,17 +14,42 @@ Runs one cluster lifecycle as the deployer:
 4. destroy
 5. a leftovers check
 
-Each Terraform command writes its provider log and stderr to a log directory for the tripwire.
+Each Terraform command writes its provider log and stderr to a new log directory for the tripwire,
+and adds each log's digest to `MANIFEST.sha256` there as its step ends.
 
+- **Trust:** the code under test runs with the deployer's rights, as the same user as the script. It
+  can read the deployer's tokens and change the logs, so the script defeats accidents, not a
+  determined attacker. The full commit hash pins exactly what runs; trust comes from the caller
+  passing only a reviewed commit (a release tag, `main`, or a pull request head approved at that
+  exact commit), on a fresh runner per job. The script checks only that the commit is on one of the
+  wrapper's own branches or tags, so commits from forks are refused.
 - **Login:** `--auth msi` (a runner VM with the deployer identity attached, as customers run it) or
-  `--auth oidc` (GitHub OIDC; needs `id-token: write`).
-- **Inputs:** run it under `env -i` with only `LP_TFVARS`, `LP_BACKEND` and the deployer's `ARM_*`
-  IDs. The header documents every argument.
+  `--auth oidc` (GitHub OIDC; needs `id-token: write`). The lane's letter (`m` or `o`) is part of the
+  deployment name, the `ci_run` tag and the state key, so both lanes can run in one workflow run.
+  In the oidc lane, az's login puts the short-lived federated token on its command line, so run that
+  lane only on runners nobody else uses (GitHub-hosted or ephemeral).
+- **Inputs:** run it under `env -i` with only:
+  - `LP_TFVARS`, and `LP_BACKEND`, which may set only `storage_account_name`, `container_name` and
+    `resource_group_name`;
+  - the deployer's `ARM_CLIENT_ID`, `ARM_TENANT_ID` and `ARM_SUBSCRIPTION_ID`;
+  - in the oidc lane, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (nothing
+    the script starts inherits them);
+  - for `rotate-ssh-key`, `LP_ROTATE_SSH_KEY_ID`;
+  - on Actions runners, `RUNNER_TRACKING_ID`, so the runner can still stop the script's processes
+    when the job ends; optionally `TMPDIR`.
+
+  The header documents every argument. `--log-dir` must not exist yet.
 - **Safety:**
-  - Inputs are validated, and the ref under test must be a full commit hash.
+  - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
-    temporary directory.
-  - Once cleanup starts, interrupts are ignored, so a cancel cannot cut the destroy short.
+    temporary directory, removed on any exit.
+  - The script is read whole before it runs, so editing it mid-run changes nothing.
+  - A run that stops before its last step reports not tested, never pass.
+- **Cancelling:** once cleanup starts, the script ignores INT, TERM, HUP and PIPE and runs the
+  destroy in its own session, so a signal sent to the job's process group does not reach it. A
+  runner that kills the whole process tree (GitHub does, about 10 s after a cancel) still cuts the
+  destroy short; the scheduled sweep catches that. In a workflow, give the job a cancel timeout or
+  put the destroy in its own `always()` step.
 - **Optional steps** (`--step`, repeatable, run in order after the tag edit): each applies one
   change, re-plans (no changes allowed) and recounts the floating IPs.
   - `nodes=N`: change `node_count` in place, a scale up or down.
@@ -66,7 +91,10 @@ Each Terraform command writes its provider log and stderr to a log directory for
   (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
   not in Terraform's logs.
-- **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind.
+- **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
+  leftovers check could not run.
+- **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
+  detail. Never upload it from a public repository; publish only stdout.
 
 ## `assignment-replacements.sh`
 
@@ -75,24 +103,35 @@ Azure can leave the principal without working rights for up to about 25 minutes 
 assignment is deleted and recreated at the same scope, even though the new one exists at once. A
 replaced assignment must be planned create-then-delete (`create_before_destroy`).
 
+It also fails when an assignment is deleted at one address and created at another with the same
+scope and principal (a renamed resource or `for_each` key without a `moved` block), because
+Terraform does not order the two.
+
 Give it `terraform show -json` of each least-privilege plan that may replace assignments: the
-upgrade from the last release, and the move to and from a shared role set. It needs a plan, not
-an apply.
+upgrade from the last release, and the move to and from a shared role set. It needs a plan;
+state JSON is refused. Stdout masks `for_each` keys.
 
 ## `tripwire/scan.sh`
 
-Scans the logs for refused Azure calls, using a fixed-string match against
-`tripwire/azure-patterns.txt`. Most least-privilege gaps are only warnings to Terraform, so any hit
-fails the run, even when Terraform succeeded.
+Scans the Terraform logs for refused Azure calls, using a fixed-string match against
+`tripwire/azure-patterns.txt`: management-plane refusals, plus data-plane (storage, Key Vault),
+Microsoft Graph and Azure Policy ones. Most least-privilege gaps are only warnings to Terraform, so
+any hit fails the run, even when Terraform succeeded.
 
 ```
-ci/tripwire/scan.sh <log dir>/*.tf.log <log dir>/*.stderr
+ci/tripwire/scan.sh -m <log dir>/MANIFEST.sha256
 ```
 
-- **Exit codes:** `0` clean, `1` refused calls found, `2` unreadable input, every input empty, or no
-  patterns.
-- **Output:** stdout lists only the refused Azure actions, so it is safe for a public log. The
-  matching lines go to a mode-0600 file under `RUNNER_TEMP`; never upload that file from a public
-  repository.
+With `-m` it checks every listed log against its digest first and scans only the `*.tf.log` and
+`*.stderr` files the manifest lists, never whatever else is in the directory. It does not scan the
+script's own logs (`az-login.log`, `hold.log`, `float-reattach.log`); a refusal there fails the
+step that made the call instead.
+
+- **Exit codes:** `0` clean, `1` refused calls found, `2` unreadable input, a digest mismatch, every
+  input empty, or no patterns.
+- **Output:** stdout carries only counts and the refused actions that look like Azure operation
+  names (anything else is counted, not printed), so it is safe for a public log. The matching
+  lines go to a new mode-0600 file under `RUNNER_TEMP` (or `-o`; one is required); never upload
+  that file from a public repository.
 - **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
   the Azure Activity Log, so the provider log is the only record.

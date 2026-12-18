@@ -7,3 +7,10 @@ StatusCode=403
 "status": 403
 Forbidden
 does not have authorization to perform action
+does not have permission to perform action
+# Data plane (storage, Key Vault), Microsoft Graph, and Azure Policy refusals
+AuthorizationPermissionMismatch
+ForbiddenByRbac
+ForbiddenByPolicy
+Authorization_RequestDenied
+RequestDisallowedByPolicy
