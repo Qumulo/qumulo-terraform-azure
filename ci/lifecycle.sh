@@ -12,7 +12,11 @@
 #     [TMPDIR=...]              where the private work directory goes (default /tmp)
 #     LP_TFVARS="..."     layer 1's runner_tfvars output (no secrets: the password is a vault reference)
 #     LP_BACKEND="..."    layer 1's runs_backend_hcl output: storage_account_name, container_name and
-#                         resource_group_name only; any other setting is refused
+#                         resource_group_name only (use_azuread_auth = true is accepted and ignored);
+#                         any other setting is refused. The script always sets use_azuread_auth, so
+#                         the state is read and written as the deployer, never with an account key:
+#                         the deployer needs Storage Blob Data Contributor on the state container and
+#                         no listKeys on the account
 #     ARM_CLIENT_ID=... ARM_TENANT_ID=... ARM_SUBSCRIPTION_ID=...      the deployer
 #     [OIDC lane only] ACTIONS_ID_TOKEN_REQUEST_URL=... ACTIONS_ID_TOKEN_REQUEST_TOKEN=...
 #     [rotate-ssh-key only] LP_ROTATE_SSH_KEY_ID=...
@@ -124,8 +128,9 @@ done
 [ -n "${LP_TFVARS:-}" ] || die "LP_TFVARS is empty"
 [ -n "${LP_BACKEND:-}" ] || die "LP_BACKEND is empty"
 # The script owns the backend's key and authentication; LP_BACKEND may only say where the state lives.
-if printf '%s\n' "$LP_BACKEND" | grep -v -E -q '^[[:space:]]*($|#|(storage_account_name|container_name|resource_group_name)[[:space:]]*=)'; then
-  die "LP_BACKEND may set only storage_account_name, container_name and resource_group_name"
+# use_azuread_auth = true is accepted (layer 1 may emit it) and dropped: the script always sets it.
+if printf '%s\n' "$LP_BACKEND" | grep -v -E -q '^[[:space:]]*($|#|(storage_account_name|container_name|resource_group_name)[[:space:]]*=|use_azuread_auth[[:space:]]*=[[:space:]]*true[[:space:]]*$)'; then
+  die "LP_BACKEND may set only storage_account_name, container_name and resource_group_name (and use_azuread_auth = true)"
 fi
 lock_account=$(printf '%s\n' "$LP_BACKEND" | sed -n 's/^[[:space:]]*storage_account_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
 [[ "$lock_account" =~ ^[a-z0-9]{3,24}$ ]] || die "LP_BACKEND has no valid storage_account_name (the state and the apply lock live there)"
@@ -266,8 +271,12 @@ find . -maxdepth 1 \( -name '*.auto.tfvars' -o -name '*.auto.tfvars.json' -o -na
 # The repository's backend block names placeholder storage; an override takes the run's instead.
 printf 'terraform {\n  backend "azurerm" {}\n}\n' >zz_ci_backend_override.tf
 {
-  printf '%s\n' "$LP_BACKEND"
+  printf '%s\n' "$LP_BACKEND" | grep -v -E '^[[:space:]]*use_azuread_auth[[:space:]]*='
   echo "key       = \"$state_key\""
+  # Read and write the state blob as the deployer (Azure RBAC on the container), never with the
+  # storage account's access key: without this the backend calls listKeys, and the key gives full
+  # control of every container in the account.
+  echo 'use_azuread_auth = true'
   if [ "$auth" = msi ]; then echo 'use_msi   = true'; else echo 'use_oidc  = true'; fi
   echo "client_id = \"$ARM_CLIENT_ID\""
   echo "tenant_id = \"$ARM_TENANT_ID\""

@@ -30,7 +30,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   lane only on runners nobody else uses (GitHub-hosted or ephemeral).
 - **Inputs:** run it under `env -i` with only:
   - `LP_TFVARS`, and `LP_BACKEND`, which may set only `storage_account_name`, `container_name` and
-    `resource_group_name`;
+    `resource_group_name` (`use_azuread_auth = true` is accepted and ignored);
   - the deployer's `ARM_CLIENT_ID`, `ARM_TENANT_ID` and `ARM_SUBSCRIPTION_ID`;
   - in the oidc lane, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (nothing
     the script starts inherits them);
@@ -49,6 +49,11 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   loses it (no successful renewal for 45 s) stops Terraform, destroys, and ends not tested. The
   deployer needs Storage Blob Data Contributor on the `ci-lock` container. The lock keeps honest
   runs apart; the deployer can break it, so nothing trusts it to say what is live.
+- **State access:** the script always sets `use_azuread_auth = true` on the backend, so Terraform
+  reads and writes the state blob as the deployer under Azure RBAC, never with the storage account's
+  access key. The deployer needs Storage Blob Data Contributor on the state container (and on
+  `ci-lock`), and no `listKeys` on the account: an account key would give full control of every
+  container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
   workflows pass instead of free-form steps. `basic` has none; `topology` is the full sequence below.
 - **Safety:**
