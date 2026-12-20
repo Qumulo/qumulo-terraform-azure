@@ -11,7 +11,8 @@
 #
 # Environment: WATCH_RG, WATCH_TAGS, WATCH_NODE_COUNT, WATCH_EXISTING_VMS
 # (required); WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default
-# 180), WATCH_MAX_SECONDS (default 7200).
+# 180), WATCH_UNSEEN_QUIET_SECONDS (default 900), WATCH_MAX_SECONDS (default
+# 7200).
 #
 # Always exits 0 -- a watcher failure must never fail a deploy. Terraform cannot
 # report a failed cluster create until this local-exec ends, so the watch ends
@@ -26,7 +27,12 @@
 #   - when nothing changed for WATCH_QUIET_SECONDS -- no resource added to or
 #     removed from the group, no VM power-state change, no new hook line
 #     (hooks must log at least once a minute while they wait); after the last
-#     hook releases, this ends the watch while the cluster forms;
+#     hook releases, this ends the watch while the cluster forms. Until every
+#     wired hook has logged at least once the window is
+#     WATCH_UNSEEN_QUIET_SECONDS instead: VMs can sit for minutes with nothing
+#     changing before a hook starts (a post_run hook, or a provisioner hook
+#     during cluster formation), and the watch must still be there for it
+#     (not when a boot log cannot be read, which would hide every hook);
 #   - at WATCH_MAX_SECONDS, the provider's own timeout window: on a timed-out
 #     create a hook waits forever, still refreshing its console line.
 
@@ -38,6 +44,8 @@ NODE_COUNT="${WATCH_NODE_COUNT:?}"
 EXISTING="${WATCH_EXISTING_VMS:?}"
 POLL="${WATCH_POLL_SECONDS:-30}"
 QUIET="${WATCH_QUIET_SECONDS:-180}"
+UNSEEN_QUIET="${WATCH_UNSEEN_QUIET_SECONDS:-900}"
+[ "$UNSEEN_QUIET" -lt "$QUIET" ] && UNSEEN_QUIET=$QUIET
 MAX="${WATCH_MAX_SECONDS:-7200}"
 
 if ! command -v az >/dev/null 2>&1; then
@@ -132,6 +140,7 @@ while :; do
   vm_count=$(printf '%s' "$vms" | grep -c . || true)
 
   hook_lines=""
+  unreadable=0
   for vm in $(printf '%s\n' "$vms" | awk '{print $1}'); do
     # -o with a bounded, control-character-terminated pattern: early boot logs
     # are one giant ANSI blob with no newlines, and a line-based grep would
@@ -140,6 +149,7 @@ while :; do
     rc=$?
     [ "$rc" -eq 2 ] && continue
     if [ "$rc" -ne 0 ]; then
+      unreadable=1
       # Each reason once per VM, so a missing right is reported, not repeated every poll.
       if [ "$BOOT_LOG_ERR" != "$(cat "$STATE/$vm.err" 2>/dev/null)" ]; then
         printf '%s' "$BOOT_LOG_ERR" > "$STATE/$vm.err"
@@ -149,6 +159,8 @@ while :; do
     fi
     line=$(grep -aoE "\[(${TAGS})\][^[:cntrl:]\\\\]{0,300}" "$STATE/log" | tail -1 || true)
     [ -z "$line" ] && continue
+    # Which wired hooks have logged anywhere so far (the quiet window below depends on it).
+    grep -aoE "\[(${TAGS})\]" "$STATE/log" | sort -u >> "$STATE/seen"
     hook_lines="$hook_lines$vm=$line"$'\n'
     if [ "$line" != "$(cat "$STATE/$vm" 2>/dev/null)" ]; then
       printf '%s' "$line" > "$STATE/$vm"
@@ -177,8 +189,16 @@ while :; do
   [ "$resource_count" -gt "$peak_resources" ] && peak_resources=$resource_count
   [ "$vm_count" -gt "$peak_vms" ] && peak_vms=$vm_count
 
-  if [ $(($(date +%s) - last_activity)) -ge "$QUIET" ]; then
-    echo "[hook-watch] nothing changed in $RG for ${QUIET}s; standing down"
+  # A boot log it cannot read (a missing right, say) would hide every hook: no reason to wait longer.
+  quiet=$QUIET
+  [ "$unreadable" -eq 0 ] && for tag in $(printf '%s' "$TAGS" | tr '|' ' '); do
+    if ! grep -qxF "[$tag]" "$STATE/seen" 2>/dev/null; then
+      quiet=$UNSEEN_QUIET
+      break
+    fi
+  done
+  if [ $(($(date +%s) - last_activity)) -ge "$quiet" ]; then
+    echo "[hook-watch] nothing changed in $RG for ${quiet}s; standing down"
     exit 0
   fi
   if [ $(($(date +%s) - started)) -ge "$MAX" ]; then

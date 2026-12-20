@@ -8,7 +8,9 @@ $rg = $null
 try { $rg = ([Console]::In.ReadToEnd() | ConvertFrom-Json).resource_group } catch { }
 $count = 0
 if ($rg -and (Get-Command az -ErrorAction SilentlyContinue)) {
-  $out = "$(& az vm list -g $rg --query 'length(@)' -o tsv 2>$null)".Trim()
-  if ($LASTEXITCODE -eq 0 -and $out -match '^\d+$') { $count = [int]$out }
+  # VM names, counted here: on Windows az is az.cmd, and cmd.exe mangles a JMESPath query with
+  # parentheses such as 'length(@)' (the call fails, and the count would always be 0).
+  $names = @(& az vm list -g $rg --query '[].name' -o tsv 2>$null)
+  if ($LASTEXITCODE -eq 0) { $count = @($names | Where-Object { $_ -is [string] -and $_.Trim() }).Count }
 }
 Write-Output ('{"count": "' + $count + '"}')

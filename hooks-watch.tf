@@ -15,7 +15,7 @@ locals {
   hook_watch_shell = coalesce(var.hooks_watch_shell, fileexists("C:/Windows/System32/cmd.exe") ? "powershell" : "bash")
   hook_watch_programs = {
     bash       = { count = ["bash", "${path.module}/tools/hooks/count-vms.sh"], interpreter = ["bash"], script = "${path.module}/tools/hooks/apply-hook-watch.sh" }
-    pwsh       = { count = ["pwsh", "-NoProfile", "-NonInteractive", "-File", "${path.module}/tools/hooks/count-vms.ps1"], interpreter = ["pwsh", "-NoProfile", "-NonInteractive", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
+    pwsh       = { count = ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "${path.module}/tools/hooks/count-vms.ps1"], interpreter = ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
     powershell = { count = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "${path.module}/tools/hooks/count-vms.ps1"], interpreter = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
   }
   hook_watch_count_program = local.hook_watch_programs[local.hook_watch_shell].count

@@ -10,12 +10,14 @@
 #
 # Environment: WATCH_RG, WATCH_TAGS, WATCH_NODE_COUNT, WATCH_EXISTING_VMS
 # (required); WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default
-# 180), WATCH_MAX_SECONDS (default 7200).
+# 180), WATCH_UNSEEN_QUIET_SECONDS (default 900), WATCH_MAX_SECONDS (default
+# 7200).
 #
 # Always exits 0 -- a watcher failure must never fail a deploy. The stand-down
 # rules are the bash script's: every node already exists; a rollback (resources
 # or VMs disappearing before the nodes exist); a VM removed while nodes remain
-# (the provisioner finished); nothing changed for WATCH_QUIET_SECONDS; or the
+# (the provisioner finished); nothing changed for WATCH_QUIET_SECONDS
+# (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has logged once); or the
 # provider's own timeout window WATCH_MAX_SECONDS.
 $ErrorActionPreference = 'Continue'
 
@@ -31,6 +33,7 @@ $NODE_COUNT = [int](Get-EnvOr 'WATCH_NODE_COUNT' 0)
 $EXISTING = [int](Get-EnvOr 'WATCH_EXISTING_VMS' 0)
 $POLL = [int](Get-EnvOr 'WATCH_POLL_SECONDS' 30)
 $QUIET = [int](Get-EnvOr 'WATCH_QUIET_SECONDS' 180)
+$UNSEEN_QUIET = [Math]::Max($QUIET, [int](Get-EnvOr 'WATCH_UNSEEN_QUIET_SECONDS' 900))
 $MAX = [int](Get-EnvOr 'WATCH_MAX_SECONDS' 7200)
 
 if (-not $RG -or -not $TAGS) {
@@ -99,6 +102,7 @@ function Read-BootLog([string]$Rg, [string]$Vm) {
 $pattern = "\[($TAGS)\][^\p{Cc}\\]{0,300}"
 $lastLine = @{}
 $lastErr = @{}
+$seen = @{}
 $started = Get-Date
 $lastActivity = $started
 $lastFingerprint = ''
@@ -136,10 +140,12 @@ while ($true) {
   $vmNames = @($vmRows | ForEach-Object { ($_ -split "`t")[0] })
 
   $hookLines = ''
+  $unreadable = $false
   foreach ($vm in $vmNames) {
     $log = Read-BootLog $RG $vm
     if ($null -eq $log -and $script:BootLogMissing) { continue }
     if ($null -eq $log) {
+      $unreadable = $true
       # Each reason once per VM, so a missing right is reported, not repeated every poll.
       if ($lastErr[$vm] -ne $script:BootLogErr) {
         $lastErr[$vm] = $script:BootLogErr
@@ -147,9 +153,11 @@ while ($true) {
       }
       continue
     }
-    $matches = [regex]::Matches($log, $pattern)
-    if ($matches.Count -eq 0) { continue }
-    $line = $matches[$matches.Count - 1].Value
+    $found = [regex]::Matches($log, $pattern)
+    if ($found.Count -eq 0) { continue }
+    $line = $found[$found.Count - 1].Value
+    # Which wired hooks have logged anywhere so far (the quiet window below depends on it).
+    foreach ($m in $found) { $seen[$m.Groups[1].Value] = $true }
     $hookLines += "$vm=$line`n"
     if ($lastLine[$vm] -ne $line) {
       $lastLine[$vm] = $line
@@ -180,8 +188,13 @@ while ($true) {
   if ($resourceCount -gt $peakResources) { $peakResources = $resourceCount }
   if ($vmCount -gt $peakVms) { $peakVms = $vmCount }
 
-  if (((Get-Date) - $lastActivity).TotalSeconds -ge $QUIET) {
-    Write-Output "[hook-watch] nothing changed in $RG for ${QUIET}s; standing down"
+  # Until every wired hook has logged once, VMs can sit for minutes with nothing changing before a
+  # hook starts (a post_run hook, or a provisioner hook during cluster formation): wait longer.
+  # Not when a boot log cannot be read (a missing right, say): that would hide every hook.
+  $quiet = $QUIET
+  if (-not $unreadable) { foreach ($tag in ($TAGS -split '\|')) { if (-not $seen.ContainsKey($tag)) { $quiet = $UNSEEN_QUIET; break } } }
+  if (((Get-Date) - $lastActivity).TotalSeconds -ge $quiet) {
+    Write-Output "[hook-watch] nothing changed in $RG for ${quiet}s; standing down"
     exit 0
   }
   if (((Get-Date) - $started).TotalSeconds -ge $MAX) {

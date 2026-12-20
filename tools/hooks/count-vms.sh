@@ -7,6 +7,9 @@ set -u
 rg=$(sed -n 's/.*"resource_group": *"\([^"]*\)".*/\1/p')
 count=0
 if command -v az >/dev/null 2>&1 && [ -n "$rg" ]; then
-  count=$(az vm list -g "$rg" --query 'length(@)' -o tsv 2>/dev/null || echo 0)
+  # VM names, counted here, as count-vms.ps1 does (cmd.exe mangles 'length(@)' when az is az.cmd).
+  if names=$(az vm list -g "$rg" --query '[].name' -o tsv 2>/dev/null); then
+    count=$(printf '%s\n' "$names" | grep -c '[^[:space:]]' || true)
+  fi
 fi
 printf '{"count": "%s"}\n' "${count:-0}"
