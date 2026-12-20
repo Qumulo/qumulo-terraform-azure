@@ -6,6 +6,8 @@
 #   - each file is bash without a shebang and without a top-level exit
 #   - no two files define the same function
 #   - the concatenation parses (bash -n)
+# Windows (CRLF) line endings are reported and then checked as LF, which is how
+# the wrapper inlines them.
 #
 # Usage: tools/validate-hooks.sh <hook-file> [<hook-file> ...]
 #   File names are relative to the hooks/ directory (matching the
@@ -41,10 +43,28 @@ for arg in "$@"; do
   files+=("$(resolve "$arg")") || exit 2
 done
 
-for f in "${files[@]}"; do
-  head -c 2 "$f" | grep -q '^#!' && { echo "FAIL: $f starts with a shebang; hooks are inlined mid-script" >&2; fail=1; }
-  grep -nE '^exit\b' "$f" && { echo "FAIL: $f has a top-level exit; it would end the whole boot script" >&2; fail=1; }
-  bash -n "$f" || { echo "FAIL: $f does not parse alone" >&2; fail=1; }
+# Check LF copies, as the wrapper converts CRLF when it inlines the hooks.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+names=()
+for i in "${!files[@]}"; do
+  f=${files[$i]}
+  if grep -q $'\r$' "$f"; then
+    echo "NOTE: $f has Windows (CRLF) line endings; the wrapper converts them to LF when it inlines the hook"
+  fi
+  names+=("$f")
+  copy="$work/$i/$(basename "$f")"
+  mkdir -p "$work/$i"
+  sed $'s/\r$//' "$f" > "$copy"
+  files[i]=$copy
+done
+
+for i in "${!files[@]}"; do
+  f=${files[$i]}
+  n=${names[$i]}
+  head -c 2 "$f" | grep -q '^#!' && { echo "FAIL: $n starts with a shebang; hooks are inlined mid-script" >&2; fail=1; }
+  grep -nE '^exit\b' "$f" && { echo "FAIL: $n has a top-level exit; it would end the whole boot script" >&2; fail=1; }
+  bash -n "$f" || { echo "FAIL: $n does not parse alone" >&2; fail=1; }
 done
 
 # Function names defined by more than one file collide when merged.
