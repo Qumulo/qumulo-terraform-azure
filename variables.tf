@@ -351,7 +351,7 @@ variable "floating_ip_count" {
 }
 
 variable "hooks_apply_watch" {
-  description = "OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' \"[<hook_name>] ...\" lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out."
+  description = "OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' \"[<hook_name>] ...\" lines into the apply output (needs the az CLI, plus curl for the bash edition, and the right to read boot diagnostics, which tools/least-privilege grants; see hooks-watch.tf). Set false to opt out."
   type        = bool
   default     = true
 }

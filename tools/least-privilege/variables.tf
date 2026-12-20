@@ -178,7 +178,7 @@ variable "state_storage_account_id" {
 }
 
 variable "operator_principal_ids" {
-  description = "OPTIONAL: Object IDs of additional people who operate and troubleshoot deployments (not the deployment principal). Each gets read-only access at the deployment resource group: Reader, App Configuration Data Reader (the provisioner's status keys), and Log Analytics Reader (the provisioner log). The identity running this Terraform is included automatically; see grant_executor_operator_access."
+  description = "OPTIONAL: Object IDs of additional people who operate and troubleshoot deployments (not the deployment principal). Each gets read-only access at the deployment resource group: Reader, App Configuration Data Reader (the provisioner's status keys), Log Analytics Reader (the provisioner log), and the Qumulo CNQ Operator custom role (the VMs' boot-diagnostics serial logs, for tools/hooks/watch-hooks.sh). The identity running this Terraform is included automatically; see grant_executor_operator_access."
   type        = map(string)
   default     = {}
 }
@@ -196,13 +196,13 @@ variable "include_soft_delete_purge" {
 }
 
 variable "role_definitions" {
-  description = "OPTIONAL: Use existing custom role definitions instead of creating a set for this deployment. A map of role key => role definition GUID or resource ID, for example the role_definitions output of the role-definitions submodule. Keys: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set. Each definition must be assignable at the scope it is used and grant at least this deployment's actions; the plan fails otherwise. Null, the default, creates the roles here as before."
+  description = "OPTIONAL: Use existing custom role definitions instead of creating a set for this deployment. A map of role key => role definition GUID or resource ID, for example the role_definitions output of the role-definitions submodule. Keys: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, plus deployer_storage when persistent_storage_resource_group is set, deployer_capacity_reservation when capacity_reservation_group_id is set, and operator when there are operators (grant_executor_operator_access or operator_principal_ids). Each definition must be assignable at the scope it is used and grant at least this deployment's actions; the plan fails otherwise. Null, the default, creates the roles here as before."
   type        = map(string)
   default     = null
 
   validation {
-    condition     = var.role_definitions == null || alltrue([for k, v in coalesce(var.role_definitions, {}) : contains(["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation"], k) && can(regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", v))])
-    error_message = "role_definitions keys must be role keys (deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation) and each value a role definition GUID or resource ID."
+    condition     = var.role_definitions == null || alltrue([for k, v in coalesce(var.role_definitions, {}) : contains(["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "operator"], k) && can(regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", v))])
+    error_message = "role_definitions keys must be role keys (deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation, operator) and each value a role definition GUID or resource ID."
   }
 
   validation {
@@ -210,8 +210,9 @@ variable "role_definitions" {
       ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
       var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
       var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+      var.grant_executor_operator_access || length(var.operator_principal_ids) > 0 ? ["operator"] : [],
     ), keys(coalesce(var.role_definitions, {})))) == 0
-    error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set."
+    error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set, deployer_capacity_reservation when capacity_reservation_group_id is set, and operator when grant_executor_operator_access is true or operator_principal_ids is not empty."
   }
 }
 

@@ -53,3 +53,8 @@ output "wrapper_tfvars" {
     var.ssh_public_key_id == null ? {} : { ssh_public_key_id = var.ssh_public_key_id },
   )
 }
+
+output "operator_role_definition_id" {
+  description = "The Qumulo CNQ Operator custom role granted to each operator, created here or supplied in role_definitions. Null when there are no operators."
+  value       = length(local.operator_ids) == 0 ? null : local.role_definition_ids.operator
+}
