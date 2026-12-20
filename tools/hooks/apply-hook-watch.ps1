@@ -17,7 +17,8 @@
 # rules are the bash script's: every node already exists; a rollback (resources
 # or VMs disappearing before the nodes exist); a VM removed while nodes remain
 # (the provisioner finished); nothing changed for WATCH_QUIET_SECONDS
-# (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has logged once); or the
+# (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has logged once, unless a
+# boot log or the listing fails 3 polls in a row); or the
 # provider's own timeout window WATCH_MAX_SECONDS.
 $ErrorActionPreference = 'Continue'
 
@@ -109,6 +110,9 @@ $lastFingerprint = ''
 $peakResources = 0
 $peakVms = 0
 $listFailures = 0
+$readFailures = @{}
+# The quiet window in force, kept from the last poll for the polls whose listing fails.
+$quietNow = $UNSEEN_QUIET
 Write-Output "[hook-watch] watching boot logs in $RG for hook lines: $TAGS"
 
 while ($true) {
@@ -118,14 +122,16 @@ while ($true) {
   # would look like activity forever.
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip
   # this poll rather than read it as a rollback.
-  # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch.
+  # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch
+  # (the plain quiet window once it has failed 3 times in a row: a missing right, not a blip).
   $resOut = @(& az resource list -g $RG --query '[].name' -o tsv 2>&1); $resOk = ($LASTEXITCODE -eq 0)
   $vmOut = @(); $vmOk = $false
   if ($resOk) { $vmOut = @(& az vm list -g $RG -d --query '[].[name, powerState]' -o tsv 2>&1); $vmOk = ($LASTEXITCODE -eq 0) }
   if (-not ($resOk -and $vmOk)) {
     $listFailures++
     if ($listFailures -eq 3) { Write-Output "[hook-watch] cannot list ${RG}: $(Get-AzReason @(@($resOut) + @($vmOut) | ForEach-Object { "$_" }))" }
-    if (((Get-Date) - $lastActivity).TotalSeconds -ge $QUIET -or ((Get-Date) - $started).TotalSeconds -ge $MAX) {
+    $window = if ($listFailures -ge 3) { $QUIET } else { $quietNow }
+    if (((Get-Date) - $lastActivity).TotalSeconds -ge $window -or ((Get-Date) - $started).TotalSeconds -ge $MAX) {
       Write-Output "[hook-watch] could not list ${RG}; standing down"
       exit 0
     }
@@ -143,9 +149,11 @@ while ($true) {
   $unreadable = $false
   foreach ($vm in $vmNames) {
     $log = Read-BootLog $RG $vm
+    # Consecutive read failures per VM: only a log that keeps failing counts as unreadable.
+    if ($null -eq $log -and -not $script:BootLogMissing) { $readFailures[$vm] = 1 + [int]$readFailures[$vm] } else { $readFailures[$vm] = 0 }
+    if ($readFailures[$vm] -ge 3) { $unreadable = $true }
     if ($null -eq $log -and $script:BootLogMissing) { continue }
     if ($null -eq $log) {
-      $unreadable = $true
       # Each reason once per VM, so a missing right is reported, not repeated every poll.
       if ($lastErr[$vm] -ne $script:BootLogErr) {
         $lastErr[$vm] = $script:BootLogErr
@@ -190,11 +198,11 @@ while ($true) {
 
   # Until every wired hook has logged once, VMs can sit for minutes with nothing changing before a
   # hook starts (a post_run hook, or a provisioner hook during cluster formation): wait longer.
-  # Not when a boot log cannot be read (a missing right, say): that would hide every hook.
-  $quiet = $QUIET
-  if (-not $unreadable) { foreach ($tag in ($TAGS -split '\|')) { if (-not $seen.ContainsKey($tag)) { $quiet = $UNSEEN_QUIET; break } } }
-  if (((Get-Date) - $lastActivity).TotalSeconds -ge $quiet) {
-    Write-Output "[hook-watch] nothing changed in $RG for ${quiet}s; standing down"
+  # Not when a boot log keeps failing (a missing right, say): that would hide every hook.
+  $quietNow = $QUIET
+  if (-not $unreadable) { foreach ($tag in ($TAGS -split '\|')) { if (-not $seen.ContainsKey($tag)) { $quietNow = $UNSEEN_QUIET; break } } }
+  if (((Get-Date) - $lastActivity).TotalSeconds -ge $quietNow) {
+    Write-Output "[hook-watch] nothing changed in $RG for ${quietNow}s; standing down"
     exit 0
   }
   if (((Get-Date) - $started).TotalSeconds -ge $MAX) {

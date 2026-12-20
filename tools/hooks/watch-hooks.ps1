@@ -97,8 +97,8 @@ while ($true) {
       $log = Read-BootLog $ResourceGroup $vm
       if ($null -eq $log -and $script:BootLogMissing) { Write-Output "$stamp ${vm}: no boot log yet (the VM has just been created)"; continue }
       if ($null -eq $log) { Write-Output "$stamp ${vm}: cannot read its boot log: $($script:BootLogErr)"; continue }
-      $matches = [regex]::Matches($log, $pattern)
-      if ($matches.Count -gt 0) { $line = $matches[$matches.Count - 1].Value }
+      $found = [regex]::Matches($log, $pattern)
+      if ($found.Count -gt 0) { $line = $found[$found.Count - 1].Value }
       else { $line = 'no hook lines (not reached, done long ago, or log rolled)' }
       Write-Output "$stamp ${vm}: $line"
     }

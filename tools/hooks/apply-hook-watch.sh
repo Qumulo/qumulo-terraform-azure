@@ -32,7 +32,8 @@
 #     WATCH_UNSEEN_QUIET_SECONDS instead: VMs can sit for minutes with nothing
 #     changing before a hook starts (a post_run hook, or a provisioner hook
 #     during cluster formation), and the watch must still be there for it
-#     (not when a boot log cannot be read, which would hide every hook);
+#     (not when a boot log or the listing fails 3 polls in a row, which
+#     would hide every hook);
 #   - at WATCH_MAX_SECONDS, the provider's own timeout window: on a timed-out
 #     create a hook waits forever, still refreshing its console line.
 
@@ -112,6 +113,8 @@ last_fingerprint=""
 peak_resources=0
 peak_vms=0
 list_failures=0
+# The quiet window in force, kept from the last poll for the polls whose listing fails.
+quiet=$UNSEEN_QUIET
 echo "[hook-watch] watching boot logs in $RG for hook lines: $TAGS"
 
 while :; do
@@ -121,12 +124,15 @@ while :; do
   # would look like activity forever.
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip
   # this poll rather than read it as a rollback.
-  # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch.
+  # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch
+  # (the plain quiet window once it has failed 3 times in a row: a missing right, not a blip).
   if ! resources=$(az resource list -g "$RG" --query "[].name" -o tsv 2>"$STATE/list.err") ||
     ! vms=$(az vm list -g "$RG" -d --query "[].[name, powerState]" -o tsv 2>"$STATE/list.err"); then
     list_failures=$((list_failures + 1))
     [ "$list_failures" -eq 3 ] && echo "[hook-watch] cannot list $RG: $(az_reason "$STATE/list.err")"
-    if [ $(($(date +%s) - last_activity)) -ge "$QUIET" ] || [ $(($(date +%s) - started)) -ge "$MAX" ]; then
+    window=$quiet
+    [ "$list_failures" -ge 3 ] && window=$QUIET
+    if [ $(($(date +%s) - last_activity)) -ge "$window" ] || [ $(($(date +%s) - started)) -ge "$MAX" ]; then
       echo "[hook-watch] could not list $RG; standing down"
       exit 0
     fi
@@ -147,9 +153,16 @@ while :; do
     # return the whole blob.
     read_boot_log "$RG" "$vm" "$STATE/log"
     rc=$?
+    # Consecutive read failures per VM: only a log that keeps failing counts as unreadable.
+    if [ "$rc" -eq 1 ]; then
+      fails=$(($(cat "$STATE/$vm.fails" 2>/dev/null || echo 0) + 1))
+    else
+      fails=0
+    fi
+    echo "$fails" > "$STATE/$vm.fails"
+    [ "$fails" -ge 3 ] && unreadable=1
     [ "$rc" -eq 2 ] && continue
     if [ "$rc" -ne 0 ]; then
-      unreadable=1
       # Each reason once per VM, so a missing right is reported, not repeated every poll.
       if [ "$BOOT_LOG_ERR" != "$(cat "$STATE/$vm.err" 2>/dev/null)" ]; then
         printf '%s' "$BOOT_LOG_ERR" > "$STATE/$vm.err"
@@ -168,7 +181,7 @@ while :; do
     fi
   done
 
-  fingerprint=$(printf '%s\n%s\n%s' "$resources" "$vms" "$hook_lines" | md5sum)
+  fingerprint=$(printf '%s\n%s\n%s' "$resources" "$vms" "$hook_lines" | cksum)
   if [ "$fingerprint" != "$last_fingerprint" ]; then
     last_fingerprint=$fingerprint
     last_activity=$(date +%s)
@@ -189,7 +202,7 @@ while :; do
   [ "$resource_count" -gt "$peak_resources" ] && peak_resources=$resource_count
   [ "$vm_count" -gt "$peak_vms" ] && peak_vms=$vm_count
 
-  # A boot log it cannot read (a missing right, say) would hide every hook: no reason to wait longer.
+  # A boot log that keeps failing (a missing right, say) would hide every hook: no reason to wait longer.
   quiet=$QUIET
   [ "$unreadable" -eq 0 ] && for tag in $(printf '%s' "$TAGS" | tr '|' ' '); do
     if ! grep -qxF "[$tag]" "$STATE/seen" 2>/dev/null; then
