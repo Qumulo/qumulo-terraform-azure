@@ -10,7 +10,7 @@
 #
 # Environment: WATCH_RG, WATCH_TAGS, WATCH_NODE_COUNT, WATCH_EXISTING_VMS
 # (required); WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default
-# 180), WATCH_UNSEEN_QUIET_SECONDS (default 900), WATCH_MAX_SECONDS (default
+# 180), WATCH_UNSEEN_QUIET_SECONDS (default 600), WATCH_MAX_SECONDS (default
 # 7200).
 #
 # Always exits 0 -- a watcher failure must never fail a deploy. The stand-down
@@ -34,7 +34,7 @@ $NODE_COUNT = [int](Get-EnvOr 'WATCH_NODE_COUNT' 0)
 $EXISTING = [int](Get-EnvOr 'WATCH_EXISTING_VMS' 0)
 $POLL = [int](Get-EnvOr 'WATCH_POLL_SECONDS' 30)
 $QUIET = [int](Get-EnvOr 'WATCH_QUIET_SECONDS' 180)
-$UNSEEN_QUIET = [Math]::Max($QUIET, [int](Get-EnvOr 'WATCH_UNSEEN_QUIET_SECONDS' 900))
+$UNSEEN_QUIET = [Math]::Max($QUIET, [int](Get-EnvOr 'WATCH_UNSEEN_QUIET_SECONDS' 600))
 $MAX = [int](Get-EnvOr 'WATCH_MAX_SECONDS' 7200)
 
 if (-not $RG -or -not $TAGS) {
