@@ -18,23 +18,30 @@
 # WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default 180),
 # WATCH_UNSEEN_QUIET_SECONDS (default 600), WATCH_MAX_SECONDS (default 7200).
 #
-# Exits 1 only when the operation it watched has certainly failed. Terraform then
-# records terraform_data.hook_watch as tainted, and the next apply, the retry, runs
-# the watch again; the apply itself had already failed. The certain signs are:
+# In a terminal the watch moves to the background and writes straight to the terminal,
+# so terraform_data.hook_watch completes at once: Terraform prints "Still creating..."
+# every 10 seconds for each resource that is still running, and waits for it. The
+# watch then ends when Terraform does, when this operation's provisioner VM has been
+# removed, or when it has reported a failure. Ctrl-C does not stop it, so it can say
+# that a rollback is running. It is not in the output of a redirected apply.
+#
+# Without a terminal (CI), or with WATCH_FOREGROUND=1, it runs in the foreground. There
+# it exits 1 only when the operation it watched has certainly failed. Terraform then
+# records terraform_data.hook_watch as tainted, and the next apply, the retry, runs the
+# watch again; the apply itself had already failed. The certain signs are:
 #   - the provisioner's status is an error, by the same words the provider looks for,
 #     in two reads in a row;
 #   - every storage account the operation created is gone, for 3 polls in a row. The
-#     provider deletes storage accounts only to roll back.
-# In every other case it exits 0, so it never fails a deploy that worked. After a
-# failure that shows neither sign the retry runs unwatched, unless it is applied with
-# -replace='terraform_data.hook_watch[0]'.
+#     provider deletes storage accounts only when the operation failed.
+# In every other case it exits 0, so it never fails a deploy that worked. As Terraform
+# waits for it there, it also ends when nothing changed for WATCH_QUIET_SECONDS. That is
+# WATCH_UNSEEN_QUIET_SECONDS once the operation has created something, until every wired
+# hook has logged and the provisioner has reported a status. While the provisioner
+# reports a status that is not final, silence does not end the watch.
 #
-# Terraform cannot report the operation's result until this local-exec ends, so the
-# watch ends when this operation's provisioner VM has been removed, or when nothing
-# changed for WATCH_QUIET_SECONDS. That is WATCH_UNSEEN_QUIET_SECONDS once the
-# operation has created something, until every wired hook has logged and the
-# provisioner has reported a status. While the provisioner reports a status that is
-# not final, silence does not end the watch; WATCH_MAX_SECONDS does.
+# WATCH_MAX_SECONDS ends it either way. A retry after a failure that did not taint the
+# watch runs unwatched, unless it is applied with
+# -replace='terraform_data.hook_watch[0]'.
 
 set -u
 
@@ -47,8 +54,17 @@ UNSEEN_QUIET="${WATCH_UNSEEN_QUIET_SECONDS:-600}"
 [ "$UNSEEN_QUIET" -lt "$QUIET" ] && UNSEEN_QUIET=$QUIET
 MAX="${WATCH_MAX_SECONDS:-7200}"
 
+# The background copy's own mark: the Terraform process it belongs to.
+TERRAFORM="${WATCH_TERRAFORM_PID:-}"
+
+say() {
+  # Nothing may appear in the terminal once Terraform has returned to the prompt.
+  [ -n "$TERRAFORM" ] && ! kill -0 "$TERRAFORM" 2>/dev/null && exit 0
+  printf '[hook-watch] %s\n' "$1"
+}
+
 if ! command -v az >/dev/null 2>&1; then
-  echo "[hook-watch] az CLI not found on this machine; no progress will be shown (tools/hooks/watch-hooks.sh still works from a machine with az)"
+  say "az CLI not found on this machine; no progress will be shown (tools/hooks/watch-hooks.sh still works from a machine with az)"
   exit 0
 fi
 
@@ -98,6 +114,13 @@ az_reason() {
   fi
 }
 
+if [ -z "$TERRAFORM" ] && [ "${WATCH_FOREGROUND:-0}" != 1 ] && { : >/dev/tty; } 2>/dev/null; then
+  # A background job of a script ignores Ctrl-C. All three streams are redirected, because Terraform
+  # waits until nothing holds the ones it gave this script.
+  WATCH_TERRAFORM_PID=$PPID bash "$0" >/dev/tty 2>&1 </dev/null &
+  exit 0
+fi
+
 STATE=$(mktemp -d)
 trap 'rm -rf "$STATE"' EXIT
 
@@ -123,9 +146,18 @@ status_off=0
 completed=0
 
 finish() {
-  echo "[hook-watch] $2"
+  say "$2"
   exit "$1"
 }
+
+# failed <reason>: the operation has failed, and the provider rolls back what it can.
+failed() {
+  [ -n "$TERRAFORM" ] && finish 0 "$1. Terraform is cleaning up, which can take many minutes: let it finish, and do not press Ctrl-C"
+  finish 1 "$1; standing down (the next apply runs this watch again)"
+}
+
+# idle <seconds>: whether the watch should end because nothing changed for so long. Only when Terraform waits.
+idle() { [ -z "$TERRAFORM" ] && [ $(($(date +%s) - last_activity)) -ge "$1" ]; }
 
 # limited <seconds> <command...>: exits 124 (timeout) or 142 (perl) when the time is up.
 limited() {
@@ -159,14 +191,14 @@ read_status() {
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
     # Reachable only through a private endpoint, for example: each further read would hang as long.
     status_off=1
-    echo "[hook-watch] the provisioner's status cannot be reached from this machine; following the VMs instead"
+    say "the provisioner's status cannot be reached from this machine; following the VMs instead"
     return 0
   fi
   [ "$rc" -eq 0 ] && value=$(cat "$STATE/status.out")
   if [ -z "$value" ]; then
-    if [ ! -f "$STATE/status.told" ]; then
+    if [ "$status_ok" -eq 0 ] && [ ! -f "$STATE/status.told" ]; then
       : >"$STATE/status.told"
-      echo "[hook-watch] the provisioner's status is not readable yet (Azure can take about 15 minutes to apply a new role); following the VMs meanwhile"
+      say "the provisioner's status is not readable yet (Azure can take about 15 minutes to apply a new role); following the VMs meanwhile"
     fi
     return 0
   fi
@@ -177,8 +209,8 @@ read_status() {
     last_activity=$(date +%s)
     case $value in
       # Normal for the first minute, but the full text reads like a failure.
-      "Waiting for node "*) echo "[hook-watch] provisioner: ${value%%. *}" ;;
-      *) printf '%s\n' "[hook-watch] provisioner: $value" ;;
+      "Waiting for node "*) say "provisioner: ${value%%. *}" ;;
+      *) say "provisioner: $value" ;;
     esac
   fi
   completed=0
@@ -186,11 +218,11 @@ read_status() {
     "PROVISIONING COMPLETE") completed=1 ;;
     *Aborting* | *ERROR* | *FAILED*) status_errors=$((status_errors + 1)) ;;
   esac
-  [ "$status_errors" -ge 2 ] && finish 1 "the provisioner failed; standing down (the next apply runs this watch again)"
+  [ "$status_errors" -ge 2 ] && failed "the provisioner failed"
   return 0
 }
 
-echo "[hook-watch] watching $RG${TAGS:+, and its boot logs for hook lines: $TAGS}"
+say "watching $RG${TAGS:+, and its boot logs for hook lines: $TAGS}"
 
 while :; do
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip this poll.
@@ -207,11 +239,12 @@ while :; do
   fi
   if [ "$ok" -eq 0 ]; then
     list_failures=$((list_failures + 1))
-    [ "$list_failures" -eq 3 ] && echo "[hook-watch] cannot list $RG: $(az_reason "$STATE/list.err")"
-    if [ $(($(date +%s) - last_activity)) -ge "$quiet" ] || [ $(($(date +%s) - started)) -ge "$MAX" ]; then
+    [ "$list_failures" -eq 3 ] && say "cannot list $RG: $(az_reason "$STATE/list.err")"
+    if idle "$quiet" || [ $(($(date +%s) - started)) -ge "$MAX" ]; then
       finish 0 "could not list $RG; standing down"
     fi
     sleep "$POLL"
+    [ -n "$TERRAFORM" ] && ! kill -0 "$TERRAFORM" 2>/dev/null && exit 0
     continue
   fi
   list_failures=0
@@ -232,7 +265,7 @@ while :; do
 
   nodes=$(awk -F '\t' '$3 != "" && $3 != "None" { n++ } END { print n + 0 }' "$STATE/new")
   if [ "$nodes" -gt "$new_nodes" ]; then
-    echo "[hook-watch] node VMs: $nodes created"
+    say "node VMs: $nodes created"
     new_nodes=$nodes
   fi
   if [ "$nodes" -eq 0 ] && [ "$new_nodes" -gt 0 ]; then nodes_gone=$((nodes_gone + 1)); else nodes_gone=0; fi
@@ -244,7 +277,7 @@ while :; do
       current=${provisioner%%$'\t'*}
       current_id=${provisioner#*$'\t'}
       status_errors=0
-      echo "[hook-watch] provisioner VM created; it configures the cluster next"
+      say "provisioner VM created; it configures the cluster next"
     fi
   elif [ -n "$current" ]; then
     gone_polls=$((gone_polls + 1))
@@ -253,7 +286,9 @@ while :; do
   n=$(grep -c -i '^Microsoft.Storage/storageAccounts' "$STATE/added")
   [ "$n" -gt "$accounts" ] && accounts=$n
   if [ "$n" -eq 0 ] && [ "$accounts" -gt 0 ]; then accounts_gone=$((accounts_gone + 1)); else accounts_gone=0; fi
-  [ "$accounts_gone" -ge 3 ] && finish 1 "the storage accounts this operation created are gone: it is rolling back; standing down (the next apply runs this watch again)"
+  [ "$accounts_gone" -ge 3 ] && failed "the storage accounts this operation created are gone: it is rolling back"
+  # Likely rather than certain, so it is only worth a message.
+  [ -n "$TERRAFORM" ] && [ "$nodes_gone" -ge 2 ] && failed "the new node VMs are being removed: the operation is probably rolling back"
 
   hook_lines=""
   unreadable=0
@@ -277,7 +312,7 @@ while :; do
       # first failure: a VM that is being deleted fails one read.
       if [ "$fails" -ge 2 ] && [ "$BOOT_LOG_ERR" != "$(cat "$STATE/$vm.err" 2>/dev/null)" ]; then
         printf '%s' "$BOOT_LOG_ERR" > "$STATE/$vm.err"
-        echo "[hook-watch] cannot read $vm's boot log: $BOOT_LOG_ERR"
+        say "cannot read $vm's boot log: $BOOT_LOG_ERR"
       fi
       continue
     fi
@@ -288,7 +323,7 @@ while :; do
     hook_lines="$hook_lines$vm=$line"$'\n'
     if [ "$line" != "$(cat "$STATE/$vm.line" 2>/dev/null)" ]; then
       printf '%s' "$line" > "$STATE/$vm.line"
-      echo "[hook-watch] $vm: $line"
+      say "$vm: $line"
     fi
   done
 
@@ -302,7 +337,7 @@ while :; do
 
   # Not when the nodes or storage accounts went with it: a rollback can delete the whole group.
   if [ "$nodes_gone" -eq 0 ] && [ "$accounts_gone" -eq 0 ] && [ "$gone_polls" -gt $((1 - completed)) ]; then
-    finish 0 "the provisioner VM was removed: it finished; standing down"
+    finish 0 "the provisioner VM was removed: it finished"
   fi
 
   # A status that is not final, from a provisioner whose nodes are still there: silence means nothing yet.
@@ -319,7 +354,7 @@ while :; do
       fi
     done
   fi
-  if [ "$hold" -eq 0 ] && [ $(($(date +%s) - last_activity)) -ge "$quiet" ]; then
+  if [ "$hold" -eq 0 ] && idle "$quiet"; then
     finish 0 "nothing changed in $RG for ${quiet}s; standing down"
   fi
   if [ $(($(date +%s) - started)) -ge "$MAX" ]; then
@@ -332,6 +367,7 @@ while :; do
     step=$((POLL - waited)); [ "$step" -gt 10 ] && step=10
     sleep "$step"
     waited=$((waited + step))
+    [ -n "$TERRAFORM" ] && ! kill -0 "$TERRAFORM" 2>/dev/null && exit 0
     [ "$waited" -lt "$POLL" ] && read_status
   done
 done

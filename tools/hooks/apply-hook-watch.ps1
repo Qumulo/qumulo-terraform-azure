@@ -10,10 +10,19 @@
 # contract"). WATCH_TAGS is the |-separated list of the wired hooks' names, empty
 # when none is wired.
 #
-# Environment, exit codes and rules are the bash script's; see its header. It exits 1
-# only when the operation has certainly failed, so that Terraform records
-# terraform_data.hook_watch as tainted and the next apply runs the watch again.
+# Environment, exit codes and rules are the bash script's; see its header. In a console
+# window it moves to the background in the same way, except that Ctrl-C stops it: Windows
+# sends that to every process in the window.
 $ErrorActionPreference = 'Continue'
+
+# The background copy's own mark: the Terraform process it belongs to.
+$TERRAFORM = [Environment]::GetEnvironmentVariable('WATCH_TERRAFORM_PID')
+function Test-Orphaned { return ($TERRAFORM -and -not (Get-Process -Id $TERRAFORM -ErrorAction SilentlyContinue)) }
+function Write-Line([string]$Text) {
+  # Nothing may appear in the window once Terraform has returned to the prompt.
+  if (Test-Orphaned) { exit 0 }
+  Write-Output "[hook-watch] $Text"
+}
 
 function Get-EnvOr([string]$name, $default) {
   $v = [Environment]::GetEnvironmentVariable($name)
@@ -30,11 +39,11 @@ $UNSEEN_QUIET = [Math]::Max($QUIET, [int](Get-EnvOr 'WATCH_UNSEEN_QUIET_SECONDS'
 $MAX = [int](Get-EnvOr 'WATCH_MAX_SECONDS' 7200)
 
 if (-not $RG) {
-  Write-Output '[hook-watch] WATCH_RG not set; nothing to watch'
+  Write-Line 'WATCH_RG not set; nothing to watch'
   exit 0
 }
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-  Write-Output '[hook-watch] az CLI not found on this machine; no progress will be shown (tools/hooks/watch-hooks.ps1 still works from a machine with az)'
+  Write-Line 'az CLI not found on this machine; no progress will be shown (tools/hooks/watch-hooks.ps1 still works from a machine with az)'
   exit 0
 }
 # Read-BootLog <resource group> <vm>: the VM's boot-diagnostics serial log as text, or $null with
@@ -83,6 +92,19 @@ function Read-BootLog([string]$Rg, [string]$Vm) {
     return $null
   }
   return [Text.Encoding]::UTF8.GetString($bytes)
+}
+
+if (-not $TERRAFORM -and (Get-EnvOr 'WATCH_FOREGROUND' '0') -ne '1' -and [Environment]::OSVersion.Platform -eq 'Win32NT') {
+  & cmd.exe /c 'type nul > CON' 2>$null
+  $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue).ParentProcessId
+  if ($LASTEXITCODE -eq 0 -and $parent) {
+    # All three streams are redirected, because Terraform waits until nothing holds the ones it gave this script.
+    $env:WATCH_TERRAFORM_PID = "$parent"
+    $env:WATCH_SCRIPT = $PSCommandPath
+    $env:WATCH_HOST = (Get-Process -Id $PID).Path
+    & cmd.exe /c 'start "" /b "%WATCH_HOST%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%WATCH_SCRIPT%" > CON 2>&1 < NUL'
+    exit 0
+  }
 }
 
 # A bounded match that stops at any control character: early boot logs are one
@@ -137,6 +159,19 @@ function Invoke-Limited([int]$Seconds, [string]$Arguments) {
   return @{ TimedOut = $false; Code = $process.ExitCode; Out = $stdout.Result }
 }
 
+# Stop-Failed <reason>: the operation has failed, and the provider rolls back what it can.
+function Stop-Failed([string]$Reason) {
+  if ($TERRAFORM) {
+    Write-Line "$Reason. Terraform is cleaning up, which can take many minutes: let it finish"
+    exit 0
+  }
+  Write-Line "$Reason; standing down (the next apply runs this watch again)"
+  exit 1
+}
+
+# Test-Idle <seconds>: whether the watch should end because nothing changed for so long. Only when Terraform waits.
+function Test-Idle([int]$Seconds) { return (-not $TERRAFORM -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $Seconds) }
+
 # Test-Listing <az output> <exit code>: whether the listing can be used. A group that does not exist (yet, or
 # any more) is an empty one.
 function Test-Listing($Out, [int]$Code) { return ($Code -eq 0 -or (@($Out | ForEach-Object { "$_" }) -join ' ') -match 'ResourceGroupNotFound') }
@@ -150,14 +185,14 @@ function Read-Status {
   if ($read.TimedOut) {
     # Reachable only through a private endpoint, for example: each further read would hang as long.
     $script:statusOff = $true
-    Write-Output "[hook-watch] the provisioner's status cannot be reached from this machine; following the VMs instead"
+    Write-Line "the provisioner's status cannot be reached from this machine; following the VMs instead"
     return
   }
   $value = if ($read.Code -eq 0) { ($read.Out -replace '\s+', ' ').Trim() } else { '' }
   if (-not $value) {
-    if (-not $script:statusTold) {
+    if (-not $script:statusOk -and -not $script:statusTold) {
       $script:statusTold = $true
-      Write-Output "[hook-watch] the provisioner's status is not readable yet (Azure can take about 15 minutes to apply a new role); following the VMs meanwhile"
+      Write-Line "the provisioner's status is not readable yet (Azure can take about 15 minutes to apply a new role); following the VMs meanwhile"
     }
     return
   }
@@ -168,18 +203,17 @@ function Read-Status {
     $script:lastActivity = Get-Date
     # Normal for the first minute, but the full text reads like a failure.
     if ($value -like 'Waiting for node *') { $value = ($value -split '\. ')[0] }
-    Write-Output "[hook-watch] provisioner: $value"
+    Write-Line "provisioner: $value"
   }
   $script:completed = $script:status -ceq 'PROVISIONING COMPLETE'
   if ($script:status -cmatch 'Aborting|ERROR|FAILED') { $script:statusErrors++ }
   if ($script:statusErrors -ge 2) {
-    Write-Output '[hook-watch] the provisioner failed; standing down (the next apply runs this watch again)'
-    exit 1
+    Stop-Failed 'the provisioner failed'
   }
 }
 
 $bootLogs = if ($TAGS) { ", and its boot logs for hook lines: $TAGS" } else { '' }
-Write-Output "[hook-watch] watching $RG$bootLogs"
+Write-Line "watching $RG$bootLogs"
 
 while ($true) {
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip this poll.
@@ -189,12 +223,13 @@ while ($true) {
   if ($resOk) { $vmOut = @(& az vm list -g $RG -d --query '[].{name: name, power: powerState, tags: tags, id: vmId}' -o json 2>&1); $vmOk = Test-Listing $vmOut $LASTEXITCODE }
   if (-not ($resOk -and $vmOk)) {
     $listFailures++
-    if ($listFailures -eq 3) { Write-Output "[hook-watch] cannot list ${RG}: $(Get-AzReason @(@($resOut) + @($vmOut) | ForEach-Object { "$_" }))" }
-    if (((Get-Date) - $script:lastActivity).TotalSeconds -ge $quietNow -or ((Get-Date) - $started).TotalSeconds -ge $MAX) {
-      Write-Output "[hook-watch] could not list ${RG}; standing down"
+    if ($listFailures -eq 3) { Write-Line "cannot list ${RG}: $(Get-AzReason @(@($resOut) + @($vmOut) | ForEach-Object { "$_" }))" }
+    if ((Test-Idle $quietNow) -or ((Get-Date) - $started).TotalSeconds -ge $MAX) {
+      Write-Line "could not list ${RG}; standing down"
       exit 0
     }
     Start-Sleep -Seconds $POLL
+    if (Test-Orphaned) { exit 0 }
     continue
   }
   $listFailures = 0
@@ -218,7 +253,7 @@ while ($true) {
 
   $nodes = @($new | Where-Object { $_.tags -and $_.tags.'qq:node_id' }).Count
   if ($nodes -gt $newNodes) {
-    Write-Output "[hook-watch] node VMs: $nodes created"
+    Write-Line "node VMs: $nodes created"
     $newNodes = $nodes
   }
   if ($nodes -eq 0 -and $newNodes -gt 0) { $nodesGone++ } else { $nodesGone = 0 }
@@ -230,7 +265,7 @@ while ($true) {
       $script:current = $provisioner.name
       $currentId = "$($provisioner.id)"
       $script:statusErrors = 0
-      Write-Output '[hook-watch] provisioner VM created; it configures the cluster next'
+      Write-Line 'provisioner VM created; it configures the cluster next'
     }
   } elseif ($script:current) { $gonePolls++ }
 
@@ -238,9 +273,10 @@ while ($true) {
   if ($n -gt $accounts) { $accounts = $n }
   if ($n -eq 0 -and $accounts -gt 0) { $accountsGone++ } else { $accountsGone = 0 }
   if ($accountsGone -ge 3) {
-    Write-Output '[hook-watch] the storage accounts this operation created are gone: it is rolling back; standing down (the next apply runs this watch again)'
-    exit 1
+    Stop-Failed 'the storage accounts this operation created are gone: it is rolling back'
   }
+  # Likely rather than certain, so it is only worth a message.
+  if ($TERRAFORM -and $nodesGone -ge 2) { Stop-Failed 'the new node VMs are being removed: the operation is probably rolling back' }
 
   $hookLines = ''
   $unreadable = $false
@@ -255,7 +291,7 @@ while ($true) {
       # failure: a VM that is being deleted fails one read.
       if ($readFailures[$vm] -ge 2 -and $lastErr[$vm] -ne $script:BootLogErr) {
         $lastErr[$vm] = $script:BootLogErr
-        Write-Output "[hook-watch] cannot read ${vm}'s boot log: $($script:BootLogErr)"
+        Write-Line "cannot read ${vm}'s boot log: $($script:BootLogErr)"
       }
       continue
     }
@@ -267,7 +303,7 @@ while ($true) {
     $hookLines += "$vm=$line`n"
     if ($lastLine[$vm] -ne $line) {
       $lastLine[$vm] = $line
-      Write-Output "[hook-watch] ${vm}: $line"
+      Write-Line "${vm}: $line"
     }
   } }
 
@@ -282,7 +318,7 @@ while ($true) {
 
   # Not when the nodes or storage accounts went with it: a rollback can delete the whole group.
   if ($nodesGone -eq 0 -and $accountsGone -eq 0 -and ($gonePolls -ge 2 -or ($gonePolls -ge 1 -and $script:completed))) {
-    Write-Output '[hook-watch] the provisioner VM was removed: it finished; standing down'
+    Write-Line 'the provisioner VM was removed: it finished'
     exit 0
   }
 
@@ -294,12 +330,12 @@ while ($true) {
     # A boot log that keeps failing (a missing right, say) would hide every hook: no reason to wait longer.
     if ($TAGS -and -not $unreadable) { foreach ($tag in ($TAGS -split '\|')) { if (-not $seen.ContainsKey($tag)) { $quietNow = $UNSEEN_QUIET; break } } }
   }
-  if (-not $hold -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $quietNow) {
-    Write-Output "[hook-watch] nothing changed in $RG for ${quietNow}s; standing down"
+  if (-not $hold -and (Test-Idle $quietNow)) {
+    Write-Line "nothing changed in $RG for ${quietNow}s; standing down"
     exit 0
   }
   if (((Get-Date) - $started).TotalSeconds -ge $MAX) {
-    Write-Output "[hook-watch] provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.ps1)"
+    Write-Line "provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.ps1)"
     exit 0
   }
 
@@ -309,6 +345,7 @@ while ($true) {
     $step = [Math]::Min(10, $POLL - $waited)
     Start-Sleep -Seconds $step
     $waited += $step
+    if (Test-Orphaned) { exit 0 }
     if ($waited -lt $POLL) { Read-Status }
   }
 }

@@ -7,9 +7,12 @@
 #
 #It is replaced when an input that boots or rebuilds nodes changes (node_count, vm_type,
 #zones, the images, cluster_version, the replace trigger), so a plan with nothing to boot
-#shows no change for it. The script exits non-zero only when the operation has certainly
-#failed; Terraform then records the watch as tainted, and the next apply, the retry, runs
-#it again. It never fails an apply that would otherwise succeed.
+#shows no change for it.
+#
+#In a terminal the script moves to the background and this resource completes at once, so
+#it neither adds "Still creating..." lines of its own nor holds up the apply. Without a
+#terminal, as in CI, it runs in the foreground. It never fails an apply that would
+#otherwise succeed; see the script's header.
 
 # The watch scripts exist as bash (Linux, macOS) and PowerShell (Windows) editions.
 # hooks_watch_shell picks one; null detects Windows by its system directory, which no
