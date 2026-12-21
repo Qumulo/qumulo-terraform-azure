@@ -13,13 +13,17 @@
 # 180), WATCH_UNSEEN_QUIET_SECONDS (default 600), WATCH_MAX_SECONDS (default
 # 7200).
 #
-# Always exits 0 -- a watcher failure must never fail a deploy. The stand-down
+# Exits 0 whenever the apply may have succeeded, and 1 when the operation it
+# watched rolled back or ran out the provider's window, so that Terraform records
+# terraform_data.hook_watch as tainted and the next apply runs the watch again. A
+# problem of the watch's own exits 0 and never fails a deploy. The stand-down
 # rules are the bash script's: every node already exists; a rollback (resources
-# or VMs disappearing before the nodes exist); a VM removed while nodes remain
-# (the provisioner finished); nothing changed for WATCH_QUIET_SECONDS
-# (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has logged once, unless a
-# boot log or the listing fails 3 polls in a row); or the
-# provider's own timeout window WATCH_MAX_SECONDS.
+# or VMs disappearing before the nodes exist, exit 1); a VM removed while
+# WATCH_NODE_COUNT node VMs remain (the provisioner finished) or while fewer
+# remain (a rollback that keeps the provisioner, exit 1); nothing changed for
+# WATCH_QUIET_SECONDS (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has
+# logged once, unless a boot log or the listing fails 3 polls in a row); or the
+# provider's own timeout window WATCH_MAX_SECONDS (exit 1).
 $ErrorActionPreference = 'Continue'
 
 function Get-EnvOr([string]$name, $default) {
@@ -181,17 +185,22 @@ while ($true) {
   $resourceCount = $resources.Count
   $vmCount = $vmNames.Count
 
+  $nodeVmCount = @($vmNames | Where-Object { $_ -match '-node-[0-9]+$' }).Count
   if ($vmCount -eq 0 -and $resourceCount -lt $peakResources) {
-    Write-Output "[hook-watch] resources are being removed from $RG before any VM booted: the create is rolling back; standing down"
-    exit 0
+    Write-Output "[hook-watch] resources are being removed from $RG before any VM booted: the create is rolling back; standing down (the next apply runs this watch again)"
+    exit 1
   }
   if ($vmCount -eq 0 -and $peakVms -gt 0) {
-    Write-Output "[hook-watch] the deployment's VMs are gone: the create is rolling back; standing down"
-    exit 0
+    Write-Output "[hook-watch] the deployment's VMs are gone: the create is rolling back; standing down (the next apply runs this watch again)"
+    exit 1
   }
   if ($vmCount -gt 0 -and $vmCount -lt $peakVms) {
-    Write-Output "[hook-watch] a VM was removed while the nodes remain: the provisioner finished; standing down"
-    exit 0
+    if ($nodeVmCount -ge $NODE_COUNT) {
+      Write-Output "[hook-watch] a VM was removed while the nodes remain: the provisioner finished; standing down"
+      exit 0
+    }
+    Write-Output "[hook-watch] node VMs were removed ($nodeVmCount of $NODE_COUNT remain): the operation is rolling back and keeps its provisioner; standing down (the next apply runs this watch again)"
+    exit 1
   }
   if ($resourceCount -gt $peakResources) { $peakResources = $resourceCount }
   if ($vmCount -gt $peakVms) { $peakVms = $vmCount }
@@ -206,8 +215,8 @@ while ($true) {
     exit 0
   }
   if (((Get-Date) - $started).TotalSeconds -ge $MAX) {
-    Write-Output "[hook-watch] provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.ps1)"
-    exit 0
+    Write-Output "[hook-watch] provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.ps1); the next apply runs this watch again"
+    exit 1
   }
   Start-Sleep -Seconds $POLL
 }
