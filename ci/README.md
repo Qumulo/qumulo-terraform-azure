@@ -2,7 +2,8 @@
 
 Scripts for testing the wrapper's least-privilege path: deploy a real cluster as the deployer
 identity that `tools/least-privilege` creates, holding only those grants, and fail on any call Azure
-refuses. Workflows run the scripts in the commit under test.
+refuses. Workflows run the scripts in the commit under test. `tests/` holds local tests that need no
+cloud access.
 
 ## `lifecycle.sh`
 
@@ -191,3 +192,18 @@ step that made the call instead.
   that file from a public repository.
 - **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
   the Azure Activity Log, so the provider log is the only record.
+
+## `tests/test-wait-for-private-endpoints.sh`
+
+Tests `hooks/wait-for-private-endpoints.sh` with no cloud access. Each case builds a script shaped
+like the provider's provisioner boot script (the variables it sets above the pre_run hook point,
+optionally an earlier chained hook, then the hook text with carriage returns stripped) and runs it
+under `bash -xe` and again under `bash -xeu -o pipefail`. Fake `getent` and `sleep` commands on
+`PATH` script the DNS answers per wait round and end a run that keeps waiting. It also runs
+`bash -n` and `tools/validate-hooks.sh` on the hook and on the shipped provisioner chain.
+
+```
+ci/tests/test-wait-for-private-endpoints.sh
+```
+
+Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1 on any failure.
