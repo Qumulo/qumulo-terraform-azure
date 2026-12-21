@@ -17,19 +17,19 @@
 # Exits 0 whenever the apply may have succeeded, and 1 when the operation it
 # watched rolled back or ran out the provider's window. Terraform then records
 # terraform_data.hook_watch as tainted, and the next apply, the retry, runs the
-# watch again; the apply itself had already failed. A problem of the watch's own
+# watch again; the apply itself had already failed. When the watch has stood down
+# before the failure, nothing is tainted and the retry runs unwatched. A problem of the watch's own
 # (no az, a listing that keeps failing) exits 0: it never fails a deploy.
 # Terraform cannot report a failed cluster create until this local-exec ends, so
 # the watch ends as soon as the deployment stops moving:
 #   - at once when WATCH_EXISTING_VMS >= WATCH_NODE_COUNT: every node already
 #     exists, this apply boots no VM (a no-op apply, a settings change);
-#   - at once (exit 1) when resources disappear from the group while no VM
-#     exists, or when VMs that had appeared are gone: the provider is rolling
-#     back a failed create;
-#   - at once when a VM disappears: with WATCH_NODE_COUNT node VMs still there
-#     the provider removed its provisioner VM, which it does only after the
-#     operation succeeded; with fewer, it is rolling back the create or scale
-#     and keeping the provisioner for debugging (exit 1);
+#   - (exit 1) when, for 3 polls in a row, node VMs this provider created are gone,
+#     or resources are gone while no VM exists: the provider is rolling back. It
+#     keeps the provisioner VM for debugging, so that VM does not count;
+#   - at once when the provisioner VM disappears with WATCH_NODE_COUNT nodes still
+#     there: the provider removes it only after the operation succeeded. One that
+#     was there from the start, kept by an earlier failure, does not count;
 #   - when nothing changed for WATCH_QUIET_SECONDS -- no resource added to or
 #     removed from the group, no VM power-state change, no new hook line
 #     (hooks must log at least once a minute while they wait); after the last
@@ -117,7 +117,10 @@ started=$(date +%s)
 last_activity=$started
 last_fingerprint=""
 peak_resources=0
-peak_vms=0
+peak_tagged=0
+peak_provisioners=0
+old_provisioner=""
+rollback_polls=0
 list_failures=0
 # The quiet window in force, kept from the last poll for the polls whose listing fails.
 quiet=$UNSEEN_QUIET
@@ -133,7 +136,7 @@ while :; do
   # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch
   # (the plain quiet window once it has failed 3 times in a row: a missing right, not a blip).
   if ! resources=$(az resource list -g "$RG" --query "[].name" -o tsv 2>"$STATE/list.err") ||
-    ! vms=$(az vm list -g "$RG" -d --query "[].[name, powerState]" -o tsv 2>"$STATE/list.err"); then
+    ! vms=$(az vm list -g "$RG" -d --query '[].[name, powerState, tags."qq:node_id"]' -o tsv 2>"$STATE/list.err"); then
     list_failures=$((list_failures + 1))
     [ "$list_failures" -eq 3 ] && echo "[hook-watch] cannot list $RG: $(az_reason "$STATE/list.err")"
     window=$quiet
@@ -193,25 +196,43 @@ while :; do
     last_activity=$(date +%s)
   fi
 
-  node_vm_count=$(printf '%s\n' "$vms" | awk '{print $1}' | grep -c -E -- '-node-[0-9]+$' || true)
-  if [ "$vm_count" -eq 0 ] && [ "$resource_count" -lt "$peak_resources" ]; then
-    echo "[hook-watch] resources are being removed from $RG before any VM booted: the create is rolling back; standing down (the next apply runs this watch again)"
+  # tagged: node VMs this provider created. nodes adds adopted ones, which carry no tag: every VM but
+  # the provisioner, an untagged VM named *-provisioner.
+  read -r tagged nodes provisioners <<EOF
+$(printf '%s\n' "$vms" | awk -F '\t' '
+    $1 == "" { next }
+    $3 != "" && $3 != "None" { tagged++; nodes++; next }
+    $1 ~ /-provisioner$/ { provisioners++; next }
+    { nodes++ }
+    END { print tagged+0, nodes+0, provisioners+0 }')
+EOF
+  # A provisioner here at the first poll was kept by an earlier failed operation. The provider deletes
+  # it before launching its own, so its removal does not end the watch.
+  [ -z "$old_provisioner" ] && old_provisioner=$provisioners
+  rollback=""
+  if [ "$tagged" -lt "$peak_tagged" ]; then
+    rollback="node VMs were removed ($nodes of $NODE_COUNT remain)"
+  elif [ "$vm_count" -eq 0 ] && [ "$resource_count" -lt "$peak_resources" ]; then
+    rollback="resources are being removed from $RG before any VM booted"
+  fi
+  # Azure can leave a resource out of one listing, so a rollback counts only when 3 polls in a row show it.
+  if [ -n "$rollback" ]; then rollback_polls=$((rollback_polls + 1)); else rollback_polls=0; fi
+  if [ "$rollback_polls" -ge 3 ]; then
+    echo "[hook-watch] $rollback: the operation is rolling back; standing down (the next apply runs this watch again)"
     exit 1
   fi
-  if [ "$vm_count" -eq 0 ] && [ "$peak_vms" -gt 0 ]; then
-    echo "[hook-watch] the deployment's VMs are gone: the create is rolling back; standing down (the next apply runs this watch again)"
-    exit 1
-  fi
-  if [ "$vm_count" -gt 0 ] && [ "$vm_count" -lt "$peak_vms" ]; then
-    if [ "$node_vm_count" -ge "$NODE_COUNT" ]; then
-      echo "[hook-watch] a VM was removed while the nodes remain: the provisioner finished; standing down"
+  if [ "$provisioners" -lt "$peak_provisioners" ]; then
+    if [ "$old_provisioner" -gt 0 ]; then
+      old_provisioner=0
+      peak_provisioners=$provisioners
+    elif [ -z "$rollback" ] && [ "$nodes" -ge "$NODE_COUNT" ]; then
+      echo "[hook-watch] the provisioner VM was removed while the nodes remain: it finished; standing down"
       exit 0
     fi
-    echo "[hook-watch] node VMs were removed ($node_vm_count of $NODE_COUNT remain): the operation is rolling back and keeps its provisioner; standing down (the next apply runs this watch again)"
-    exit 1
   fi
   [ "$resource_count" -gt "$peak_resources" ] && peak_resources=$resource_count
-  [ "$vm_count" -gt "$peak_vms" ] && peak_vms=$vm_count
+  [ "$tagged" -gt "$peak_tagged" ] && peak_tagged=$tagged
+  [ "$provisioners" -gt "$peak_provisioners" ] && peak_provisioners=$provisioners
 
   # A boot log that keeps failing (a missing right, say) would hide every hook: no reason to wait longer.
   quiet=$QUIET

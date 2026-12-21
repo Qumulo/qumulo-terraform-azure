@@ -6,10 +6,12 @@
 #(hooks_apply_watch = false opts out). It is replaced when an input that boots or rebuilds
 #nodes changes (node_count, vm_type, zones, the images, cluster_version, the replace
 #trigger), so a plan with nothing to boot shows no change for it. A retry after a failed
-#create is watched too: the script exits non-zero when it sees the create roll back or
-#run out the provider's window, Terraform then records the watch as tainted, and the next
-#apply replaces it. The VM count taken at plan time lets the script exit at once when
-#every node already exists. The script never fails an apply that would otherwise succeed.
+#create is watched too, if the watch was still running when the create failed: the script
+#exits non-zero when it sees the rollback or runs out the provider's window, Terraform
+#then records the watch as tainted, and the next apply replaces it. The node count taken
+#at plan time lets the script exit at once when every node already exists, so an
+#in-service rebuild of the nodes is not watched. The script never fails an apply that
+#would otherwise succeed.
 
 # The watch scripts exist as bash (Linux, macOS) and PowerShell (Windows) editions.
 # hooks_watch_shell picks one; null detects Windows by its system directory, which no
@@ -58,7 +60,7 @@ resource "terraform_data" "hook_watch" {
       WATCH_TAGS         = join("|", local.hook_watch_tags)
       WATCH_NODE_COUNT   = var.node_count
       WATCH_EXISTING_VMS = data.external.deployment_vms[0].result.count
-      WATCH_MAX_SECONDS  = 60 * (coalesce(var.provider_create_timeout_minutes, var.provider_timeout_minutes) + 5)
+      WATCH_MAX_SECONDS  = 60 * (max(coalesce(var.provider_create_timeout_minutes, var.provider_timeout_minutes), coalesce(var.provider_update_timeout_minutes, var.provider_timeout_minutes)) + 5)
     }
   }
 }

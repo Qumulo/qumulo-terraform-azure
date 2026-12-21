@@ -17,10 +17,10 @@
 # watched rolled back or ran out the provider's window, so that Terraform records
 # terraform_data.hook_watch as tainted and the next apply runs the watch again. A
 # problem of the watch's own exits 0 and never fails a deploy. The stand-down
-# rules are the bash script's: every node already exists; a rollback (resources
-# or VMs disappearing before the nodes exist, exit 1); a VM removed while
-# WATCH_NODE_COUNT node VMs remain (the provisioner finished) or while fewer
-# remain (a rollback that keeps the provisioner, exit 1); nothing changed for
+# rules are the bash script's: every node already exists; a rollback (this
+# provider's node VMs gone, or resources gone while no VM exists, for 3 polls in a
+# row, exit 1); the provisioner VM removed with WATCH_NODE_COUNT nodes still there
+# (it finished), unless it was there from the start; nothing changed for
 # WATCH_QUIET_SECONDS (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has
 # logged once, unless a boot log or the listing fails 3 polls in a row); or the
 # provider's own timeout window WATCH_MAX_SECONDS (exit 1).
@@ -112,7 +112,10 @@ $started = Get-Date
 $lastActivity = $started
 $lastFingerprint = ''
 $peakResources = 0
-$peakVms = 0
+$peakTagged = 0
+$peakProvisioners = 0
+$oldProvisioner = $null
+$rollbackPolls = 0
 $listFailures = 0
 $readFailures = @{}
 # The quiet window in force, kept from the last poll for the polls whose listing fails.
@@ -130,7 +133,7 @@ while ($true) {
   # (the plain quiet window once it has failed 3 times in a row: a missing right, not a blip).
   $resOut = @(& az resource list -g $RG --query '[].name' -o tsv 2>&1); $resOk = ($LASTEXITCODE -eq 0)
   $vmOut = @(); $vmOk = $false
-  if ($resOk) { $vmOut = @(& az vm list -g $RG -d --query '[].[name, powerState]' -o tsv 2>&1); $vmOk = ($LASTEXITCODE -eq 0) }
+  if ($resOk) { $vmOut = @(& az vm list -g $RG -d --query '[].{name: name, power: powerState, tags: tags}' -o json 2>&1); $vmOk = ($LASTEXITCODE -eq 0) }
   if (-not ($resOk -and $vmOk)) {
     $listFailures++
     if ($listFailures -eq 3) { Write-Output "[hook-watch] cannot list ${RG}: $(Get-AzReason @(@($resOut) + @($vmOut) | ForEach-Object { "$_" }))" }
@@ -144,10 +147,11 @@ while ($true) {
   }
   $listFailures = 0
   $resOut = @($resOut | Where-Object { $_ -is [string] })
-  $vmOut = @($vmOut | Where-Object { $_ -is [string] })
+  # JSON, because the tag name needs quotes in a query and cmd.exe (az is az.cmd) mangles them.
+  $vms = @((@($vmOut | Where-Object { $_ -is [string] }) -join "`n") | ConvertFrom-Json | ForEach-Object { $_ })
   $resources = @($resOut | Where-Object { $_ } | Sort-Object)
-  $vmRows = @($vmOut | Where-Object { $_ } | Sort-Object)
-  $vmNames = @($vmRows | ForEach-Object { ($_ -split "`t")[0] })
+  $vmRows = @($vms | ForEach-Object { "$($_.name)`t$($_.power)" } | Sort-Object)
+  $vmNames = @($vms | ForEach-Object { $_.name } | Sort-Object)
 
   $hookLines = ''
   $unreadable = $false
@@ -185,25 +189,38 @@ while ($true) {
   $resourceCount = $resources.Count
   $vmCount = $vmNames.Count
 
-  $nodeVmCount = @($vmNames | Where-Object { $_ -match '-node-[0-9]+$' }).Count
-  if ($vmCount -eq 0 -and $resourceCount -lt $peakResources) {
-    Write-Output "[hook-watch] resources are being removed from $RG before any VM booted: the create is rolling back; standing down (the next apply runs this watch again)"
+  # $tagged: node VMs this provider created. $nodes adds adopted ones, which carry no tag: every VM but
+  # the provisioner, an untagged VM named *-provisioner.
+  $tagged = @($vms | Where-Object { $_.tags -and $_.tags.'qq:node_id' }).Count
+  $provisioners = @($vms | Where-Object { -not ($_.tags -and $_.tags.'qq:node_id') -and $_.name -match '-provisioner$' }).Count
+  $nodes = $vmCount - $provisioners
+  # A provisioner here at the first poll was kept by an earlier failed operation. The provider deletes
+  # it before launching its own, so its removal does not end the watch.
+  if ($null -eq $oldProvisioner) { $oldProvisioner = $provisioners }
+  $rollback = ''
+  if ($tagged -lt $peakTagged) {
+    $rollback = "node VMs were removed ($nodes of $NODE_COUNT remain)"
+  } elseif ($vmCount -eq 0 -and $resourceCount -lt $peakResources) {
+    $rollback = "resources are being removed from $RG before any VM booted"
+  }
+  # Azure can leave a resource out of one listing, so a rollback counts only when 3 polls in a row show it.
+  if ($rollback) { $rollbackPolls++ } else { $rollbackPolls = 0 }
+  if ($rollbackPolls -ge 3) {
+    Write-Output "[hook-watch] ${rollback}: the operation is rolling back; standing down (the next apply runs this watch again)"
     exit 1
   }
-  if ($vmCount -eq 0 -and $peakVms -gt 0) {
-    Write-Output "[hook-watch] the deployment's VMs are gone: the create is rolling back; standing down (the next apply runs this watch again)"
-    exit 1
-  }
-  if ($vmCount -gt 0 -and $vmCount -lt $peakVms) {
-    if ($nodeVmCount -ge $NODE_COUNT) {
-      Write-Output "[hook-watch] a VM was removed while the nodes remain: the provisioner finished; standing down"
+  if ($provisioners -lt $peakProvisioners) {
+    if ($oldProvisioner -gt 0) {
+      $oldProvisioner = 0
+      $peakProvisioners = $provisioners
+    } elseif (-not $rollback -and $nodes -ge $NODE_COUNT) {
+      Write-Output '[hook-watch] the provisioner VM was removed while the nodes remain: it finished; standing down'
       exit 0
     }
-    Write-Output "[hook-watch] node VMs were removed ($nodeVmCount of $NODE_COUNT remain): the operation is rolling back and keeps its provisioner; standing down (the next apply runs this watch again)"
-    exit 1
   }
   if ($resourceCount -gt $peakResources) { $peakResources = $resourceCount }
-  if ($vmCount -gt $peakVms) { $peakVms = $vmCount }
+  if ($tagged -gt $peakTagged) { $peakTagged = $tagged }
+  if ($provisioners -gt $peakProvisioners) { $peakProvisioners = $provisioners }
 
   # Until every wired hook has logged once, VMs can sit for minutes with nothing changing before a
   # hook starts (a post_run hook, or a provisioner hook during cluster formation): wait longer.
