@@ -44,7 +44,8 @@ for one hook). Listed files are inlined into the boot script in order, each
 under a banner naming its file. For example, a locked-down RHEL BYOS
 environment chains, in order: wait for the platform's own provisioning to
 finish, wait for private-endpoint DNS, then wait for the subscription
-entitlement (the wait-for-* hooks named here ship separately):
+entitlement. `wait-for-private-endpoints.sh` waits only on the services set at
+its top (see its section below):
 
 ```hcl
 provisioner_hooks_files = {
@@ -73,6 +74,97 @@ hook. The platform automation creates the file (`touch
 /tmp/provisioning-complete` is enough) as its final step. No timeout of its own; the provider timeout of the running
 operation is the backstop (see Timeouts below).
 Logs to the serial console as `[wait_for_provisioning_complete]`.
+
+### wait-for-private-endpoints.sh (provisioner pre_run)
+
+For environments where your own platform automation adds private endpoints and
+their DNS records to the deployment's storage accounts, Key Vault and/or App
+Configuration store some time after the provider creates them, and then
+disables public access. The hook holds the provisioner, before cluster create,
+until every name of the listed services resolves inside the VNet to private
+IPv4 addresses. A name counts as ready only when it resolves and **every** IPv4
+address returned falls in one of the private ranges: a client may connect to
+any address in the answer. IPv6 answers are ignored, and a name with no IPv4
+answer is still unresolved.
+
+The hook has two settings at its top. The private ranges:
+
+```
+wait_for_private_endpoints_private_ranges="${wait_for_private_endpoints_private_ranges-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10}"
+```
+
+The default is the RFC 1918 ranges plus `100.64.0.0/10`, which Azure also
+accepts as private VNet address space. If the VNet that holds your private
+endpoints (a hub VNet, for example) uses other address space, set the list to
+your ranges, as IPv4 CIDRs separated by spaces (commas and newlines work too).
+Invalid entries are logged and skipped. Only an unset variable takes the
+default: an explicitly empty value means no address counts as private, so every
+listed name waits until the provider timeout. While it waits, the hook logs the address each pending name resolves
+to, so an endpoint outside the ranges shows up in the log.
+
+And which services to wait on:
+
+```
+wait_for_private_endpoints_services="${wait_for_private_endpoints_services-storage keyvault}"
+```
+
+Both settings can be changed in the hook, or assigned in an earlier hook of the
+same `pre_run_files` chain (hooks are inlined in order). Valid service words are `storage`, `keyvault` and
+`appconfig`. The default is
+`storage keyvault`: cluster create needs the storage accounts and the Key
+Vault, while App Configuration is not on that critical path, so it is off
+unless you add it. An explicitly
+empty value (`wait_for_private_endpoints_services=""`) means wait on nothing;
+only an unset variable takes the default. The wrapper does
+not work this out from your variables: whether a vault you pass in
+`key_vault_id` sits behind a private endpoint is not something it can know.
+List only the services your own automation puts behind private endpoints
+before or while the cluster is created:
+
+- Do not list a service whose private endpoint this wrapper creates
+  (`create_storage_private_endpoint`, `create_keyvault_private_endpoint`,
+  `create_appconfig_private_endpoint`). The provider creates those endpoints
+  as its final step, after the cluster, so the hook would wait until the
+  create timeout.
+- A bring-your-own vault (`key_vault_id`) belongs in the list only if it is
+  behind a private endpoint that your DNS serves.
+- A service you leave public must not be listed: its names never resolve
+  privately.
+
+The names come from what the provider hands the provisioner: the storage
+account endpoints from its storage URI list (so long or mixed-case deployment
+names, `naming.storage_account` templates, any account count and Azure
+Government endpoints are used as created), the vault host from the Key Vault
+URI, and the App Configuration host from its endpoint. A listed service with
+nothing to check is logged and skipped: `keyvault` or `appconfig` when the
+provisioner has no URI for it, and `storage` when no endpoints can be read
+from the URI list (a `WARNING` line, since that means the hook could not find
+the accounts; it does not block). An unknown word is logged and ignored.
+
+It logs the service list and the names at start, then every 30 seconds each
+name still pending with what it resolved to (`public <address>` or
+`unresolved`), and the elapsed time when it releases, all as
+`[wait_for_private_endpoints] ...`. It has no timeout of its own: your DNS
+automation must finish within the timeout of the running operation:
+`provider_create_timeout_minutes` for the first create, and
+`provider_update_timeout_minutes` for scale-out and node replacement, where
+the provider adds or recreates names (each defaults to
+`provider_timeout_minutes`; see Timeouts below).
+
+Change from earlier versions: the hook used to release as soon as each name
+resolved to any address, public included, and derived the storage account
+names from the deployment name. A listed name that stays public now keeps the
+hook waiting, so drop from the list any service you leave public. App
+Configuration is no longer checked unless you add `appconfig` to the list.
+
+```hcl
+provisioner_hooks_files = {
+  pre_run_file = "wait-for-private-endpoints.sh"
+}
+```
+
+`ci/tests/test-wait-for-private-endpoints.sh` runs the hook against a faked
+resolver.
 
 ### wait-for-rhel-entitlement.sh (node pre_run)
 
