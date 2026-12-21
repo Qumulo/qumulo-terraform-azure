@@ -14,37 +14,32 @@
 # contract"). WATCH_TAGS is the |-separated list of the wired hooks' names, empty
 # when none is wired.
 #
-# Environment: WATCH_RG, WATCH_NODE_COUNT, WATCH_EXISTING_VMS (required);
-# WATCH_TAGS; WATCH_APPCONFIG_SUFFIX (default io); WATCH_POLL_SECONDS (default
-# 30), WATCH_QUIET_SECONDS (default 180), WATCH_UNSEEN_QUIET_SECONDS (default
-# 600), WATCH_MAX_SECONDS (default 7200).
+# Environment: WATCH_RG (required); WATCH_TAGS; WATCH_APPCONFIG_SUFFIX (default io);
+# WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default 180),
+# WATCH_UNSEEN_QUIET_SECONDS (default 600), WATCH_MAX_SECONDS (default 7200).
 #
-# Exits 0 whenever the apply may have succeeded, and 1 when the operation it
-# watched failed. Terraform then records terraform_data.hook_watch as tainted, and
-# the next apply, the retry, runs the watch again; the apply itself had already
-# failed. A problem of the watch's own (no az, a listing that keeps failing) exits
-# 0: it never fails a deploy. Terraform cannot report the operation's result until
-# this local-exec ends, so the watch ends as soon as it knows the outcome:
-#   - success: this operation's provisioner VM is gone and the nodes are there. The
-#     provider removes it only after the operation succeeded;
-#   - failure: the provisioner's status is an error, by the same words the provider
-#     looks for, or the provider is rolling back: for 3 polls in a row, node VMs
-#     this provider created are gone, or resources this operation added are gone
-#     before its provisioner booted. Once the provisioner has run, a rebuild or a
-#     scale-in removes old nodes on purpose, so there that is no rollback;
-#   - failure: WATCH_MAX_SECONDS, the provider's own timeout window, has passed.
-# Otherwise it ends, with exit 0, when nothing changed for WATCH_QUIET_SECONDS, or
-# WATCH_UNSEEN_QUIET_SECONDS until every wired hook has logged. That window does not
-# apply while the outcome is still certain to show: between the operation's first
-# new resource and its provisioner, and while the provisioner's status can be read
-# and is not final.
+# Exits 1 only when the operation it watched has certainly failed. Terraform then
+# records terraform_data.hook_watch as tainted, and the next apply, the retry, runs
+# the watch again; the apply itself had already failed. The certain signs are:
+#   - the provisioner's status is an error, by the same words the provider looks for,
+#     in two reads in a row;
+#   - every storage account the operation created is gone, for 3 polls in a row. The
+#     provider deletes storage accounts only to roll back.
+# In every other case it exits 0, so it never fails a deploy that worked. After a
+# failure that shows neither sign the retry runs unwatched, unless it is applied with
+# -replace='terraform_data.hook_watch[0]'.
+#
+# Terraform cannot report the operation's result until this local-exec ends, so the
+# watch ends when this operation's provisioner VM has been removed, or when nothing
+# changed for WATCH_QUIET_SECONDS. That is WATCH_UNSEEN_QUIET_SECONDS once the
+# operation has created something, until every wired hook has logged and the
+# provisioner has reported a status. While the provisioner reports a status that is
+# not final, silence does not end the watch; WATCH_MAX_SECONDS does.
 
 set -u
 
 RG="${WATCH_RG:?}"
 TAGS="${WATCH_TAGS:-}"
-NODE_COUNT="${WATCH_NODE_COUNT:?}"
-EXISTING="${WATCH_EXISTING_VMS:?}"
 SUFFIX="${WATCH_APPCONFIG_SUFFIX:-io}"
 POLL="${WATCH_POLL_SECONDS:-30}"
 QUIET="${WATCH_QUIET_SECONDS:-180}"
@@ -92,7 +87,7 @@ read_boot_log() {
 }
 # az_reason <stderr file>: a one-line reason from az's error output.
 az_reason() {
-  if grep -q -F 'retrieveBootDiagnosticsData' "$1"; then
+  if grep -q -F 'AuthorizationFailed' "$1" && grep -q -F 'retrieveBootDiagnosticsData' "$1"; then
     echo "the identity running this lacks Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action (tools/least-privilege grants it)"
   elif grep -q -F 'AuthorizationFailed' "$1"; then
     echo "not authorized: $(grep -m1 -o -E "perform action '[^']+'" "$1" || echo AuthorizationFailed)"
@@ -111,16 +106,20 @@ last_activity=$started
 last_fingerprint=""
 list_failures=0
 # The quiet window in force, kept from the last poll for the polls whose listing fails.
-quiet=$UNSEEN_QUIET
-peak_added=0
-peak_tagged=0
-rollback_polls=0
-gone_polls=0
+quiet=$QUIET
+first=1
+new_nodes=0
+nodes_gone=0
+accounts=0
+accounts_gone=0
+created=0          # this operation has created something
 current=""         # this operation's provisioner VM, once it exists
+current_id=""
+gone_polls=0
 status=""
 status_errors=0
-status_failures=0
 status_ok=0
+status_off=0
 completed=0
 
 finish() {
@@ -128,20 +127,49 @@ finish() {
   exit "$1"
 }
 
+# limited <seconds> <command...>: exits 124 (timeout) or 142 (perl) when the time is up.
+limited() {
+  local seconds=$1
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
+
+# list_group <query args...>: a group that does not exist (yet, or any more) is an empty one.
+list_group() {
+  limited 90 "$@" >"$STATE/list.out" 2>"$STATE/list.err" && return 0
+  grep -q 'ResourceGroupNotFound' "$STATE/list.err" && { : >"$STATE/list.out"; return 0; }
+  return 1
+}
+
 # read_status: prints the provisioner's status when it changed. The store is named after the deployment,
 # as the provisioner is, and the provider resets the status before it launches the provisioner.
 read_status() {
-  [ -n "$current" ] || return 0
-  local value deployment
+  [ -n "$current" ] && [ "$status_off" -eq 0 ] || return 0
+  local value="" deployment rc
   deployment=$(printf '%s' "${current%-provisioner}" | tr '[:upper:]' '[:lower:]')
-  value=$(az appconfig kv show --endpoint "https://$deployment-deployment.azconfig.$SUFFIX" \
-    --key last-run-status --auth-mode login --query value -o tsv 2>"$STATE/status.err") || value=""
-  if [ -z "$value" ]; then
-    status_failures=$((status_failures + 1))
-    [ "$status_failures" -eq 10 ] && echo "[hook-watch] cannot read the provisioner's status: $(az_reason "$STATE/status.err")"
+  limited 25 az appconfig kv show --endpoint "https://$deployment-deployment.azconfig.$SUFFIX" \
+    --key last-run-status --auth-mode login --query value -o tsv >"$STATE/status.out" 2>"$STATE/status.err"
+  rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+    # Reachable only through a private endpoint, for example: each further read would hang as long.
+    status_off=1
+    echo "[hook-watch] the provisioner's status cannot be reached from this machine; following the VMs instead"
     return 0
   fi
-  status_failures=0
+  [ "$rc" -eq 0 ] && value=$(cat "$STATE/status.out")
+  if [ -z "$value" ]; then
+    if [ ! -f "$STATE/status.told" ]; then
+      : >"$STATE/status.told"
+      echo "[hook-watch] the provisioner's status is not readable yet (Azure can take about 15 minutes to apply a new role); following the VMs meanwhile"
+    fi
+    return 0
+  fi
   status_ok=1
   if [ "$value" != "$status" ]; then
     status=$value
@@ -165,64 +193,71 @@ read_status() {
 echo "[hook-watch] watching $RG${TAGS:+, and its boot logs for hook lines: $TAGS}"
 
 while :; do
-  # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip
-  # this poll rather than read it as a rollback.
-  # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch
-  # (the plain quiet window once it has failed 3 times in a row: a missing right, not a blip).
-  if ! resources=$(az resource list -g "$RG" --query "[].name" -o tsv 2>"$STATE/list.err") ||
-    ! vms=$(az vm list -g "$RG" -d --query '[].[name, powerState, tags."qq:node_id"]' -o tsv 2>"$STATE/list.err"); then
+  # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip this poll.
+  # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch.
+  ok=0
+  if list_group az resource list -g "$RG" --query "[].[type, name]" -o tsv; then
+    # Types and names only: provisioning states are left out, because once the cluster runs, its floating-IP
+    # reconciler keeps updating NICs, which would look like activity forever.
+    sort -u "$STATE/list.out" >"$STATE/resources"
+    if list_group az vm list -g "$RG" -d --query '[].[name, powerState, tags."qq:node_id", vmId]' -o tsv; then
+      sort "$STATE/list.out" >"$STATE/vms"
+      ok=1
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
     list_failures=$((list_failures + 1))
     [ "$list_failures" -eq 3 ] && echo "[hook-watch] cannot list $RG: $(az_reason "$STATE/list.err")"
-    window=$quiet
-    [ "$list_failures" -ge 3 ] && window=$QUIET
-    if [ $(($(date +%s) - last_activity)) -ge "$window" ] || [ $(($(date +%s) - started)) -ge "$MAX" ]; then
+    if [ $(($(date +%s) - last_activity)) -ge "$quiet" ] || [ $(($(date +%s) - started)) -ge "$MAX" ]; then
       finish 0 "could not list $RG; standing down"
     fi
     sleep "$POLL"
     continue
   fi
   list_failures=0
-  # Resource names only: provisioning states are left out, because once the cluster runs, its floating-IP
-  # reconciler keeps updating NICs, which would look like activity forever.
-  resources=$(printf '%s\n' "$resources" | sort -u)
-  vms=$(printf '%s\n' "$vms" | sort)
-
-  # tagged: node VMs this provider created. nodes adds adopted ones, which carry no tag: every VM but
-  # a provisioner, an untagged VM named *-provisioner.
-  read -r tagged nodes <<COUNTS
-$(printf '%s\n' "$vms" | awk -F '\t' '
-    $1 == "" { next }
-    $3 != "" && $3 != "None" { tagged++; nodes++; next }
-    $1 ~ /-provisioner$/ { next }
-    { nodes++ }
-    END { print tagged+0, nodes+0 }')
-COUNTS
-  provisioners=$(printf '%s\n' "$vms" | awk -F '\t' '($3 == "" || $3 == "None") && $1 ~ /-provisioner$/ { print $1 }')
-  if [ ! -f "$STATE/first" ]; then
-    # What was here before this operation. That can include provisioners kept by failed ones: a retried
-    # create leaves the old one in place, a scale deletes it before it launches its own.
-    printf '%s\n' "$resources" > "$STATE/first"
-    printf '%s\n' "$provisioners" > "$STATE/old"
-    peak_tagged=$tagged
+  if [ "$first" -eq 1 ]; then
+    # What was here before this operation: its nodes, and any provisioner a failed operation left.
+    first=0
+    cp "$STATE/resources" "$STATE/first.resources"
+    awk -F '\t' '{ print $4 }' "$STATE/vms" >"$STATE/first.ids"
   fi
-  # An old provisioner that is gone is no longer old: the same name can come back as this operation's.
-  grep -xF -e "$provisioners" "$STATE/old" > "$STATE/old.now" 2>/dev/null
-  mv "$STATE/old.now" "$STATE/old"
-  added=$(printf '%s\n' "$resources" | grep . | grep -c -vxF -f "$STATE/first" || true)
 
-  if [ "$tagged" -gt "$peak_tagged" ]; then
+  # Everything below looks only at what this operation created. VMs are told apart by ID, because the
+  # provider can delete an old provisioner and create the new one under the same name between two polls.
+  grep -vxF -f "$STATE/first.resources" "$STATE/resources" >"$STATE/added"
+  awk -F '\t' 'NR == FNR { old[$1] = 1; next } $1 != "" && !($4 in old)' "$STATE/first.ids" "$STATE/vms" >"$STATE/new"
+  # A new first.ids file can be empty, which awk would mistake for the second file.
+  [ -s "$STATE/first.ids" ] || cp "$STATE/vms" "$STATE/new"
+  { [ -s "$STATE/added" ] || [ -s "$STATE/new" ]; } && created=1
+
+  nodes=$(awk -F '\t' '$3 != "" && $3 != "None" { n++ } END { print n + 0 }' "$STATE/new")
+  if [ "$nodes" -gt "$new_nodes" ]; then
     echo "[hook-watch] node VMs: $nodes created"
-    peak_tagged=$tagged
+    new_nodes=$nodes
   fi
-  [ "$added" -gt "$peak_added" ] && peak_added=$added
-  if [ -z "$current" ]; then
-    current=$(printf '%s\n' "$provisioners" | grep . | grep -vxF -f "$STATE/old" | head -1)
-    [ -n "$current" ] && echo "[hook-watch] provisioner VM created; it configures the cluster next"
+  if [ "$nodes" -eq 0 ] && [ "$new_nodes" -gt 0 ]; then nodes_gone=$((nodes_gone + 1)); else nodes_gone=0; fi
+
+  provisioner=$(awk -F '\t' '($3 == "" || $3 == "None") && $1 ~ /-provisioner$/ { print $1 "\t" $4; exit }' "$STATE/new")
+  if [ -n "$provisioner" ]; then
+    gone_polls=0
+    if [ "${provisioner#*$'\t'}" != "$current_id" ]; then
+      current=${provisioner%%$'\t'*}
+      current_id=${provisioner#*$'\t'}
+      status_errors=0
+      echo "[hook-watch] provisioner VM created; it configures the cluster next"
+    fi
+  elif [ -n "$current" ]; then
+    gone_polls=$((gone_polls + 1))
   fi
+
+  n=$(grep -c -i '^Microsoft.Storage/storageAccounts' "$STATE/added")
+  [ "$n" -gt "$accounts" ] && accounts=$n
+  if [ "$n" -eq 0 ] && [ "$accounts" -gt 0 ]; then accounts_gone=$((accounts_gone + 1)); else accounts_gone=0; fi
+  [ "$accounts_gone" -ge 3 ] && finish 1 "the storage accounts this operation created are gone: it is rolling back; standing down (the next apply runs this watch again)"
 
   hook_lines=""
   unreadable=0
-  [ -n "$TAGS" ] && for vm in $(printf '%s\n' "$vms" | awk -F '\t' '{print $1}'); do
+  [ -n "$TAGS" ] && for vm in $(awk -F '\t' '{ print $1 }' "$STATE/new"); do
     # -o with a bounded, control-character-terminated pattern: early boot logs
     # are one giant ANSI blob with no newlines, and a line-based grep would
     # return the whole blob.
@@ -238,8 +273,9 @@ COUNTS
     [ "$fails" -ge 3 ] && unreadable=1
     [ "$rc" -eq 2 ] && continue
     if [ "$rc" -ne 0 ]; then
-      # Each reason once per VM, so a missing right is reported, not repeated every poll.
-      if [ "$BOOT_LOG_ERR" != "$(cat "$STATE/$vm.err" 2>/dev/null)" ]; then
+      # Each reason once per VM, so a missing right is reported, not repeated every poll. Not on the
+      # first failure: a VM that is being deleted fails one read.
+      if [ "$fails" -ge 2 ] && [ "$BOOT_LOG_ERR" != "$(cat "$STATE/$vm.err" 2>/dev/null)" ]; then
         printf '%s' "$BOOT_LOG_ERR" > "$STATE/$vm.err"
         echo "[hook-watch] cannot read $vm's boot log: $BOOT_LOG_ERR"
       fi
@@ -250,13 +286,13 @@ COUNTS
     # Which wired hooks have logged anywhere so far (the quiet window below depends on it).
     grep -aoE "\[(${TAGS})\]" "$STATE/log" | sort -u >> "$STATE/seen"
     hook_lines="$hook_lines$vm=$line"$'\n'
-    if [ "$line" != "$(cat "$STATE/$vm" 2>/dev/null)" ]; then
-      printf '%s' "$line" > "$STATE/$vm"
+    if [ "$line" != "$(cat "$STATE/$vm.line" 2>/dev/null)" ]; then
+      printf '%s' "$line" > "$STATE/$vm.line"
       echo "[hook-watch] $vm: $line"
     fi
   done
 
-  fingerprint=$(printf '%s\n%s\n%s' "$resources" "$vms" "$hook_lines" | cksum)
+  fingerprint=$({ cat "$STATE/resources" "$STATE/vms"; printf '%s' "$hook_lines"; } | cksum)
   if [ "$fingerprint" != "$last_fingerprint" ]; then
     last_fingerprint=$fingerprint
     last_activity=$(date +%s)
@@ -264,47 +300,30 @@ COUNTS
 
   read_status
 
-  rollback=""
-  if [ "$tagged" -lt "$peak_tagged" ] && { [ -z "$current" ] || [ "$EXISTING" -lt "$NODE_COUNT" ]; }; then
-    rollback="node VMs were removed ($nodes of $NODE_COUNT remain)"
-  elif [ -z "$current" ] && [ "$added" -lt "$peak_added" ]; then
-    rollback="new resources are being removed from $RG"
-  fi
-  # Azure can leave a resource out of one listing, so a rollback counts only when 3 polls in a row show it.
-  if [ -n "$rollback" ]; then rollback_polls=$((rollback_polls + 1)); else rollback_polls=0; fi
-  [ "$rollback_polls" -ge 3 ] && finish 1 "$rollback: the operation is rolling back; standing down (the next apply runs this watch again)"
-
-  if [ -n "$current" ] && ! printf '%s\n' "$provisioners" | grep -qxF -e "$current"; then
-    gone_polls=$((gone_polls + 1))
-    if [ -z "$rollback" ] && [ "$nodes" -ge "$NODE_COUNT" ] && { [ "$completed" -eq 1 ] || [ "$gone_polls" -ge 2 ]; }; then
-      finish 0 "the provisioner VM was removed while the nodes remain: it finished; standing down"
-    fi
-  else
-    gone_polls=0
+  # Not when the nodes or storage accounts went with it: a rollback can delete the whole group.
+  if [ "$nodes_gone" -eq 0 ] && [ "$accounts_gone" -eq 0 ] && [ "$gone_polls" -gt $((1 - completed)) ]; then
+    finish 0 "the provisioner VM was removed: it finished; standing down"
   fi
 
-  # The outcome is certain to show, so silence means nothing yet: see the header.
+  # A status that is not final, from a provisioner whose nodes are still there: silence means nothing yet.
   hold=0
-  if [ -z "$current" ]; then
-    [ "$peak_added" -gt 0 ] && hold=1
-  elif [ "$gone_polls" -eq 0 ] && [ "$completed" -eq 0 ] && [ "$status_ok" -eq 1 ] && [ "$status_failures" -lt 10 ]; then
-    hold=1
-  fi
+  [ "$status_ok" -eq 1 ] && [ "$completed" -eq 0 ] && [ "$gone_polls" -eq 0 ] && [ "$nodes_gone" -lt 3 ] && hold=1
   quiet=$QUIET
-  # A boot log that keeps failing (a missing right, say) would hide every hook: no reason to wait longer.
-  [ "$unreadable" -eq 0 ] && [ -n "$TAGS" ] && for tag in $(printf '%s' "$TAGS" | tr '|' ' '); do
-    if ! grep -qxF "[$tag]" "$STATE/seen" 2>/dev/null; then
-      quiet=$UNSEEN_QUIET
-      break
-    fi
-  done
-  # The provisioner's first statuses can take minutes: its VM boots, and Azure grants the right to read them.
-  [ -n "$current" ] && [ "$status_ok" -eq 0 ] && quiet=$UNSEEN_QUIET
+  if [ "$created" -eq 1 ] && [ "$nodes_gone" -lt 3 ]; then
+    [ "$status_ok" -eq 0 ] && quiet=$UNSEEN_QUIET
+    # A boot log that keeps failing (a missing right, say) would hide every hook: no reason to wait longer.
+    [ "$unreadable" -eq 0 ] && [ -n "$TAGS" ] && for tag in $(printf '%s' "$TAGS" | tr '|' ' '); do
+      if ! grep -qxF "[$tag]" "$STATE/seen" 2>/dev/null; then
+        quiet=$UNSEEN_QUIET
+        break
+      fi
+    done
+  fi
   if [ "$hold" -eq 0 ] && [ $(($(date +%s) - last_activity)) -ge "$quiet" ]; then
     finish 0 "nothing changed in $RG for ${quiet}s; standing down"
   fi
   if [ $(($(date +%s) - started)) -ge "$MAX" ]; then
-    finish 1 "provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.sh); the next apply runs this watch again"
+    finish 0 "provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.sh)"
   fi
 
   # Statuses can last only seconds, so they are read more often than the group is listed.

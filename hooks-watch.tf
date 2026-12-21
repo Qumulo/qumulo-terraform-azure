@@ -7,9 +7,9 @@
 #
 #It is replaced when an input that boots or rebuilds nodes changes (node_count, vm_type,
 #zones, the images, cluster_version, the replace trigger), so a plan with nothing to boot
-#shows no change for it. A retry after a failed operation is watched too: the script exits
-#non-zero when it sees the failure, Terraform then records the watch as tainted, and the
-#next apply replaces it. It never fails an apply that would otherwise succeed.
+#shows no change for it. The script exits non-zero only when the operation has certainly
+#failed; Terraform then records the watch as tainted, and the next apply, the retry, runs
+#it again. It never fails an apply that would otherwise succeed.
 
 # The watch scripts exist as bash (Linux, macOS) and PowerShell (Windows) editions.
 # hooks_watch_shell picks one; null detects Windows by its system directory, which no
@@ -17,20 +17,12 @@
 locals {
   hook_watch_shell = coalesce(var.hooks_watch_shell, fileexists("C:/Windows/System32/cmd.exe") ? "powershell" : "bash")
   hook_watch_programs = {
-    bash       = { count = ["bash", "${path.module}/tools/hooks/count-vms.sh"], interpreter = ["bash"], script = "${path.module}/tools/hooks/apply-hook-watch.sh" }
-    pwsh       = { count = ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "${path.module}/tools/hooks/count-vms.ps1"], interpreter = ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
-    powershell = { count = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "${path.module}/tools/hooks/count-vms.ps1"], interpreter = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
+    bash       = { interpreter = ["bash"], script = "${path.module}/tools/hooks/apply-hook-watch.sh" }
+    pwsh       = { interpreter = ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
+    powershell = { interpreter = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], script = "${path.module}/tools/hooks/apply-hook-watch.ps1" }
   }
-  hook_watch_count_program = local.hook_watch_programs[local.hook_watch_shell].count
-  hook_watch_interpreter   = local.hook_watch_programs[local.hook_watch_shell].interpreter
-  hook_watch_script        = local.hook_watch_programs[local.hook_watch_shell].script
-}
-
-data "external" "deployment_vms" {
-  count = var.hooks_apply_watch ? 1 : 0
-
-  program = local.hook_watch_count_program
-  query   = { resource_group = local.resource_group_unique_name }
+  hook_watch_interpreter = local.hook_watch_programs[local.hook_watch_shell].interpreter
+  hook_watch_script      = local.hook_watch_programs[local.hook_watch_shell].script
 }
 
 resource "terraform_data" "hook_watch" {
@@ -56,8 +48,6 @@ resource "terraform_data" "hook_watch" {
     environment = {
       WATCH_RG               = local.resource_group_unique_name
       WATCH_TAGS             = join("|", local.hook_watch_tags)
-      WATCH_NODE_COUNT       = var.node_count
-      WATCH_EXISTING_VMS     = data.external.deployment_vms[0].result.count
       WATCH_APPCONFIG_SUFFIX = var.azure_environment == "usgovernment" ? "azure.us" : "io"
       WATCH_MAX_SECONDS      = 60 * (max(coalesce(var.provider_create_timeout_minutes, var.provider_timeout_minutes), coalesce(var.provider_update_timeout_minutes, var.provider_timeout_minutes)) + 5)
     }
