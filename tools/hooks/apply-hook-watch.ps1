@@ -1,29 +1,19 @@
 # PowerShell edition of apply-hook-watch.sh, run by terraform_data.hook_watch
-# (hooks-watch.tf) when hooks_watch_shell is "powershell" or "pwsh". Streams each
-# VM's newest hook log line into `terraform apply` whenever it changes, so a boot
-# script blocked in a pre_run or post_run hook is visible in the apply output.
-# tools/hooks/watch-hooks.ps1 is the standalone equivalent for any other window.
+# (hooks-watch.tf) when hooks_watch_shell is "powershell" or "pwsh". Prints what a
+# cluster operation is doing while Terraform shows only "Still creating...": the VMs
+# as they appear, the provisioner's status from App Configuration, and each VM's
+# newest hook log line. tools/hooks/watch-hooks.ps1 is the standalone equivalent for
+# the hook lines in any other window.
 #
 # Hooks log to the serial console as "[<hook_name>] message", where hook_name is
 # the hook's file name with dashes as underscores (hooks/readme.md, "Hook
-# contract"). WATCH_TAGS is the |-separated list of the wired hooks' names.
+# contract"). WATCH_TAGS is the |-separated list of the wired hooks' names, empty
+# when none is wired.
 #
-# Environment: WATCH_RG, WATCH_TAGS, WATCH_NODE_COUNT, WATCH_EXISTING_VMS
-# (required); WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default
-# 180), WATCH_UNSEEN_QUIET_SECONDS (default 600), WATCH_MAX_SECONDS (default
-# 7200).
-#
-# Exits 0 whenever the apply may have succeeded, and 1 when the operation it
-# watched rolled back or ran out the provider's window, so that Terraform records
-# terraform_data.hook_watch as tainted and the next apply runs the watch again. A
-# problem of the watch's own exits 0 and never fails a deploy. The stand-down
-# rules are the bash script's: every node already exists; a rollback (this
-# provider's node VMs gone, or resources gone while no VM exists, for 3 polls in a
-# row, exit 1); the provisioner VM removed with WATCH_NODE_COUNT nodes still there
-# (it finished), unless it was there from the start; nothing changed for
-# WATCH_QUIET_SECONDS (WATCH_UNSEEN_QUIET_SECONDS until every wired hook has
-# logged once, unless a boot log or the listing fails 3 polls in a row); or the
-# provider's own timeout window WATCH_MAX_SECONDS (exit 1).
+# Environment, exit codes and rules are the bash script's; see its header. Exit 1
+# means the operation failed, so that Terraform records terraform_data.hook_watch as
+# tainted and the next apply runs the watch again. A problem of the watch's own exits
+# 0 and never fails a deploy.
 $ErrorActionPreference = 'Continue'
 
 function Get-EnvOr([string]$name, $default) {
@@ -36,24 +26,20 @@ $RG = Get-EnvOr 'WATCH_RG' ''
 $TAGS = Get-EnvOr 'WATCH_TAGS' ''
 $NODE_COUNT = [int](Get-EnvOr 'WATCH_NODE_COUNT' 0)
 $EXISTING = [int](Get-EnvOr 'WATCH_EXISTING_VMS' 0)
+$SUFFIX = Get-EnvOr 'WATCH_APPCONFIG_SUFFIX' 'io'
 $POLL = [int](Get-EnvOr 'WATCH_POLL_SECONDS' 30)
 $QUIET = [int](Get-EnvOr 'WATCH_QUIET_SECONDS' 180)
 $UNSEEN_QUIET = [Math]::Max($QUIET, [int](Get-EnvOr 'WATCH_UNSEEN_QUIET_SECONDS' 600))
 $MAX = [int](Get-EnvOr 'WATCH_MAX_SECONDS' 7200)
 
-if (-not $RG -or -not $TAGS) {
-  Write-Output '[hook-watch] WATCH_RG or WATCH_TAGS not set; nothing to watch'
+if (-not $RG) {
+  Write-Output '[hook-watch] WATCH_RG not set; nothing to watch'
   exit 0
 }
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-  Write-Output '[hook-watch] az CLI not found on this machine; apply-side hook watch disabled (tools/hooks/watch-hooks.ps1 still works from a machine with az)'
+  Write-Output '[hook-watch] az CLI not found on this machine; no progress will be shown (tools/hooks/watch-hooks.ps1 still works from a machine with az)'
   exit 0
 }
-if ($EXISTING -ge $NODE_COUNT) {
-  Write-Output "[hook-watch] all $NODE_COUNT nodes already exist in $RG; this apply boots no VM, nothing to watch"
-  exit 0
-}
-
 # Read-BootLog <resource group> <vm>: the VM's boot-diagnostics serial log as text, or $null with
 # $script:BootLogErr set to the reason ($script:BootLogMissing when the log does not exist yet).
 # `az vm boot-diagnostics get-boot-log` decodes the log as UTF-8 and fails outright on the invalid
@@ -109,24 +95,60 @@ $lastLine = @{}
 $lastErr = @{}
 $seen = @{}
 $started = Get-Date
-$lastActivity = $started
+$script:lastActivity = $started
 $lastFingerprint = ''
-$peakResources = 0
-$peakTagged = 0
-$peakProvisioners = 0
-$oldProvisioner = $null
-$rollbackPolls = 0
 $listFailures = 0
 $readFailures = @{}
 # The quiet window in force, kept from the last poll for the polls whose listing fails.
 $quietNow = $UNSEEN_QUIET
-Write-Output "[hook-watch] watching boot logs in $RG for hook lines: $TAGS"
+$first = $null
+$old = @()
+$peakAdded = 0
+$peakTagged = 0
+$rollbackPolls = 0
+$gonePolls = 0
+$script:current = ''   # this operation's provisioner VM, once it exists
+$script:status = ''
+$script:statusErrors = 0
+$script:statusFailures = 0
+$script:statusOk = $false
+$script:completed = $false
+
+# Read-Status: prints the provisioner's status when it changed. The store is named after the deployment,
+# as the provisioner is, and the provider resets the status before it launches the provisioner.
+function Read-Status {
+  if (-not $script:current) { return }
+  $deployment = ($script:current -replace '-provisioner$', '').ToLowerInvariant()
+  $out = @(& az appconfig kv show --endpoint "https://$deployment-deployment.azconfig.$SUFFIX" --key last-run-status --auth-mode login --query value -o tsv 2>&1)
+  $code = $LASTEXITCODE
+  $value = (@($out | Where-Object { $_ -is [string] }) -join ' ').Trim()
+  if ($code -ne 0 -or -not $value) {
+    $script:statusFailures++
+    if ($script:statusFailures -eq 10) { Write-Output "[hook-watch] cannot read the provisioner's status: $(Get-AzReason @($out | ForEach-Object { "$_" }))" }
+    return
+  }
+  $script:statusFailures = 0
+  $script:statusOk = $true
+  if ($value -cne $script:status) {
+    $script:status = $value
+    $script:statusErrors = 0
+    $script:lastActivity = Get-Date
+    # Normal for the first minute, but the full text reads like a failure.
+    if ($value -like 'Waiting for node *') { $value = ($value -split '\. ')[0] }
+    Write-Output "[hook-watch] provisioner: $value"
+  }
+  $script:completed = $script:status -ceq 'PROVISIONING COMPLETE'
+  if ($script:status -cmatch 'Aborting|ERROR|FAILED') { $script:statusErrors++ }
+  if ($script:statusErrors -ge 2) {
+    Write-Output '[hook-watch] the provisioner failed; standing down (the next apply runs this watch again)'
+    exit 1
+  }
+}
+
+$bootLogs = if ($TAGS) { ", and its boot logs for hook lines: $TAGS" } else { '' }
+Write-Output "[hook-watch] watching $RG$bootLogs"
 
 while ($true) {
-  # Resource names only: while the provider is building, the set grows every
-  # minute or so, and a rollback shrinks it. Provisioning states are left out --
-  # once the cluster runs, its floating-IP reconciler keeps updating NICs, which
-  # would look like activity forever.
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip
   # this poll rather than read it as a rollback.
   # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch
@@ -138,7 +160,7 @@ while ($true) {
     $listFailures++
     if ($listFailures -eq 3) { Write-Output "[hook-watch] cannot list ${RG}: $(Get-AzReason @(@($resOut) + @($vmOut) | ForEach-Object { "$_" }))" }
     $window = if ($listFailures -ge 3) { $QUIET } else { $quietNow }
-    if (((Get-Date) - $lastActivity).TotalSeconds -ge $window -or ((Get-Date) - $started).TotalSeconds -ge $MAX) {
+    if (((Get-Date) - $script:lastActivity).TotalSeconds -ge $window -or ((Get-Date) - $started).TotalSeconds -ge $MAX) {
       Write-Output "[hook-watch] could not list ${RG}; standing down"
       exit 0
     }
@@ -146,16 +168,44 @@ while ($true) {
     continue
   }
   $listFailures = 0
-  $resOut = @($resOut | Where-Object { $_ -is [string] })
+  # Resource names only: provisioning states are left out, because once the cluster runs, its floating-IP
+  # reconciler keeps updating NICs, which would look like activity forever.
+  $resources = @($resOut | Where-Object { $_ -is [string] -and $_ } | Sort-Object -Unique)
   # JSON, because the tag name needs quotes in a query and cmd.exe (az is az.cmd) mangles them.
   $vms = @((@($vmOut | Where-Object { $_ -is [string] }) -join "`n") | ConvertFrom-Json | ForEach-Object { $_ })
-  $resources = @($resOut | Where-Object { $_ } | Sort-Object)
   $vmRows = @($vms | ForEach-Object { "$($_.name)`t$($_.power)" } | Sort-Object)
   $vmNames = @($vms | ForEach-Object { $_.name } | Sort-Object)
 
+  # $tagged: node VMs this provider created. $nodes adds adopted ones, which carry no tag: every VM but
+  # a provisioner, an untagged VM named *-provisioner.
+  $tagged = @($vms | Where-Object { $_.tags -and $_.tags.'qq:node_id' }).Count
+  $provisioners = @($vms | Where-Object { -not ($_.tags -and $_.tags.'qq:node_id') -and $_.name -match '-provisioner$' } | ForEach-Object { $_.name } | Sort-Object)
+  $nodes = $vmNames.Count - $provisioners.Count
+  if ($null -eq $first) {
+    # What was here before this operation. That can include provisioners kept by failed ones: a retried
+    # create leaves the old one in place, a scale deletes it before it launches its own.
+    $first = @{}
+    foreach ($r in $resources) { $first[$r] = $true }
+    $old = $provisioners
+    $peakTagged = $tagged
+  }
+  # An old provisioner that is gone is no longer old: the same name can come back as this operation's.
+  $old = @($old | Where-Object { $provisioners -contains $_ })
+  $added = @($resources | Where-Object { -not $first.ContainsKey($_) }).Count
+
+  if ($tagged -gt $peakTagged) {
+    Write-Output "[hook-watch] node VMs: $nodes created"
+    $peakTagged = $tagged
+  }
+  if ($added -gt $peakAdded) { $peakAdded = $added }
+  if (-not $script:current) {
+    $script:current = [string](@($provisioners | Where-Object { $old -notcontains $_ }) | Select-Object -First 1)
+    if ($script:current) { Write-Output '[hook-watch] provisioner VM created; it configures the cluster next' }
+  }
+
   $hookLines = ''
   $unreadable = $false
-  foreach ($vm in $vmNames) {
+  if ($TAGS) { foreach ($vm in $vmNames) {
     $log = Read-BootLog $RG $vm
     # Consecutive read failures per VM: only a log that keeps failing counts as unreadable.
     if ($null -eq $log -and -not $script:BootLogMissing) { $readFailures[$vm] = 1 + [int]$readFailures[$vm] } else { $readFailures[$vm] = 0 }
@@ -179,29 +229,21 @@ while ($true) {
       $lastLine[$vm] = $line
       Write-Output "[hook-watch] ${vm}: $line"
     }
-  }
+  } }
 
   $fingerprint = ($resources -join "`n") + "`n" + ($vmRows -join "`n") + "`n" + $hookLines
   if ($fingerprint -ne $lastFingerprint) {
     $lastFingerprint = $fingerprint
-    $lastActivity = Get-Date
+    $script:lastActivity = Get-Date
   }
-  $resourceCount = $resources.Count
-  $vmCount = $vmNames.Count
 
-  # $tagged: node VMs this provider created. $nodes adds adopted ones, which carry no tag: every VM but
-  # the provisioner, an untagged VM named *-provisioner.
-  $tagged = @($vms | Where-Object { $_.tags -and $_.tags.'qq:node_id' }).Count
-  $provisioners = @($vms | Where-Object { -not ($_.tags -and $_.tags.'qq:node_id') -and $_.name -match '-provisioner$' }).Count
-  $nodes = $vmCount - $provisioners
-  # A provisioner here at the first poll was kept by an earlier failed operation. The provider deletes
-  # it before launching its own, so its removal does not end the watch.
-  if ($null -eq $oldProvisioner) { $oldProvisioner = $provisioners }
+  Read-Status
+
   $rollback = ''
-  if ($tagged -lt $peakTagged) {
+  if ($tagged -lt $peakTagged -and (-not $script:current -or $EXISTING -lt $NODE_COUNT)) {
     $rollback = "node VMs were removed ($nodes of $NODE_COUNT remain)"
-  } elseif ($vmCount -eq 0 -and $resourceCount -lt $peakResources) {
-    $rollback = "resources are being removed from $RG before any VM booted"
+  } elseif (-not $script:current -and $added -lt $peakAdded) {
+    $rollback = "new resources are being removed from $RG"
   }
   # Azure can leave a resource out of one listing, so a rollback counts only when 3 polls in a row show it.
   if ($rollback) { $rollbackPolls++ } else { $rollbackPolls = 0 }
@@ -209,25 +251,24 @@ while ($true) {
     Write-Output "[hook-watch] ${rollback}: the operation is rolling back; standing down (the next apply runs this watch again)"
     exit 1
   }
-  if ($provisioners -lt $peakProvisioners) {
-    if ($oldProvisioner -gt 0) {
-      $oldProvisioner = 0
-      $peakProvisioners = $provisioners
-    } elseif (-not $rollback -and $nodes -ge $NODE_COUNT) {
+
+  if ($script:current -and $provisioners -notcontains $script:current) {
+    $gonePolls++
+    if (-not $rollback -and $nodes -ge $NODE_COUNT -and ($script:completed -or $gonePolls -ge 2)) {
       Write-Output '[hook-watch] the provisioner VM was removed while the nodes remain: it finished; standing down'
       exit 0
     }
-  }
-  if ($resourceCount -gt $peakResources) { $peakResources = $resourceCount }
-  if ($tagged -gt $peakTagged) { $peakTagged = $tagged }
-  if ($provisioners -gt $peakProvisioners) { $peakProvisioners = $provisioners }
+  } else { $gonePolls = 0 }
 
-  # Until every wired hook has logged once, VMs can sit for minutes with nothing changing before a
-  # hook starts (a post_run hook, or a provisioner hook during cluster formation): wait longer.
-  # Not when a boot log keeps failing (a missing right, say): that would hide every hook.
+  # The outcome is certain to show, so silence means nothing yet: see the bash script's header.
+  if (-not $script:current) { $hold = $peakAdded -gt 0 }
+  else { $hold = $gonePolls -eq 0 -and -not $script:completed -and $script:statusOk -and $script:statusFailures -lt 10 }
   $quietNow = $QUIET
-  if (-not $unreadable) { foreach ($tag in ($TAGS -split '\|')) { if (-not $seen.ContainsKey($tag)) { $quietNow = $UNSEEN_QUIET; break } } }
-  if (((Get-Date) - $lastActivity).TotalSeconds -ge $quietNow) {
+  # A boot log that keeps failing (a missing right, say) would hide every hook: no reason to wait longer.
+  if ($TAGS -and -not $unreadable) { foreach ($tag in ($TAGS -split '\|')) { if (-not $seen.ContainsKey($tag)) { $quietNow = $UNSEEN_QUIET; break } } }
+  # The provisioner's first statuses can take minutes: its VM boots, and Azure grants the right to read them.
+  if ($script:current -and -not $script:statusOk) { $quietNow = $UNSEEN_QUIET }
+  if (-not $hold -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $quietNow) {
     Write-Output "[hook-watch] nothing changed in $RG for ${quietNow}s; standing down"
     exit 0
   }
@@ -235,5 +276,13 @@ while ($true) {
     Write-Output "[hook-watch] provider timeout window (${MAX}s) reached; standing down -- VMs still waiting keep logging to their boot-diagnostics serial logs (tools/hooks/watch-hooks.ps1); the next apply runs this watch again"
     exit 1
   }
-  Start-Sleep -Seconds $POLL
+
+  # Statuses can last only seconds, so they are read more often than the group is listed.
+  $waited = 0
+  while ($waited -lt $POLL) {
+    $step = [Math]::Min(10, $POLL - $waited)
+    Start-Sleep -Seconds $step
+    $waited += $step
+    if ($waited -lt $POLL) { Read-Status }
+  }
 }
