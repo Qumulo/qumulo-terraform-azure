@@ -10,19 +10,12 @@
 # contract"). WATCH_TAGS is the |-separated list of the wired hooks' names, empty
 # when none is wired.
 #
-# Environment, exit codes and rules are the bash script's; see its header. In a console
-# window it moves to the background in the same way, except that Ctrl-C stops it: Windows
-# sends that to every process in the window.
+# Environment, exit codes and rules are the bash script's; see its header. This edition
+# always runs in the foreground: on Windows a background copy keeps the pipe that
+# Terraform waits on.
 $ErrorActionPreference = 'Continue'
 
-# The background copy's own mark: the Terraform process it belongs to.
-$TERRAFORM = [Environment]::GetEnvironmentVariable('WATCH_TERRAFORM_PID')
-function Test-Orphaned { return ($TERRAFORM -and -not (Get-Process -Id $TERRAFORM -ErrorAction SilentlyContinue)) }
-function Write-Line([string]$Text) {
-  # Nothing may appear in the window once Terraform has returned to the prompt.
-  if (Test-Orphaned) { exit 0 }
-  Write-Output "[hook-watch] $Text"
-}
+function Write-Line([string]$Text) { Write-Output "[hook-watch] $Text" }
 
 function Get-EnvOr([string]$name, $default) {
   $v = [Environment]::GetEnvironmentVariable($name)
@@ -32,14 +25,17 @@ function Get-EnvOr([string]$name, $default) {
 
 $RG = Get-EnvOr 'WATCH_RG' ''
 $TAGS = Get-EnvOr 'WATCH_TAGS' ''
+# Named on every call: az's own default subscription can change while the apply runs.
+$SUBSCRIPTION = Get-EnvOr 'WATCH_SUBSCRIPTION' ''
+$DEPLOYMENT = Get-EnvOr 'WATCH_DEPLOYMENT' ''
 $SUFFIX = Get-EnvOr 'WATCH_APPCONFIG_SUFFIX' 'io'
 $POLL = [int](Get-EnvOr 'WATCH_POLL_SECONDS' 30)
 $QUIET = [int](Get-EnvOr 'WATCH_QUIET_SECONDS' 180)
 $UNSEEN_QUIET = [Math]::Max($QUIET, [int](Get-EnvOr 'WATCH_UNSEEN_QUIET_SECONDS' 600))
 $MAX = [int](Get-EnvOr 'WATCH_MAX_SECONDS' 7200)
 
-if (-not $RG) {
-  Write-Line 'WATCH_RG not set; nothing to watch'
+if (-not $RG -or -not $SUBSCRIPTION -or -not $DEPLOYMENT) {
+  Write-Line 'WATCH_RG, WATCH_SUBSCRIPTION or WATCH_DEPLOYMENT not set; nothing to watch'
   exit 0
 }
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
@@ -71,7 +67,7 @@ $script:BootLogErr = ''
 function Read-BootLog([string]$Rg, [string]$Vm) {
   $script:BootLogErr = ''
   $script:BootLogMissing = $false
-  $out = @(& az vm boot-diagnostics get-boot-log-uris -g $Rg -n $Vm --query serialConsoleLogBlobUri -o tsv 2>&1)
+  $out = @(& az vm boot-diagnostics get-boot-log-uris --subscription $SUBSCRIPTION -g $Rg -n $Vm --query serialConsoleLogBlobUri -o tsv 2>&1)
   $code = $LASTEXITCODE
   $uri = @($out | Where-Object { $_ -is [string] -and $_ -match '^[a-z]+://' }) | Select-Object -First 1
   if ($code -ne 0 -or -not $uri) {
@@ -92,19 +88,6 @@ function Read-BootLog([string]$Rg, [string]$Vm) {
     return $null
   }
   return [Text.Encoding]::UTF8.GetString($bytes)
-}
-
-if (-not $TERRAFORM -and (Get-EnvOr 'WATCH_FOREGROUND' '0') -ne '1' -and [Environment]::OSVersion.Platform -eq 'Win32NT') {
-  & cmd.exe /c 'type nul > CON' 2>$null
-  $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue).ParentProcessId
-  if ($LASTEXITCODE -eq 0 -and $parent) {
-    # All three streams are redirected, because Terraform waits until nothing holds the ones it gave this script.
-    $env:WATCH_TERRAFORM_PID = "$parent"
-    $env:WATCH_SCRIPT = $PSCommandPath
-    $env:WATCH_HOST = (Get-Process -Id $PID).Path
-    & cmd.exe /c 'start "" /b "%WATCH_HOST%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%WATCH_SCRIPT%" > CON 2>&1 < NUL'
-    exit 0
-  }
 }
 
 # A bounded match that stops at any control character: early boot logs are one
@@ -159,18 +142,8 @@ function Invoke-Limited([int]$Seconds, [string]$Arguments) {
   return @{ TimedOut = $false; Code = $process.ExitCode; Out = $stdout.Result }
 }
 
-# Stop-Failed <reason>: the operation has failed, and the provider rolls back what it can.
-function Stop-Failed([string]$Reason) {
-  if ($TERRAFORM) {
-    Write-Line "$Reason. Terraform is cleaning up, which can take many minutes: let it finish"
-    exit 0
-  }
-  Write-Line "$Reason; standing down (the next apply runs this watch again)"
-  exit 1
-}
-
-# Test-Idle <seconds>: whether the watch should end because nothing changed for so long. Only when Terraform waits.
-function Test-Idle([int]$Seconds) { return (-not $TERRAFORM -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $Seconds) }
+# Test-Idle <seconds>: whether nothing changed for so long.
+function Test-Idle([int]$Seconds) { return ((Get-Date) - $script:lastActivity).TotalSeconds -ge $Seconds }
 
 # Test-Listing <az output> <exit code>: whether the listing can be used. A group that does not exist (yet, or
 # any more) is an empty one.
@@ -181,7 +154,7 @@ function Test-Listing($Out, [int]$Code) { return ($Code -eq 0 -or (@($Out | ForE
 function Read-Status {
   if (-not $script:current -or $script:statusOff) { return }
   $deployment = ($script:current -replace '-provisioner$', '').ToLowerInvariant()
-  $read = Invoke-Limited 25 "appconfig kv show --endpoint https://$deployment-deployment.azconfig.$SUFFIX --key last-run-status --auth-mode login --query value -o tsv"
+  $read = Invoke-Limited 25 "appconfig kv show --subscription $SUBSCRIPTION --endpoint https://$deployment-deployment.azconfig.$SUFFIX --key last-run-status --auth-mode login --query value -o tsv"
   if ($read.TimedOut) {
     # Reachable only through a private endpoint, for example: each further read would hang as long.
     $script:statusOff = $true
@@ -196,7 +169,8 @@ function Read-Status {
     }
     return
   }
-  $script:statusOk = $true
+  # "Initializing" is the provider's own reset, so it does not show that the provisioner is running.
+  if ($value -like 'Initializing *') { $script:statusTold = $true } else { $script:statusOk = $true }
   if ($value -cne $script:status) {
     $script:status = $value
     $script:statusErrors = 0
@@ -208,7 +182,8 @@ function Read-Status {
   $script:completed = $script:status -ceq 'PROVISIONING COMPLETE'
   if ($script:status -cmatch 'Aborting|ERROR|FAILED') { $script:statusErrors++ }
   if ($script:statusErrors -ge 2) {
-    Stop-Failed 'the provisioner failed'
+    Write-Line 'the provisioner failed; standing down (the next apply runs this watch again)'
+    exit 1
   }
 }
 
@@ -218,9 +193,9 @@ Write-Line "watching $RG$bootLogs"
 while ($true) {
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip this poll.
   # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch.
-  $resOut = @(& az resource list -g $RG --query '[].[type, name]' -o tsv 2>&1); $resOk = Test-Listing $resOut $LASTEXITCODE
+  $resOut = @(& az resource list --subscription $SUBSCRIPTION -g $RG --query '[].{type: type, name: name, tags: tags}' -o json 2>&1); $resOk = Test-Listing $resOut $LASTEXITCODE
   $vmOut = @(); $vmOk = $false
-  if ($resOk) { $vmOut = @(& az vm list -g $RG -d --query '[].{name: name, power: powerState, tags: tags, id: vmId}' -o json 2>&1); $vmOk = Test-Listing $vmOut $LASTEXITCODE }
+  if ($resOk) { $vmOut = @(& az vm list --subscription $SUBSCRIPTION -g $RG -d --query '[].{name: name, power: powerState, tags: tags, id: vmId}' -o json 2>&1); $vmOk = Test-Listing $vmOut $LASTEXITCODE }
   if (-not ($resOk -and $vmOk)) {
     $listFailures++
     if ($listFailures -eq 3) { Write-Line "cannot list ${RG}: $(Get-AzReason @(@($resOut) + @($vmOut) | ForEach-Object { "$_" }))" }
@@ -229,13 +204,12 @@ while ($true) {
       exit 0
     }
     Start-Sleep -Seconds $POLL
-    if (Test-Orphaned) { exit 0 }
     continue
   }
   $listFailures = 0
-  # Types and names only: provisioning states are left out, because once the cluster runs, its floating-IP
+  # Provisioning states are left out, because once the cluster runs, its floating-IP
   # reconciler keeps updating NICs, which would look like activity forever.
-  $resources = @($resOut | Where-Object { $_ -is [string] -and $_ } | Sort-Object -Unique)
+  $resources = @((@($resOut | Where-Object { $_ -is [string] }) -join "`n") | Where-Object { $_ } | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object { "$($_.type)`t$($_.name)`t$(if ($_.tags) { $_.tags.'qumulo-deployment' })" } | Sort-Object -Unique)
   # JSON, because the tag name needs quotes in a query and cmd.exe (az is az.cmd) mangles them.
   $vms = @((@($vmOut | Where-Object { $_ -is [string] }) -join "`n") | Where-Object { $_ } | ConvertFrom-Json | ForEach-Object { $_ })
   if ($null -eq $firstResources) {
@@ -269,14 +243,15 @@ while ($true) {
     }
   } elseif ($script:current) { $gonePolls++ }
 
-  $n = @($added | Where-Object { $_ -match '^Microsoft\.Storage/storageAccounts\b' }).Count
+  # Only accounts tagged for this deployment, whose unique name is its name and 6 random characters: the
+  # group can hold other deployments.
+  $n = @($added | Where-Object { $_ -match "^Microsoft\.Storage/storageAccounts`t[^`t]*`t$([regex]::Escape($DEPLOYMENT))-[a-z0-9]{6}$" }).Count
   if ($n -gt $accounts) { $accounts = $n }
   if ($n -eq 0 -and $accounts -gt 0) { $accountsGone++ } else { $accountsGone = 0 }
   if ($accountsGone -ge 3) {
-    Stop-Failed 'the storage accounts this operation created are gone: it is rolling back'
+    Write-Line 'the storage accounts this operation created are gone: it is rolling back; standing down (the next apply runs this watch again)'
+    exit 1
   }
-  # Likely rather than certain, so it is only worth a message.
-  if ($TERRAFORM -and $nodesGone -ge 2) { Stop-Failed 'the new node VMs are being removed: the operation is probably rolling back' }
 
   $hookLines = ''
   $unreadable = $false
@@ -345,7 +320,6 @@ while ($true) {
     $step = [Math]::Min(10, $POLL - $waited)
     Start-Sleep -Seconds $step
     $waited += $step
-    if (Test-Orphaned) { exit 0 }
     if ($waited -lt $POLL) { Read-Status }
   }
 }

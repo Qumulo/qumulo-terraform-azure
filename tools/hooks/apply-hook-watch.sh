@@ -14,7 +14,7 @@
 # contract"). WATCH_TAGS is the |-separated list of the wired hooks' names, empty
 # when none is wired.
 #
-# Environment: WATCH_RG (required); WATCH_TAGS; WATCH_APPCONFIG_SUFFIX (default io);
+# Environment: WATCH_RG, WATCH_SUBSCRIPTION, WATCH_DEPLOYMENT (required); WATCH_TAGS; WATCH_APPCONFIG_SUFFIX (default io);
 # WATCH_POLL_SECONDS (default 30), WATCH_QUIET_SECONDS (default 180),
 # WATCH_UNSEEN_QUIET_SECONDS (default 600), WATCH_MAX_SECONDS (default 7200).
 #
@@ -46,6 +46,9 @@
 set -u
 
 RG="${WATCH_RG:?}"
+# Named on every call: az's own default subscription can change while the apply runs.
+SUBSCRIPTION="${WATCH_SUBSCRIPTION:?}"
+DEPLOYMENT="${WATCH_DEPLOYMENT:?}"
 TAGS="${WATCH_TAGS:-}"
 SUFFIX="${WATCH_APPCONFIG_SUFFIX:-io}"
 POLL="${WATCH_POLL_SECONDS:-30}"
@@ -80,7 +83,7 @@ read_boot_log() {
   local uri err
   BOOT_LOG_ERR=""
   err=$(mktemp)
-  uri=$(az vm boot-diagnostics get-boot-log-uris -g "$1" -n "$2" \
+  uri=$(az vm boot-diagnostics get-boot-log-uris --subscription "$SUBSCRIPTION" -g "$1" -n "$2" \
     --query serialConsoleLogBlobUri -o tsv 2>"$err") || uri=""
   if [ -z "$uri" ]; then
     BOOT_LOG_ERR=$(az_reason "$err")
@@ -185,7 +188,7 @@ read_status() {
   [ -n "$current" ] && [ "$status_off" -eq 0 ] || return 0
   local value="" deployment rc
   deployment=$(printf '%s' "${current%-provisioner}" | tr '[:upper:]' '[:lower:]')
-  limited 25 az appconfig kv show --endpoint "https://$deployment-deployment.azconfig.$SUFFIX" \
+  limited 25 az appconfig kv show --subscription "$SUBSCRIPTION" --endpoint "https://$deployment-deployment.azconfig.$SUFFIX" \
     --key last-run-status --auth-mode login --query value -o tsv >"$STATE/status.out" 2>"$STATE/status.err"
   rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
@@ -202,7 +205,8 @@ read_status() {
     fi
     return 0
   fi
-  status_ok=1
+  # "Initializing" is the provider's own reset, so it does not show that the provisioner is running.
+  case $value in "Initializing "*) : >"$STATE/status.told" ;; *) status_ok=1 ;; esac
   if [ "$value" != "$status" ]; then
     status=$value
     status_errors=0
@@ -228,11 +232,11 @@ while :; do
   # A listing that fails (throttling, a token refresh, the network) is not an empty group: skip this poll.
   # A listing that keeps failing is reported once; the quiet and maximum windows still end the watch.
   ok=0
-  if list_group az resource list -g "$RG" --query "[].[type, name]" -o tsv; then
-    # Types and names only: provisioning states are left out, because once the cluster runs, its floating-IP
+  if list_group az resource list --subscription "$SUBSCRIPTION" -g "$RG" --query '[].[type, name, tags."qumulo-deployment"]' -o tsv; then
+    # Provisioning states are left out, because once the cluster runs, its floating-IP
     # reconciler keeps updating NICs, which would look like activity forever.
     sort -u "$STATE/list.out" >"$STATE/resources"
-    if list_group az vm list -g "$RG" -d --query '[].[name, powerState, tags."qq:node_id", vmId]' -o tsv; then
+    if list_group az vm list --subscription "$SUBSCRIPTION" -g "$RG" -d --query '[].[name, powerState, tags."qq:node_id", vmId]' -o tsv; then
       sort "$STATE/list.out" >"$STATE/vms"
       ok=1
     fi
@@ -283,7 +287,10 @@ while :; do
     gone_polls=$((gone_polls + 1))
   fi
 
-  n=$(grep -c -i '^Microsoft.Storage/storageAccounts' "$STATE/added")
+  # Only accounts tagged for this deployment, whose unique name is its name and 6 random characters: the
+  # group can hold other deployments.
+  n=$(awk -F '\t' -v name="$DEPLOYMENT" 'tolower($1) == "microsoft.storage/storageaccounts" && index($3, name "-") == 1 &&
+    substr($3, length(name) + 2) ~ /^[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9]$/ { n++ } END { print n + 0 }' "$STATE/added")
   [ "$n" -gt "$accounts" ] && accounts=$n
   if [ "$n" -eq 0 ] && [ "$accounts" -gt 0 ]; then accounts_gone=$((accounts_gone + 1)); else accounts_gone=0; fi
   [ "$accounts_gone" -ge 3 ] && failed "the storage accounts this operation created are gone: it is rolling back"

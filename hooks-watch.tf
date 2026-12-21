@@ -9,10 +9,10 @@
 #zones, the images, cluster_version, the replace trigger), so a plan with nothing to boot
 #shows no change for it.
 #
-#In a terminal the script moves to the background and this resource completes at once, so
-#it neither adds "Still creating..." lines of its own nor holds up the apply. Without a
-#terminal, as in CI, it runs in the foreground. It never fails an apply that would
-#otherwise succeed; see the script's header.
+#In a Linux or macOS terminal the script moves to the background and this resource
+#completes at once, so it neither adds "Still creating..." lines of its own nor holds up
+#the apply. On Windows, and without a terminal, as in CI, it runs in the foreground. It
+#never fails an apply that would otherwise succeed; see the script's header.
 
 # The watch scripts exist as bash (Linux, macOS) and PowerShell (Windows) editions.
 # hooks_watch_shell picks one; null detects Windows by its system directory, which no
@@ -50,6 +50,8 @@ resource "terraform_data" "hook_watch" {
     command     = local.hook_watch_script
     environment = {
       WATCH_RG               = local.resource_group_unique_name
+      WATCH_SUBSCRIPTION     = var.azure_subscription_id
+      WATCH_DEPLOYMENT       = var.deployment_name
       WATCH_TAGS             = join("|", local.hook_watch_tags)
       WATCH_APPCONFIG_SUFFIX = var.azure_environment == "usgovernment" ? "azure.us" : "io"
       WATCH_MAX_SECONDS      = 60 * (max(coalesce(var.provider_create_timeout_minutes, var.provider_timeout_minutes), coalesce(var.provider_update_timeout_minutes, var.provider_timeout_minutes)) + 5)
