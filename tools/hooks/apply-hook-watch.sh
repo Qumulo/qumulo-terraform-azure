@@ -136,6 +136,7 @@ quiet=$QUIET
 first=1
 new_nodes=0
 nodes_gone=0
+nodes_fewer=0
 accounts=0
 accounts_gone=0
 created=0          # this operation has created something
@@ -272,6 +273,7 @@ while :; do
     say "node VMs: $nodes created"
     new_nodes=$nodes
   fi
+  if [ "$nodes" -lt "$new_nodes" ]; then nodes_fewer=$((nodes_fewer + 1)); else nodes_fewer=0; fi
   if [ "$nodes" -eq 0 ] && [ "$new_nodes" -gt 0 ]; then nodes_gone=$((nodes_gone + 1)); else nodes_gone=0; fi
 
   provisioner=$(awk -F '\t' '($3 == "" || $3 == "None") && $1 ~ /-provisioner$/ { print $1 "\t" $4; exit }' "$STATE/new")
@@ -295,7 +297,7 @@ while :; do
   if [ "$n" -eq 0 ] && [ "$accounts" -gt 0 ]; then accounts_gone=$((accounts_gone + 1)); else accounts_gone=0; fi
   [ "$accounts_gone" -ge 3 ] && failed "the storage accounts this operation created are gone: it is rolling back"
   # Likely rather than certain, so it is only worth a message.
-  [ -n "$TERRAFORM" ] && [ "$nodes_gone" -ge 2 ] && failed "the new node VMs are being removed: the operation is probably rolling back"
+  [ -n "$TERRAFORM" ] && [ "$nodes_fewer" -ge 2 ] && failed "the new node VMs are being removed: the operation is probably rolling back"
 
   hook_lines=""
   unreadable=0
