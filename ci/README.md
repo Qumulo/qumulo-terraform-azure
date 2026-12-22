@@ -1,0 +1,209 @@
+# CI scripts
+
+Scripts for testing the wrapper's least-privilege path: deploy a real cluster as the deployer
+identity that `tools/least-privilege` creates, holding only those grants, and fail on any call Azure
+refuses. Workflows run the scripts in the commit under test. `tests/` holds local tests that need no
+cloud access.
+
+## `lifecycle.sh`
+
+Runs one cluster lifecycle as the deployer:
+
+1. plan and create
+2. re-plan, which must show no changes
+3. a tag edit
+4. destroy
+5. a leftovers check
+
+Each Terraform command writes its provider log and stderr to a new log directory for the tripwire,
+and adds each log's digest to `MANIFEST.sha256` there as its step ends.
+
+- **Trust:** the code under test runs with the deployer's rights, as the same user as the script. It
+  can read the deployer's tokens and change the logs, so the script defeats accidents, not a
+  determined attacker, and the commit under test could change the script itself. The full commit
+  hash pins exactly what runs; trust comes from who can push: only commits on the wrapper's own
+  branches and tags (members with write access), each job on a fresh runner. The script checks
+  that the commit is on one of those branches or tags, so commits from forks are refused.
+- **Login:** `--auth msi` (a runner VM with the deployer identity attached, as customers run it) or
+  `--auth oidc` (GitHub OIDC; needs `id-token: write`). The lane's letter (`m` or `o`) is part of the
+  deployment name, the `ci_run` tag and the state key, so both lanes can run in one workflow run.
+  In the oidc lane, az's login puts the short-lived federated token on its command line, so run that
+  lane only on runners nobody else uses (GitHub-hosted or ephemeral).
+- **Inputs:** run it under `env -i` with only:
+  - `LP_TFVARS`, and `LP_BACKEND`, which may set only `storage_account_name`, `container_name` and
+    `resource_group_name` (`use_azuread_auth = true` is accepted and ignored);
+  - the deployer's `ARM_CLIENT_ID`, `ARM_TENANT_ID` and `ARM_SUBSCRIPTION_ID`;
+  - in the oidc lane, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (nothing
+    the script starts inherits them);
+  - for `rotate-ssh-key`, `LP_ROTATE_SSH_KEY_ID`;
+  - on Actions runners, `RUNNER_TRACKING_ID`, so the runner can still stop the script's processes
+    when the job ends; optionally `TMPDIR`.
+
+  The header documents every argument. `--log-dir` must not exist yet.
+- **Main and release runs:** pass `--require-merged`, and the commit must also be on `main` or carry a
+  tag. A pull request head is on a branch only, so leave it off for those runs.
+- **The apply lock:** runs share the fixed resource group, which takes one deployment at a time. Before
+  `init` the script takes a 60-second lease on the blob `ci-lock/apply` in the backend's storage
+  account (creating it if missing), writes `holder=<ci_run>` and `since=<time>` into its metadata,
+  renews it every 15 s, and releases it after the leftovers check. `--wait-lock-minutes N` (default
+  0, one try) is how long to wait for it; a run that cannot take it ends not tested. A run that
+  loses it (no successful renewal for 45 s) stops Terraform, destroys, and ends not tested. The
+  deployer needs Storage Blob Data Contributor on the `ci-lock` container. The lock keeps honest
+  runs apart; the deployer can break it, so nothing trusts it to say what is live.
+- **State access:** the script always sets `use_azuread_auth = true` on the backend, so Terraform
+  reads and writes the state blob as the deployer under Azure RBAC, never with the storage account's
+  access key. The deployer needs Storage Blob Data Contributor on the state container (and on
+  `ci-lock`), and no `listKeys` on the account: an account key would give full control of every
+  container in it.
+- **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
+  workflows pass instead of free-form steps. `basic` has none; `topology` is the full sequence below.
+- **Safety:**
+  - Inputs are validated before any login, and the resource group names stay off stdout.
+  - Variable files that come with the ref are removed, and tool configuration stays in a private
+    temporary directory, removed on any exit.
+  - The script is read whole before it runs, so editing it mid-run changes nothing.
+  - A run that stops before its last step reports not tested, never pass.
+- **Cancelling:** once cleanup starts, the script ignores INT, TERM, HUP and PIPE and runs the
+  destroy in its own session, so a signal sent to the job's process group does not reach it. A
+  runner that kills the whole process tree (GitHub does, about 10 s after a cancel) still cuts the
+  destroy short; the scheduled sweep catches that. In a workflow, mark the job and the step that
+  runs the script `always()` so a cancel does not signal it, and stop it at a deadline with
+  `timeout --preserve-status --signal=INT`: the script then destroys and its exit code comes through.
+- **Optional steps** (`--step`, repeatable, run in order after the tag edit): each applies one
+  change, re-plans (no changes allowed) and recounts the floating IPs.
+  - `nodes=N`: change `node_count` in place, a scale up or down.
+  - `zones=1,2,3`: change `availability_zones`, which the provider always does as a full
+    replacement.
+  - `nodes=N,zones=Z`: both in one apply, one replacement.
+  - `replace`: the wrapper's replace trigger.
+  - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
+    replaced. The deployer needs Reader on the new key first.
+  - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
+    every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
+    example moving the deployment onto a shared role set, and the later steps run under the new
+    grants.
+  - `float-reattach`: delete one floating IP from a node NIC and require Qumulo Core to put it back
+    within 20 minutes. The plain count only proves the node identity's rights when the floating IPs
+    were first attached; this proves them now.
+
+  Moving a running deployment between role sets (the least-privilege module's
+  `role_definitions`): start the run with `--step hold=20 --step hold=20 --step float-reattach`,
+  apply the move during the first hold and the move back during the second. Every later step runs
+  as the deployer under the new grants, so a gap in its rights fails the hold or the destroy.
+  Both sets must have existed for at least 30 minutes: Azure can take that long to honour
+  assignments to a newly created role, and the move deletes the old assignments straight away.
+  Moving to the module's own roles creates them in the same apply, so that move always shows a
+  gap; test it only to measure one.
+  Run this when the module's roles or assignments change, not on every run; the plan check below
+  runs every time.
+
+  The full topology sequence (`ci/presets/topology`), which covers scale up, scale down and
+  replacement in both directions:
+
+  ```
+  --step nodes=3 --step rotate-ssh-key --step zones=1,2,3 --step zones=1 --step nodes=1
+  ```
+
+  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → 3 nodes across zones
+  (replacement) → 3 nodes in one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
+  used.
+- **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
+  (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
+  Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
+  not in Terraform's logs.
+- **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
+  leftovers check could not run.
+- **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
+  detail. Never upload it from a public repository; publish only stdout.
+- **Stdout:** every line has the shape `printf '%-14s %s'` of a label and a status (the label padded
+  to 14 columns, one space, the status), except the `RESULT` lines. This is the complete list; a
+  public log filter may pass exactly these and withhold anything else, so a change here is a change
+  to that filter. `<n>` is a decimal number; `<step>` is a `--step` value with `=` and `,` turned
+  into `-` (for example `nodes-3-zones-1-2-3`); `<hex12>` is the first 12 hex digits of the commit.
+
+  | label | status |
+  |---|---|
+  | `login` | `ok`, `FAILED` |
+  | `checkout` | `<hex12>`, `FAILED (not a commit on the wrapper's branches or tags)`, `FAILED (not on main and not tagged)` |
+  | `lock` | `ok`, `FAILED (not had within <n> min)`, `LOST (no renewal for 45 s; stopping and destroying)` |
+  | `init` | `ok`, `FAILED` |
+  | `plan` | `ok`, `FAILED`, `FAILED (state locked)` |
+  | `apply` | `ok`, `FAILED` |
+  | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
+  | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
+  | `tag-edit` | `ok`, `FAILED` |
+  | `<step>` | `ok`, `FAILED` |
+  | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
+  | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
+  | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
+  | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
+  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` for `deployment` |
+
+  Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
+  follows the other when something was left behind). Errors in the arguments or inputs go to
+  stderr (`lifecycle: ...`), never stdout.
+
+## `assignment-replacements.sh`
+
+`assignment-replacements.sh PLAN_JSON` fails when a plan replaces a role assignment delete-first.
+Azure can leave the principal without working rights for up to about 25 minutes after its
+assignment is deleted and recreated at the same scope, even though the new one exists at once. A
+replaced assignment must be planned create-then-delete (`create_before_destroy`).
+
+It also fails when an assignment is deleted at one address and created at another with the same
+scope and principal (a renamed resource or `for_each` key without a `moved` block), because
+Terraform does not order the two.
+
+Give it `terraform show -json` of each least-privilege plan that may replace assignments: the
+upgrade from the last release, and the move to and from a shared role set. It needs a plan;
+state JSON is refused. Stdout masks `for_each` keys.
+
+## `tripwire/scan.sh`
+
+Scans the Terraform logs for refused Azure calls, using a fixed-string match against
+`tripwire/azure-patterns.txt`: management-plane refusals, plus data-plane (storage, Key Vault),
+Microsoft Graph and Azure Policy ones. Most least-privilege gaps are only warnings to Terraform, so
+any hit fails the run, even when Terraform succeeded.
+
+```
+ci/tripwire/scan.sh -m <log dir>/MANIFEST.sha256
+```
+
+With `-m` it checks every listed log against its digest first and scans only the `*.tf.log` and
+`*.stderr` files the manifest lists, never whatever else is in the directory. It does not scan the
+script's own logs (`az-login.log`, `hold.log`, `float-reattach.log`); a refusal there fails the
+step that made the call instead.
+
+- **Exit codes:** `0` clean, `1` refused calls found, `2` unreadable input, a digest mismatch, every
+  input empty, or no patterns.
+- **Output:** stdout carries only counts and the refused actions that look like Azure operation
+  names (anything else is counted, not printed), so it is safe for a public log. The complete list
+  of stdout lines:
+  - `tripwire: clean (<n> non-empty of <n> files scanned)`
+  - `tripwire: <n> refused-call line(s); Azure operations refused:`
+  - one line per refused action: spaces, a count, a space, then either an operation name matching
+    `^[A-Za-z][A-Za-z0-9]*(\.[A-Za-z0-9]+)+(/[A-Za-z0-9._-]+)+$` (at most 200 characters) or
+    `(text withheld: not an Azure operation name)`
+  - `  (no action named in the matching lines, e.g. a data-plane, Graph or policy refusal; read the hits file)`
+  - `tripwire: scrubbed lines in the hits file (do not upload from a public repository)`
+
+  Errors (exit 2) go to stderr. The matching
+  lines go to a new mode-0600 file under `RUNNER_TEMP` (or `-o`; one is required); never upload
+  that file from a public repository.
+- **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
+  the Azure Activity Log, so the provider log is the only record.
+
+## `tests/test-wait-for-private-endpoints.sh`
+
+Tests `hooks/wait-for-private-endpoints.sh` with no cloud access. Each case builds a script shaped
+like the provider's provisioner boot script (the variables it sets above the pre_run hook point,
+optionally an earlier chained hook, then the hook text with carriage returns stripped) and runs it
+under `bash -xe` and again under `bash -xeu -o pipefail`. Fake `getent` and `sleep` commands on
+`PATH` script the DNS answers per wait round and end a run that keeps waiting. It also runs
+`bash -n` and `tools/validate-hooks.sh` on the hook and on the shipped provisioner chain.
+
+```
+ci/tests/test-wait-for-private-endpoints.sh
+```
+
+Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1 on any failure.

@@ -19,9 +19,12 @@
 # key_vault_id                  - (OPTIONAL) Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one.
 # provisioner_identity_id       - (OPTIONAL) Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one.
 # provisioner_vm_type           - (OPTIONAL) Azure VM size for the provisioner instance (used during deploy operations). Defaults to the provider's built-in default.
-# ssh_public_key_path           - (OPTIONAL) Path to a local SSH public key file for SSH access to cluster nodes. ie: "~/.ssh/id_rsa.pub"
+# ssh_public_key_id             - (REQUIRED unless ssh_public_key_path) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
+# ssh_public_key_path           - (LEGACY) Path to a local SSH public key file; prefer ssh_public_key_id. ie: "~/.ssh/id_rsa.pub"
 # tags                          - (OPTIONAL) Tags to apply to all Azure resources created for this cluster.
 #subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
+#ssh_public_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.Compute/sshPublicKeys/my-ssh-key"
+# ssh_public_key_path = "~/.ssh/id_rsa.pub"   # legacy alternative to ssh_public_key_id
 
 #-----------REQUIRED-------------------
 deployment_name       = "my-deployment"
@@ -40,7 +43,6 @@ custom_image_id          = null
 key_vault_id             = null
 provisioner_identity_id  = null
 provisioner_vm_type      = null
-ssh_public_key_path      = null
 tags = {
   owner      = "smith"
   department = "it"
@@ -117,6 +119,7 @@ soft_capacity_limit_tb          = 100
 #                           The included hooks/wait-for-rhel-entitlement.sh (as pre_run_file) blocks RHEL BYOS node boot until subscription content is available; see hooks/readme.md.
 # provisioner_hooks_files - OPTIONAL: Advanced use only.  Hooks run pre-deploy or post-cluster-formation on the provisioner.  override_file completely replaces the boot script. Executed on every boot cycle.  See the docs.
 # hooks_apply_watch       - OPTIONAL: While hooks are wired, print their "[<hook_name>] ..." serial-console lines into the apply output (needs the az CLI). Default = true.
+# hooks_watch_shell       - OPTIONAL: Shell for that watch: "bash" (Linux, macOS), "powershell" or "pwsh" (Windows). Null = powershell on Windows, bash elsewhere.
 node_hooks_files = {
   pre_run_file  = null
   post_run_file = null
@@ -130,22 +133,23 @@ provisioner_hooks_files = {
 }
 
 hooks_apply_watch = true
+hooks_watch_shell = null
 
 # ****************************** OPTIONAL ADVANCED SETTINGS *****************************
 # disable_appconfig_public_network_access - (OPTIONAL) Disable public network access to the App Configuration instance the provider creates.
 # disable_keyvault_public_network_access  - (OPTIONAL) Disable public network access to the Key Vault the provider creates.
 # networking_mode                         - (OPTIONAL) Network management mode for cluster nodes ("host_managed" default or "qumulo_managed").
 # nsg_allow_ingress_icmp                  - (OPTIONAL) Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics.
-# persistent_storage_resource_group       - (OPTIONAL) Resource group containing persistent storage accounts and Key Vault, if different from resource_group_name.
+# persistent_storage_resource_group       - (OPTIONAL) For clusters adopted from azure-terraform-cnq only: where their storage accounts already live. Leave null for a new cluster.
 # private_link_appconfig_dns_zone_id      - (OPTIONAL) Resource ID of the privatelink.azconfig.io private DNS zone.
 # private_link_keyvault_dns_zone_id       - (OPTIONAL) Resource ID of the privatelink.vaultcore.azure.net private DNS zone.
 # marketplace_image / provisioner_marketplace_image - (OPTIONAL) Azure Marketplace image specs. Defaults to Ubuntu if unset. See examples/azure-rhel.tf for a populated RHEL 8/9 example, e.g.:
 #   marketplace_image = [{ publisher = "RedHat", offer = "RHEL", sku = "9-lvm-gen2", version = "latest" }]
 # naming                                  - (OPTIONAL) Custom naming templates for Azure resources.
-# nexus_api_token_or_keyvault_secret_id   - (OPTIONAL) Qumulo Nexus API token (provider-level), as plaintext, a Key Vault secret resource ID, or a Key Vault secret
-#                                            URI -- resolved the same way as admin_pwd_or_keyvault_secret_id. When set, auto-mints a per-cluster Nexus registration
-#                                            key and onboards to Nexus Fleet automatically.
-# nexus_account_id                        - (OPTIONAL) Qumulo Nexus organization ID (provider-level). Only relevant when nexus_api_token_or_keyvault_secret_id is set; omit to auto-resolve from the token.
+# nexus_api_token_or_keyvault_secret_id   - (REQUIRED unless QUMULO_NEXUS_API_TOKEN is set) Qumulo Nexus API token (provider-level), as plaintext, a Key Vault
+#                                            secret resource ID, or a Key Vault secret URI -- resolved the same way as admin_pwd_or_keyvault_secret_id. The provider
+#                                            requires a token (1.4.24+); it auto-mints a per-cluster Nexus registration key and onboards to Nexus Fleet.
+# nexus_account_id                        - (OPTIONAL) Qumulo Nexus organization ID (provider-level). Omit to auto-resolve from the token.
 # disable_appconfig_public_network_access = true
 # disable_keyvault_public_network_access  = true
 networking_mode                       = null

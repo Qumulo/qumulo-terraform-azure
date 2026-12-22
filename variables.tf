@@ -356,6 +356,18 @@ variable "hooks_apply_watch" {
   default     = true
 }
 
+variable "hooks_watch_shell" {
+  description = "OPTIONAL: Which shell runs the apply-side hook watch (see hooks_apply_watch): \"bash\" on Linux and macOS, \"powershell\" (Windows PowerShell 5.1) or \"pwsh\" (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.hooks_watch_shell == null || contains(["bash", "powershell", "pwsh"], var.hooks_watch_shell)
+    error_message = "hooks_watch_shell must be \"bash\", \"powershell\", \"pwsh\", or null for automatic selection."
+  }
+}
+
 variable "key_vault_id" {
   description = "OPTIONAL: Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one."
   type        = string
@@ -438,14 +450,14 @@ variable "networking_mode" {
 }
 
 variable "nexus_account_id" {
-  description = "OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Only relevant when nexus_api_token_or_keyvault_secret_id is set; omit to let the provider auto-resolve the organization from the token's binding."
+  description = "OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Omit to let the provider auto-resolve the organization from the token's binding."
   type        = number
   default     = null
   nullable    = true
 }
 
 variable "nexus_api_token_or_keyvault_secret_id" {
-  description = "OPTIONAL: Qumulo Nexus API token, provided as plaintext, an Azure Key Vault secret resource ID (<key_vault_resource_id>/secrets/<secret_name>), or a Key Vault secret URI (https://<vault>.vault.azure.net/secrets/<secret_name>/<version>). Resolved the same way as admin_pwd_or_keyvault_secret_id -- see that variable for the URI-version caveat. When set, the provider auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus Fleet automatically. Leave null to skip Nexus onboarding entirely. Best practice is to store the token (it is long-lived) in Key Vault and reference it here rather than passing plaintext."
+  description = "REQUIRED unless QUMULO_NEXUS_API_TOKEN is set in the environment: the qumulo provider refuses to run without a Nexus API token (since provider 1.4.24). Qumulo Nexus API token, provided as plaintext, an Azure Key Vault secret resource ID (<key_vault_resource_id>/secrets/<secret_name>), or a Key Vault secret URI (https://<vault>.vault.azure.net/secrets/<secret_name>/<version>). Resolved the same way as admin_pwd_or_keyvault_secret_id -- see that variable for the URI-version caveat. The provider auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus Fleet automatically. Null is accepted only so the token can come from QUMULO_NEXUS_API_TOKEN instead; with neither, plan fails with \"Missing Nexus API token\". Best practice is to store the token (it is long-lived) in Key Vault and reference it here rather than passing plaintext."
   type        = string
   sensitive   = true
   default     = null
@@ -535,7 +547,7 @@ variable "nsg_allow_ingress_icmp" {
 }
 
 variable "persistent_storage_resource_group" {
-  description = "OPTIONAL: Resource group containing persistent storage accounts and Key Vault, if different from resource_group_name."
+  description = "OPTIONAL: For clusters adopted from azure-terraform-cnq only: the resource group where that cluster's persistent storage accounts already live, when it differs from resource_group_name. It does not place anything: a new cluster's storage accounts and Key Vault are always created in resource_group_name. Leave it null for a new cluster; setting it there makes later updates and destroy look for the accounts in the wrong group and refuse to run."
   type        = string
   default     = null
   nullable    = true
@@ -660,11 +672,34 @@ variable "soft_capacity_limit_tb" {
   nullable    = false
 }
 
-variable "ssh_public_key_path" {
-  description = "OPTIONAL: Path to a local SSH public key file for SSH access to cluster nodes, e.g. \"~/.ssh/id_rsa.pub\". The file's contents are read and passed to the provider; \"~\" is expanded to the home directory. Do not set this to the key content itself."
+variable "ssh_public_key_id" {
+  description = "REQUIRED unless the legacy ssh_public_key_path is set: Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) whose public key is installed on the cluster nodes, e.g. \"/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>\". This is the preferred way to supply the key. Create one with az sshkey create, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in azure_subscription_id. Exactly one of this and ssh_public_key_path must be set."
   type        = string
   default     = null
   nullable    = true
+  validation {
+    condition     = var.ssh_public_key_id == null || can(regex("^/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/sshPublicKeys/[^/]+$", var.ssh_public_key_id))
+    error_message = "ssh_public_key_id must be the resource ID of an Azure SSH key: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>."
+  }
+  validation {
+    condition     = var.ssh_public_key_id == null || startswith(lower(var.ssh_public_key_id), lower("/subscriptions/${var.azure_subscription_id}/"))
+    error_message = "ssh_public_key_id must be in azure_subscription_id; the azurerm provider reads it from that subscription."
+  }
+  validation {
+    condition     = (var.ssh_public_key_id != null) != (var.ssh_public_key_path != null)
+    error_message = "Set exactly one of ssh_public_key_id or ssh_public_key_path: the cluster nodes need an SSH public key."
+  }
+}
+
+variable "ssh_public_key_path" {
+  description = "LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. \"~/.ssh/id_rsa.pub\", kept for configurations written before ssh_public_key_id existed. Prefer ssh_public_key_id; exactly one of the two must be set. The file's contents are read on the host running Terraform and passed to the provider; \"~\" is expanded to the home directory. Do not set this to the key content itself."
+  type        = string
+  default     = null
+  nullable    = true
+  validation {
+    condition     = var.ssh_public_key_path == null || fileexists(pathexpand(var.ssh_public_key_path))
+    error_message = "ssh_public_key_path must name a file that exists on the host running Terraform (\"~\" is expanded). The file's contents are sent to the provider; do not set this to the key itself."
+  }
 }
 
 variable "storage_class" {

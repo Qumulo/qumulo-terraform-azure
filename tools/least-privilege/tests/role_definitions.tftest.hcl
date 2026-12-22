@@ -1,0 +1,138 @@
+# Plan-only tests with a mocked azurerm provider: no Azure access needed.
+# Run from tools/least-privilege: terraform init -backend=false && terraform test
+
+mock_provider "azurerm" {
+  # Mocked values are known at plan time, so plan-only runs can check computed attributes.
+  override_during = plan
+
+  mock_resource "azurerm_user_assigned_identity" {
+    defaults = {
+      principal_id = "11111111-2222-3333-4444-555555555555"
+      id           = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cnq-rg-deployer"
+    }
+  }
+  mock_resource "azurerm_resource_group" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg" }
+  }
+  mock_data "azurerm_resource_group" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-storage-rg" }
+  }
+}
+
+variables {
+  azure_subscription_id = "00000000-0000-0000-0000-000000000000"
+  location              = "westus2"
+  resource_group_name   = "cnq-rg"
+  subnet_id             = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/cnq"
+}
+
+run "default_creates_its_own_roles" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer) == 1 && length(azurerm_role_definition.cluster_node) == 1
+    error_message = "Without role_definitions the module must create its own roles, as before."
+  }
+
+  assert {
+    condition     = azurerm_role_definition.deployer[0].name == "Qumulo CNQ Deployer (cnq-rg)"
+    error_message = "Role names must not change for existing users."
+  }
+
+  assert {
+    condition     = contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.Compute/proximityPlacementGroups/read")
+    error_message = "The Deployer role must carry the shared permission list."
+  }
+}
+
+run "deployer_assignment_is_conditioned" {
+  command = plan
+
+  assert {
+    condition     = azurerm_role_assignment.deployer_resource_group.condition_version == "2.0" && strcontains(azurerm_role_assignment.deployer_resource_group.condition, "516239f1-63e1-4d78-a4de-a74fb236a071")
+    error_message = "The Deployer assignment must carry the role-assignment condition."
+  }
+}
+
+run "supplied_roles_create_none" {
+  command = plan
+
+  variables {
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/AAAAAAAA-0000-0000-0000-000000000005"
+    }
+  }
+
+  # The mocked data source grants everything, so the rights check passes.
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Shared"
+      permissions = [{ actions = ["*"], not_actions = [], data_actions = ["*"], not_data_actions = [] }]
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer) == 0 && length(azurerm_role_definition.cluster_node) == 0
+    error_message = "With role_definitions the module must create no roles."
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.node_nics.role_definition_id == "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/aaaaaaaa-0000-0000-0000-000000000005"
+    error_message = "A supplied resource ID must be normalised to the subscription-scoped form."
+  }
+}
+
+run "supplied_roles_missing_storage_refused" {
+  command = plan
+
+  variables {
+    persistent_storage_resource_group = "cnq-storage-rg"
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "aaaaaaaa-0000-0000-0000-000000000005"
+    }
+  }
+
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Shared"
+      permissions = [{ actions = ["*"], not_actions = [], data_actions = ["*"], not_data_actions = [] }]
+    }
+  }
+
+  expect_failures = [var.role_definitions]
+}
+
+run "supplied_role_lacking_rights_refused" {
+  command = plan
+
+  variables {
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "aaaaaaaa-0000-0000-0000-000000000005"
+    }
+  }
+
+  # Grants Compute but excludes placement-group reads via NotActions.
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Too narrow"
+      permissions = [{ actions = ["Microsoft.Compute/*"], not_actions = ["Microsoft.Compute/proximityPlacementGroups/*"], data_actions = [], not_data_actions = [] }]
+    }
+  }
+
+  expect_failures = [data.azurerm_role_definition.supplied]
+}

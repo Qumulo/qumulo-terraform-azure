@@ -1,0 +1,16 @@
+# Refused-call tripwire patterns for Azure: one fixed string per line, matched case-sensitively
+# with grep -F. Blank lines and lines starting with # are ignored. Add patterns only by commit.
+AuthorizationFailed
+LinkedAuthorizationFailed
+missing_permission
+StatusCode=403
+"status": 403
+Forbidden
+does not have authorization to perform action
+does not have permission to perform action
+# Data plane (storage, Key Vault), Microsoft Graph, and Azure Policy refusals
+AuthorizationPermissionMismatch
+ForbiddenByRbac
+ForbiddenByPolicy
+Authorization_RequestDenied
+RequestDisallowedByPolicy
