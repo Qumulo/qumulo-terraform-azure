@@ -50,6 +50,7 @@ variables {
   node_count                      = 3
   resource_group_name             = "rg-qumulo-test"
   subnet_id                       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
+  ssh_public_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-key-rg/providers/Microsoft.Compute/sshPublicKeys/my-key"
   vm_type                         = "Standard_L8s_v4"
 }
 
