@@ -136,3 +136,41 @@ run "supplied_role_lacking_rights_refused" {
 
   expect_failures = [data.azurerm_role_definition.supplied]
 }
+
+run "neuralsearch_off_adds_nothing" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_resource_group.search) == 0 && length(azurerm_role_assignment.deployer_search) == 0 && length(azurerm_role_definition.deployer[0].assignable_scopes) == 1
+    error_message = "Without ns_provision the module must not touch a search resource group."
+  }
+}
+
+run "neuralsearch_grants_the_deployer_its_group" {
+  command = plan
+
+  variables {
+    ns_provision = true
+  }
+
+  override_resource {
+    target          = azurerm_resource_group.search
+    override_during = plan
+    values          = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg-search" }
+  }
+
+  assert {
+    condition     = azurerm_resource_group.search[0].name == "cnq-rg-search"
+    error_message = "The search resource group must have the provider's default name."
+  }
+
+  assert {
+    condition     = endswith(azurerm_role_assignment.deployer_search[0].scope, "/cnq-rg-search") && azurerm_role_assignment.deployer_search[0].condition == azurerm_role_assignment.deployer_resource_group.condition
+    error_message = "The deployer must hold its role on the search group under the same condition."
+  }
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer[0].assignable_scopes) == 2 && contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.Compute/virtualMachines/runCommand/action")
+    error_message = "The Deployer role must be assignable on the search group and allow Run Command."
+  }
+}

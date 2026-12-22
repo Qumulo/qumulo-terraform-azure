@@ -27,6 +27,8 @@ locals {
           #Polling the provisioner's monitoring-agent install (and Threat Detection's SSH extension) reads
           #the extension; without it the provider warns and loses log streaming confirmation.
           "Microsoft.Compute/virtualMachines/extensions/read",
+          #The provider follows the NeuralSearch appliance's first boot through Azure Run Command.
+          "Microsoft.Compute/virtualMachines/runCommand/action",
           "Microsoft.Compute/disks/read",
           "Microsoft.Compute/disks/write",
           "Microsoft.Compute/disks/delete",

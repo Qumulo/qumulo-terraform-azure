@@ -138,6 +138,9 @@ lock_account=$(printf '%s\n' "$LP_BACKEND" | sed -n 's/^[[:space:]]*storage_acco
 tfvar() { printf '%s\n' "$LP_TFVARS" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
 rg=$(tfvar resource_group_name)
 storage_rg=$(tfvar persistent_storage_resource_group)
+# The provider puts the NeuralSearch appliance in <resource group>-search.
+search_rg=""
+if printf '%s\n' "$LP_TFVARS" | grep -E '^[[:space:]]*ns_provision[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$' >/dev/null; then search_rg="$rg-search"; fi
 [[ "$rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has no valid resource_group_name"
 [ -z "$storage_rg" ] || [[ "$storage_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid persistent_storage_resource_group"
 want_floats=$(printf '%s\n' "$LP_TFVARS" | sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' | tail -1)
@@ -352,6 +355,10 @@ check_group() { # $1 resource group: anything tagged with this run attempt, or n
   if ! left=$(timeout 300 az resource list -g "$g" \
         --query "[?tags.ci_run=='$run_tag' || name=='$name' || starts_with(name, '$name-')].[type, name]" \
         -o tsv 2>>"$log_dir/leftovers.stderr"); then
+    # The provider deletes the search group when it created it, and a group that is gone holds nothing.
+    if [ "$label" = search ] && [ "$(az group exists -n "$g" 2>>"$log_dir/leftovers.stderr")" = false ]; then
+      step leftovers "none in the $label group"; return
+    fi
     step leftovers "UNKNOWN in the $label group (listing failed)"; leak=1; return
   fi
   if [ -n "$left" ]; then
@@ -385,6 +392,7 @@ finish() {
     az_login >>"$log_dir/az-login.log" 2>&1 || true
     check_group "$rg" deployment
     [ -n "$storage_rg" ] && check_group "$storage_rg" storage
+    [ -n "$search_rg" ] && check_group "$search_rg" search
   fi
   release_lock
   [ -n "$refresher" ] && kill "$refresher" 2>/dev/null

@@ -258,7 +258,7 @@ ns_vm_type     = null # null keeps the provider default, Standard_D16as_v5
 
 ### Resource group
 
-The appliance is created in its own resource group, `<resource_group_name>-search`, and not in the cluster resource group. The cluster resource group must stay dedicated to the cluster (see the floating-IP reconciler note in `main.tf`), so the wrapper never sets `resource_group_name` on the appliance. Deletion protection follows `deletion_protection`. When it is `true`, the appliance VM carries a CanNotDelete lock and `terraform destroy` is refused until you set it to `false` and apply.
+The appliance is created in its own resource group, `<resource_group_name>-search`, and not in the cluster resource group. The cluster resource group must stay dedicated to the cluster (see the floating-IP reconciler note in `main.tf`), so the wrapper never sets `resource_group_name` on the appliance. A deployer set up with [`tools/least-privilege`](tools/least-privilege/README.md) needs rights on this group too: re-apply that module with `ns_provision = true` first. Deletion protection follows `deletion_protection`. When it is `true`, the appliance VM carries a CanNotDelete lock and `terraform destroy` is refused until you set it to `false` and apply.
 
 ### Cost
 

@@ -125,6 +125,13 @@ variable "deletion_protection" {
   default     = false
 }
 
+variable "ns_provision" {
+  description = "The wrapper's ns_provision. When true, the deployer also gets the Qumulo CNQ Deployer role on the NeuralSearch appliance's resource group, <resource_group_name>-search, which is created here unless create_resource_group is false."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "key_vault_id" {
   description = "OPTIONAL: Resource ID of a customer-managed Key Vault (the wrapper's key_vault_id). Key Vault grants are scoped to it instead of the deployment resource group."
   type        = string
