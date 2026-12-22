@@ -13,8 +13,10 @@ locals {
 
   resource_group_id = var.create_resource_group ? azurerm_resource_group.deployment[0].id : data.azurerm_resource_group.deployment[0].id
 
-  #The provider puts the NeuralSearch appliance in <resource_group_name>-search.
-  search_resource_group_id = !var.ns_provision ? null : (var.create_resource_group ? azurerm_resource_group.search[0].id : data.azurerm_resource_group.search[0].id)
+  #The NeuralSearch appliance's group. The provider's default name is <resource_group_name>-search.
+  search_resource_group_name   = coalesce(var.ns_resource_group_name, "${var.resource_group_name}-search")
+  create_search_resource_group = coalesce(var.create_ns_resource_group, var.create_resource_group)
+  search_resource_group_id     = !var.ns_provision ? null : (local.create_search_resource_group ? azurerm_resource_group.search[0].id : data.azurerm_resource_group.search[0].id)
 
   persistent_storage_scope = var.persistent_storage_resource_group == null ? null : data.azurerm_resource_group.persistent_storage[0].id
 
@@ -94,17 +96,24 @@ data "azurerm_resource_group" "deployment" {
 #Created here because the deployer's rights are per resource group: it cannot create the group itself.
 #The provider uses a group that exists, and leaves it in place on destroy.
 resource "azurerm_resource_group" "search" {
-  count = var.ns_provision && var.create_resource_group ? 1 : 0
+  count = var.ns_provision && local.create_search_resource_group ? 1 : 0
 
-  name     = "${var.resource_group_name}-search"
+  name     = local.search_resource_group_name
   location = var.location
   tags     = var.tags
 }
 
 data "azurerm_resource_group" "search" {
-  count = var.ns_provision && !var.create_resource_group ? 1 : 0
+  count = var.ns_provision && !local.create_search_resource_group ? 1 : 0
 
-  name = "${var.resource_group_name}-search"
+  name = local.search_resource_group_name
+
+  lifecycle {
+    postcondition {
+      condition     = lower(replace(self.location, " ", "")) == lower(replace(var.location, " ", ""))
+      error_message = "The NeuralSearch resource group must be in the cluster's region: the provider creates the appliance in the group's region, and it needs the cluster's virtual network."
+    }
+  }
 }
 
 data "azurerm_resource_group" "persistent_storage" {

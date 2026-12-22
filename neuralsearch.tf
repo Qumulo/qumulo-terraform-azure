@@ -21,13 +21,13 @@
 #SOFTWARE.
 
 #Optional Qumulo NeuralSearch appliance. It is a single VM placed in the cluster's VNet and
-#subnet. It lives in its own resource group, <cluster_rg>-search, and serves a web UI on
+#subnet. It lives in its own resource group, <cluster_rg>-search by default, and serves a web UI on
 #TCP 443 at its private IP. The VM needs outbound HTTPS at first boot. SSH (user qsadmin)
 #is available only when ssh_public_key_path is set.
 #
-#resource_group_name is deliberately not set. The provider default <cluster_rg>-search keeps
-#the appliance out of the cluster resource group, which the floating-IP reconciler
-#check in main.tf requires to stay dedicated to the cluster.
+#With ns_resource_group_name null, the provider uses <cluster_rg>-search. The variable refuses
+#the cluster resource group, which the floating-IP reconciler check in main.tf requires to stay
+#dedicated to the cluster.
 resource "qumulo_neuralsearch_azure" "search" {
   count    = var.ns_provision ? 1 : 0
   provider = qumulo
@@ -35,6 +35,7 @@ resource "qumulo_neuralsearch_azure" "search" {
   allow_cidrs         = var.ns_allow_cidrs
   cluster_reference   = qumulo_filesystem_azure.cluster.cluster_reference
   deletion_protection = var.deletion_protection
+  resource_group_name = var.ns_resource_group_name
   ssh_public_key      = local.ssh_public_key
   tags                = var.tags
   vm_type             = var.ns_vm_type

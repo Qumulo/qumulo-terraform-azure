@@ -243,9 +243,10 @@ Qumulo NeuralSearch is a single-VM search appliance that indexes the files on th
 Set these variables in `terraform.tfvars`. See `examples/azure-neuralsearch.tf` for a complete example.
 
 ```hcl
-ns_provision   = true
-ns_allow_cidrs = null # null keeps the VirtualNetwork service tag
-ns_vm_type     = null # null keeps the provider default, Standard_D16as_v5
+ns_provision           = true
+ns_resource_group_name = null # null keeps <resource_group_name>-search
+ns_allow_cidrs         = null # null keeps the VirtualNetwork service tag
+ns_vm_type             = null # null keeps the provider default, Standard_D16as_v5
 ```
 
 `ns_allow_cidrs` sets which CIDR blocks may reach the UI on TCP 443. The default `VirtualNetwork` service tag covers the cluster VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute. Setting CIDRs replaces the tag. The appliance has no public IP.
@@ -258,7 +259,7 @@ ns_vm_type     = null # null keeps the provider default, Standard_D16as_v5
 
 ### Resource group
 
-The appliance is created in its own resource group, `<resource_group_name>-search`, and not in the cluster resource group. The cluster resource group must stay dedicated to the cluster (see the floating-IP reconciler note in `main.tf`), so the wrapper never sets `resource_group_name` on the appliance. A deployer set up with [`tools/least-privilege`](tools/least-privilege/README.md) needs rights on this group too: re-apply that module with `ns_provision = true` first. Deletion protection follows `deletion_protection`. When it is `true`, the appliance VM carries a CanNotDelete lock and `terraform destroy` is refused until you set it to `false` and apply.
+The appliance is created in its own resource group, `<resource_group_name>-search` unless you set `ns_resource_group_name`. The provider creates the group if it does not exist, and never changes or deletes one that does. An existing group must be in the cluster's region, because the appliance is created in the group's region. The cluster resource group must stay dedicated to the cluster (see the floating-IP reconciler note in `main.tf`), so the wrapper refuses it here. A deployer set up with [`tools/least-privilege`](tools/least-privilege/README.md) needs rights on this group too: re-apply that module with `ns_provision = true` first. Deletion protection follows `deletion_protection`. When it is `true`, the appliance VM carries a CanNotDelete lock and `terraform destroy` is refused until you set it to `false` and apply.
 
 ### Cost
 
@@ -285,7 +286,7 @@ Password login is disabled. There are two ways in.
 
 ### Limitations
 
-`qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_vm_type` or `ssh_public_key_path` replaces the appliance.
+`qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_resource_group_name` or `ssh_public_key_path` replaces the appliance. Changing `ns_vm_type` resizes it in place with qumulo provider 1.4.32 or later (search is down for about 5 to 10 minutes) and replaces it with earlier versions.
 
 ## Terraform Documentation
 
@@ -346,7 +347,8 @@ Password login is disabled. There are two ways in.
 | <a name="input_node_hooks_files"></a> [node\_hooks\_files](#input\_node\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into each node's boot script at pre\_run\_file / post\_run\_file anchors. Runs only on first boot. `override_file` replaces the entire node boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
 | <a name="input_node_replacement_when_changed"></a> [node\_replacement\_when\_changed](#input\_node\_replacement\_when\_changed) | OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Edit it to any new value (e.g. today's date, a short note) with no other change to force a full cluster replace: every node rebuilt one at a time, same `vm_type` and `node_count`. Use it to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Requires a provider version that ships `node_replacement_when_changed` on `qumulo_filesystem_azure`. | `string` | `null` | no |
 | <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag. | `list(string)` | `null` | no |
-| <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate <resource\_group\_name>-search resource group. Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
+| <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns\_resource\_group\_name). Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
+| <a name="input_ns_resource_group_name"></a> [ns\_resource\_group\_name](#input\_ns\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource\_group\_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group. | `string` | `null` | no |
 | <a name="input_ns_vm_type"></a> [ns\_vm\_type](#input\_ns\_vm\_type) | OPTIONAL: Azure VM size for the NeuralSearch appliance. Null keeps the provider default, Standard_D16as_v5. | `string` | `null` | no |
 | <a name="input_nsg_allow_ingress_icmp"></a> [nsg\_allow\_ingress\_icmp](#input\_nsg\_allow\_ingress\_icmp) | OPTIONAL: Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics. | `bool` | `false` | no |
 | <a name="input_persistent_storage_resource_group"></a> [persistent\_storage\_resource\_group](#input\_persistent\_storage\_resource\_group) | OPTIONAL: For clusters adopted from azure-terraform-cnq only: the resource group where that cluster's persistent storage accounts already live, when it differs from resource\_group\_name. It does not place anything: a new cluster's storage accounts and Key Vault are always created in resource\_group\_name. Leave it null for a new cluster; setting it there makes later updates and destroy look for the accounts in the wrong group and refuse to run. | `string` | `null` | no |

@@ -527,10 +527,27 @@ variable "ns_allow_cidrs" {
 }
 
 variable "ns_provision" {
-  description = "OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate <resource_group_name>-search resource group. Requires qumulo provider 1.4.26 or later."
+  description = "OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns_resource_group_name). Requires qumulo provider 1.4.26 or later."
   type        = bool
   default     = false
   nullable    = false
+}
+
+variable "ns_resource_group_name" {
+  description = "OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource_group_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.ns_resource_group_name == null || (can(regex("^[a-zA-Z0-9._()-]{1,90}$", var.ns_resource_group_name)) && !endswith(coalesce(var.ns_resource_group_name, "-"), "."))
+    error_message = "ns_resource_group_name must be a valid Azure resource group name: 1-90 characters of letters, digits, periods, underscores, hyphens, or parentheses, not ending in a period."
+  }
+
+  validation {
+    condition     = lower(coalesce(var.ns_resource_group_name, "-")) != lower(var.resource_group_name)
+    error_message = "ns_resource_group_name must not be the cluster's resource_group_name: that group must stay dedicated to the cluster."
+  }
 }
 
 variable "ns_vm_type" {

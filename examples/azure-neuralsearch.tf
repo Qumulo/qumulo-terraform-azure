@@ -1,7 +1,7 @@
 # Example: cluster plus an optional Qumulo NeuralSearch appliance.
 #
 # The appliance is one VM in the cluster's VNet and subnet, placed in its own resource group
-# (<resource_group_name>-search). The subnet needs outbound HTTPS (for example through a NAT
+# (<resource_group_name>-search unless ns_resource_group_name is set). The subnet needs outbound HTTPS (for example through a NAT
 # gateway) to qumulo-neuralsearch.s3.us-west-2.amazonaws.com, get.docker.com, download.docker.com,
 # public.ecr.aws, and the Ubuntu package mirrors, or the apply waits until the provider timeout.
 # The web UI is served on TCP 443 at the appliance's private IP. See README "NeuralSearch (optional)"
@@ -28,6 +28,8 @@ module "cloud_native_qumulo_neuralsearch" {
 
   #------------NEURALSEARCH------------------
   ns_provision = true
+  # Null keeps <resource_group_name>-search.
+  ns_resource_group_name = null
   # Null keeps the VirtualNetwork service tag. Setting CIDRs replaces it.
   ns_allow_cidrs = ["10.0.0.0/8"]
   # Null keeps the provider default, Standard_D16as_v5.

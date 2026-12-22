@@ -107,6 +107,9 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Compute/virtualMachines/extensions/write",
           "Microsoft.Compute/virtualMachines/extensions/read",
           "Microsoft.Compute/virtualMachines/runCommand/action",
+          "Microsoft.Compute/virtualMachines/deallocate/action",
+          "Microsoft.Compute/virtualMachines/start/action",
+          "Microsoft.Compute/virtualMachines/instanceView/read",
           "Microsoft.Compute/disks/read",
           "Microsoft.Compute/disks/write",
           "Microsoft.Compute/disks/delete",
@@ -283,6 +286,9 @@ Why each block:
   by running a command on its VM. `runCommand/action` runs commands as root on
   any VM in the group, cluster nodes included; `extensions/write`, which every
   deployment needs, already allows as much.
+- **Deallocate, start, instance view.** A change of the wrapper's `ns_vm_type`
+  resizes the NeuralSearch appliance in place: the provider stops its VM,
+  changes the size, and starts it again.
 
 ## Step 4: Custom role "Qumulo CNQ Deployer Subscription" (subscription)
 
@@ -616,7 +622,8 @@ executor automatically; in the Portal, add yourself here.)
   fails without them. Also move the node identity's Storage Blob Data Reader to
   that group.
 - **NeuralSearch** (wrapper `ns_provision`): the appliance lives in a resource
-  group of its own, `<resource-group>-search`. Create that group, add it to the
+  group of its own, the wrapper's `ns_resource_group_name` or by default
+  `<resource-group>-search`. Create that group if it does not exist, add it to the
   `assignableScopes` of the step 3 role, and assign the role to the deployer
   there too, with the same condition as on the deployment resource group. The
   deployer cannot create the group itself.

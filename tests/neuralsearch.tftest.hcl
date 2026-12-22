@@ -82,9 +82,9 @@ run "enabled" {
 
   assert {
     #resource_group_name is optional and computed, so its planned value is unknown and cannot
-    #be compared to null. Guard the configuration source instead.
-    condition     = !can(regex("(?m)^\\s*resource_group_name\\s*=", file("${path.module}/neuralsearch.tf")))
-    error_message = "neuralsearch.tf must not set resource_group_name, so the appliance is created in <cluster_rg>-search and not in the cluster resource group."
+    #be compared to null. Check the variable it is set from instead.
+    condition     = var.ns_resource_group_name == null
+    error_message = "ns_resource_group_name must default to null, so the appliance is created in <cluster_rg>-search."
   }
 
   assert {
@@ -110,4 +110,40 @@ run "enabled_with_allow_cidrs" {
     condition     = qumulo_neuralsearch_azure.search[0].allow_cidrs == toset(["10.20.0.0/16"])
     error_message = "ns_allow_cidrs must pass through to the appliance's allow_cidrs."
   }
+}
+
+run "enabled_in_a_named_resource_group" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "rg-search-apps"
+  }
+
+  assert {
+    condition     = qumulo_neuralsearch_azure.search[0].resource_group_name == "rg-search-apps"
+    error_message = "ns_resource_group_name must pass through to the appliance's resource_group_name."
+  }
+}
+
+run "the_cluster_resource_group_is_refused" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "RG-Qumulo-Test"
+  }
+
+  expect_failures = [var.ns_resource_group_name]
+}
+
+run "an_invalid_resource_group_name_is_refused" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "ends-with-a-period."
+  }
+
+  expect_failures = [var.ns_resource_group_name]
 }

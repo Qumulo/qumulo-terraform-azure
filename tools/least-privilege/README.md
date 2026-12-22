@@ -96,7 +96,8 @@ VM.
 
 The shared deployment values -- subscription, subnet, resource group, location,
 tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
-`persistent_storage_resource_group`, `ns_provision`, `custom_image_id`
+`persistent_storage_resource_group`, `ns_provision`,
+`ns_resource_group_name`, `custom_image_id`
 (which also supplies the provisioner's image), `ssh_public_key_id`, and the `*_private_dns_zone_id` zones -- are
 inherited from the wrapper's
 top-level `terraform.tfvars`: this module declares the same variable names, so
@@ -262,10 +263,12 @@ here is configured for that subscription only).
 - The optional threat-detection feature is not covered; it additionally needs
   the AAD SSH extension and a dedicated vault.
 - NeuralSearch (`ns_provision`) lives in its own resource group,
-  `<resource_group_name>-search`. This module creates that group, or with
-  `create_resource_group = false` expects it to exist, and gives the deployer
-  the same role there. Apply this module before the wrapper apply that turns
-  `ns_provision` on. The provider leaves the group in place on destroy.
+  `ns_resource_group_name` or by default `<resource_group_name>-search`. This
+  module creates that group and gives the deployer the same role there. For a
+  group that already exists set `create_ns_resource_group = false`; left null,
+  it follows `create_resource_group`. Apply this module before the wrapper
+  apply that turns `ns_provision` on. The provider leaves the group in place on
+  destroy.
 - Custom role names are tenant-unique; `name_suffix` (default: the resource
   group name) keeps parallel deployments from colliding.
 - **Node VMs must keep exactly one managed identity**, the node identity this
