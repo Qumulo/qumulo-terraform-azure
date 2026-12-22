@@ -630,7 +630,8 @@ for st in "${steps[@]}"; do
   # A floating-IP shortfall is recorded but does not stop the remaining steps; anything else does.
   [ "$result" = 0 ] || [ "$floats_failed" = 1 ] || break
   n="${st//[=,]/-}"
-  log="step$i-$n"
+  # The tripwire takes plain log names only: lowercase letters, digits, "." and "-".
+  log="step$i-$n"; log=${log,,}; log=${log//_/-}
   case "$st" in
     hold=*) hold_floats "${st#hold=}"; continue ;;
     float-reattach) float_reattach; continue ;;
