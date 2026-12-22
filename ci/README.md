@@ -56,7 +56,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `ci-lock`), and no `listKeys` on the account: an account key would give full control of every
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
-  workflows pass instead of free-form steps. `basic` has none; `topology` is the full sequence below.
+  workflows pass instead of free-form steps. `basic`, which every pull
+  request runs, resizes the cluster's nodes and the NeuralSearch VM; `topology` is the full sequence
+  below.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -78,6 +80,11 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   - `replace`: the wrapper's replace trigger.
   - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
     replaced. The deployer needs Reader on the new key first.
+  - `vm-type=S`: change `vm_type` to another L-series size, which the provider does as a full
+    replacement; fails unless every node VM is a new one of that size and the
+    NeuralSearch VM, if there is one, is untouched.
+  - `ns-vm-type=S`: change `ns_vm_type` to another D-series size; fails unless the NeuralSearch
+    appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
   - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
     every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
     example moving the deployment onto a shared role set, and the later steps run under the new
@@ -132,7 +139,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
   | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
   | `tag-edit` | `ok`, `FAILED` |
-  | `<step>` | `ok`, `FAILED` |
+  | `<step>` | `ok`, `FAILED`, and for `ns-vm-type=S` also `skipped (NeuralSearch is off)` |
+  | `resize` | `ok (<n> node VMs replaced, all <size>)`, `ok (same VM, now <size>)`, `FAILED (see resize-vms.txt)` |
+  | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
