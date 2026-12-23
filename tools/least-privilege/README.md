@@ -121,7 +121,9 @@ Azure allows a role only once per principal and scope. If your identity already
 holds one that this module grants at the same scope, for example from the setup
 guide of the legacy azure-terraform-cnq module, the apply stops with
 `RoleAssignmentExists`. It removes nothing of yours, and you can import the role
-and apply again. To avoid the stop, look before the first apply. Print the
+and apply again. Take the ID from the `az role assignment list` command below:
+the ID in the error message has no hyphens, so an import doesn't accept it. To
+avoid the stop, look before the first apply. Print the
 identity's principal ID, then its roles at each scope in the table:
 
 ```
