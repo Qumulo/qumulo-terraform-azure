@@ -135,6 +135,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   provider = qumulo
 
   admin_password                          = module.secrets.resolved_password
+  air_gapped                              = var.air_gapped
   allow_cidrs                             = local.allow_cidrs
   availability_zones                      = var.availability_zones
   capacity_reservation_group_id           = var.capacity_reservation_group_id
