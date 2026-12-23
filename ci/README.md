@@ -285,3 +285,34 @@ Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there 
 
 `azure-watch.sh newest` finds the provider version, and `azure-watch.sh status` posts the commit status. The
 head of the script describes both. The script needs bash, curl, and jq.
+
+### The schedule: `azure-watch.yml`
+
+Once an hour `azure-watch.sh pass` starts at most one run on `main`, and none while an earlier one is
+unfinished:
+
+1. For a new provider release: `azure.yml` with that version, then `azure-topology.yml`. Each is started once
+   for a release, also when it fails or is cancelled. Only the highest version listed counts as new: one that a
+   higher release overtook before its start, or a later patch of an older line, is not tested. Start it by hand.
+2. Between 22:00 and 03:00 US Pacific time: `azure-topology.yml` with the newest release. It is skipped when a
+   topology run with that release began on `main` that evening, when one began on this commit that day, or
+   when this commit already has a result with it. So a commit that failed is not tested again by itself: start
+   it by hand, for example after an outage. One that ended without a test is tried again the next evening.
+
+After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
+workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.
+
+It also keeps the issue "Azure tests failed on main". Pushes to `main` count for it, and so do runs started
+by hand there:
+
+- When the newest run of either workflow fails, it opens the issue, or adds a comment to the open one.
+- A cancelled run for a named provider version is reported too, when that version has no other result: it is
+  not started again. Re-run it, for example once a role change is approved.
+- It closes the issue when the newest run of both has passed, and not while that run is being run again.
+- A push that changed only documentation does not count, nor does a run with an older provider version than one
+  already tested.
+
+- **To stop it:** disable the workflow `azure-watch` on the Actions page.
+- **To run a pass now:** `gh workflow run azure-watch.yml --ref main`.
+- **After 60 days without activity in the repository** GitHub disables the schedule. Enable it again on the
+  Actions page.

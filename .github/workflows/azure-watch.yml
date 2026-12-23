@@ -1,0 +1,32 @@
+# .github/workflows/azure-watch.yml
+# Every hour: starts the Azure tests of a new provider release and the daily topology on main, at most one run a pass,
+# and keeps one issue about failed runs. ci/azure-watch.sh holds the rules. It never sees the dispatch key.
+name: azure-watch
+on:
+  schedule:
+    - cron: '37 * * * *' # WATCH_CRON
+  workflow_dispatch:
+permissions: {}
+jobs:
+  watch:
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Qumulo/qumulo-terraform-azure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # WATCH_JOB_TIMEOUT
+    concurrency:
+      group: azure-watch
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      statuses: read
+      actions: write # lists the runs, and starts azure.yml and azure-topology.yml on main
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: pass
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/azure-watch.sh pass
