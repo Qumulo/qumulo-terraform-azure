@@ -27,7 +27,11 @@
 #                         request head is on a branch only)
 #   --wait-lock-minutes N how long to wait for the apply lock (0-360, default 0: one try)
 #   The named step lists in ci/presets/ (one --step value per line) are what workflows pass.
-#   Each --step applies one change after the tag edit, in order, and re-plans after it:
+#   One value is no step but says how the cluster starts, and must come first:
+#     start-nodes=N    create the cluster with N nodes (3-24) in place of the inputs' node_count, with a
+#                      made-up cluster_fqdn and, for every node VM, its own value of one tag
+#                      (node_tags). Checked after the create. Without it the inputs decide.
+#   Each other --step applies one change after the tag edit, in order, and re-plans after it:
 #     nodes=N          node_count N (1 or 3-24): a scale, or part of a replacement with zones=
 #     zones=1,2,3      availability_zones (a full replacement)
 #     nodes=N,zones=Z  both in one apply (one replacement)
@@ -40,7 +44,7 @@
 #                      in that size and no node VM changed. Skipped, and said so, when the inputs leave ns_provision off
 #     node-tags        give every node VM its own value of one tag (node_tags) and every other resource
 #                      a shared value; fails unless Azure shows exactly that and no node VM was replaced
-#                      (needs at least 3 nodes, so put it after nodes=3)
+#                      (needs at least 3 nodes)
 #     hold=M           keep the cluster up M minutes (1-60), counting floating IPs every 30 s; fails
 #                      if any count falls short. An admin can change the grants meanwhile (e.g. move
 #                      the deployment onto shared role definitions) and the later steps run under them
@@ -93,7 +97,7 @@ set -uo pipefail
 main() {
 repo="https://github.com/Qumulo/qumulo-terraform-azure.git"
 auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version="" require_merged=0 wait_lock=0
-steps=()
+steps=() start_nodes=""
 
 die() { echo "lifecycle: $*" >&2; exit 3; }
 while [ $# -gt 0 ]; do
@@ -121,7 +125,14 @@ done
 [[ "$attempt" =~ ^[1-9][0-9]{0,2}$ ]] || die "--attempt must be a number without leading zeros"
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
+# start-nodes is part of the create, not a step: it is taken off the list here.
+if [[ "${steps[0]:-}" == start-nodes=* ]]; then
+  start_nodes=${steps[0]#*=}
+  [[ "$start_nodes" =~ ^([3-9]|1[0-9]|2[0-4])$ ]] || die "--step start-nodes=N needs 3 to 24 nodes (got ${steps[0]})"
+  steps=("${steps[@]:1}")
+fi
 for st in "${steps[@]}"; do
+  [[ "$st" != start-nodes* ]] || die "--step start-nodes=N must come once, before every other step"
   [[ "$st" =~ ^(replace|rotate-ssh-key|node-tags|float-reattach|vm-type=Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type=Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
     || die "--step must be replace, rotate-ssh-key, node-tags, hold=M, float-reattach, vm-type=S, ns-vm-type=S, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
   if [ "$st" = rotate-ssh-key ]; then
@@ -308,6 +319,12 @@ terraform {
 EOF
 fi
 
+# The tag that node_tags gives each node VM its own value of; every other resource gets this one value.
+# Empty: the tag is not set.
+window=""
+node_tags_line() { # $1 prefix of the values; 24 of them, so a later nodes= step needs no longer list
+  echo "node_tags = { ci_window = [$(seq -s ', ' -f "\"$1-%g\"" 1 24)] }"
+}
 write_vars() { # $1: an extra tag line, or empty. At most 14 tags: Key Vault caps objects at 15.
   {
     printf '%s\n' "$LP_TFVARS"
@@ -321,11 +338,13 @@ tags = {
   owner        = "$owner"
   purpose      = "least-privilege-ci"
   long_running = "false"
+  ${window:+ci_window    = \"$window\"}
   $1
 }
 EOF
   } >"$work/ci.tfvars"
 }
+[ -z "$start_nodes" ] || window="start-shared"
 write_vars ""
 
 # One Terraform command: provider log and stderr per step, moved into the log directory and hashed
@@ -366,7 +385,15 @@ tf_plan() { # $1 log name, rest: terraform plan arguments
 }
 vars=(-var-file="$work/ci.tfvars")
 # Optional steps change one setting each through a second file, which outranks the first.
+# The settings of start-nodes are in it from the create on.
 : >"$work/step.tfvars"
+if [ -n "$start_nodes" ]; then
+  # The node-tags step sets other values than these, so that it changes something.
+  { echo "node_count = $start_nodes"; node_tags_line start; } >"$work/step.tfvars"
+  # The cluster answers DNS queries for this name with its floating IPs, so it needs some. Nobody owns
+  # a name under example.com, and nothing looks it up.
+  [ "$want_floats" = 0 ] || echo "cluster_fqdn = \"$name.example.com\"" >>"$work/step.tfvars"
+fi
 vars+=(-var-file="$work/step.tfvars")
 
 # --- Destroy and leak check, whatever happened before ---------------------------------------------
@@ -491,20 +518,15 @@ tags_by_vm() { # $1 resource group: "<kind> <VM name> <ci_window value>" for thi
           | select($vm | startswith($p)) | "\($k) \($vm) \(.tags.ci_window // "-")"' 2>>"$log_dir/node-tags.stderr" || return 1
   done
 }
-check_node_tags() { # $1 and $2: the node VMs before and after, from node_vm_ids
-  local all want got count kind
-  count=$(printf '%s\n' "$2" | grep -c .)
-  if [ "$count" = 0 ] || [ "$1" != "$2" ]; then
-    step node-tags-check "FAILED (node VMs changed or could not be listed)"; result=1
-    printf 'before:\n%s\nafter:\n%s\n' "$1" "$2" >>"$log_dir/node-tags.txt"; return
-  fi
+check_node_tags() { # $1 prefix of the nodes' values, $2 the shared value, $3 how many node VMs there are
+  local all want got count=$3 kind
   # With one node, "one value each" would compare nothing.
   [ "$count" -ge 3 ] || { step node-tags-check "FAILED (needs at least 3 nodes)"; result=1; return; }
   if ! all=$(tags_by_vm "$rg") || { [ -n "$search_rg" ] && ! all+=$'\n'$(tags_by_vm "$search_rg"); }; then
     step node-tags-check "FAILED (tags could not be read)"; result=1; return
   fi
   printf '%s\n' "$all" >>"$log_dir/node-tags.txt"
-  want=$(seq -f 'node-%g' 1 "$count" | sort)
+  want=$(seq -f "$1-%g" 1 "$count" | sort)
   got=$(awk '$1 == "vm" && $2 ~ /-node-/ { print $3 }' <<<"$all" | sort)
   [ "$got" = "$want" ] || { step node-tags-check "FAILED (node values, see node-tags.txt)"; result=1; return; }
   # A listing without read rights comes back empty, so every node must show a NIC and a disk.
@@ -517,11 +539,18 @@ check_node_tags() { # $1 and $2: the node VMs before and after, from node_vm_ids
   done
   # The provider does not update the tags of the NeuralSearch OS disk yet, so that disk only has to be
   # listed. Check its value too once the provider updates it.
-  if awk '!($1 == "vm" && $2 ~ /-node-/) && !($1 == "disk" && $2 ~ /-search$/) && NF && $3 != "shared" { bad = 1 }
+  if awk -v shared="$2" '!($1 == "vm" && $2 ~ /-node-/) && !($1 == "disk" && $2 ~ /-search$/) && NF && $3 != shared { bad = 1 }
           END { exit !bad }' <<<"$all"; then
     step node-tags-check "FAILED (shared value, see node-tags.txt)"; result=1; return
   fi
   step node-tags-check "ok ($count node VMs, one value each)"
+}
+check_step_node_tags() { # the node-tags step; $1 and $2: the node VMs before and after, from node_vm_ids
+  if [ -z "$2" ] || [ "$1" != "$2" ]; then
+    step node-tags-check "FAILED (node VMs changed or could not be listed)"; result=1
+    printf 'before:\n%s\nafter:\n%s\n' "$1" "$2" >>"$log_dir/node-tags.txt"; return
+  fi
+  check_node_tags node shared "$(printf '%s\n' "$2" | wc -l)"
 }
 count_floats() {
   # Listing NICs without read rights returns an empty list, not an error, so no node NICs at all
@@ -783,6 +812,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+[ -z "$start_nodes" ] || { az_fresh; check_node_tags start start-shared "$start_nodes"; }
 check_network_access
 check_tools
 
@@ -829,10 +859,10 @@ for st in "${steps[@]}"; do
     node-tags)
       az_fresh
       vms_before=$(node_vm_ids)
-      # The list covers the largest cluster, so a later nodes= step needs no longer one.
-      write_vars 'ci_window    = "shared"'
+      window=shared
+      write_vars ""
       sed -i '/^node_tags *=/d' "$work/step.tfvars"
-      echo "node_tags = { ci_window = [$(seq -s ', ' -f '"node-%g"' 1 24)] }" >>"$work/step.tfvars" ;;
+      node_tags_line node >>"$work/step.tfvars" ;;
     vm-type=*)
       az_fresh
       vms_before=$(vm_sizes "$rg" -node-)
@@ -873,7 +903,7 @@ for st in "${steps[@]}"; do
         fi ;;
       ns-vm-type=*) az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$search_rg" -search)" "$nodes_before" "$(vm_sizes "$rg" -node-)" ;;
     esac
-    [ "$st" != node-tags ] || { az_fresh; check_node_tags "$vms_before" "$(node_vm_ids)"; }
+    [ "$st" != node-tags ] || { az_fresh; check_step_node_tags "$vms_before" "$(node_vm_ids)"; }
     if [ "$st" = rotate-ssh-key ]; then
       az_fresh
       vms_after=$(node_vm_ids)
