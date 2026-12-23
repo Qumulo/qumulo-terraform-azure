@@ -564,7 +564,7 @@ variable "nsg_allow_ingress_icmp" {
 }
 
 variable "package_url" {
-  description = "OPTIONAL: URL of the qumulo-core package the nodes install, in place of the release the package registry serves for cluster_version. Requires cluster_version. Setting it also skips the plan-time check that cluster_version exists in the registry and the provisioner's availability probe. A presigned URL carries a credential, so the value is sensitive here and reaches the provider's write-only package_url, which never stores it in state. Requires provider 1.4.20 or later."
+  description = "OPTIONAL: URL of the qumulo-core package the nodes install, in place of the one Qumulo Nexus serves for cluster_version. The nodes download it directly, so the cluster's subnet must reach the URL. Requires cluster_version. Setting it also skips the plan-time check that cluster_version is a released version. A presigned URL carries a credential, so the value is sensitive here and reaches the provider's write-only package_url, which never stores it in state."
   type        = string
   default     = null
   nullable    = true
