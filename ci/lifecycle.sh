@@ -486,10 +486,59 @@ count_floats() {
         if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
       2>>"$log_dir/floats.stderr"
 }
+in_cidrs() { # $1 IPv4 address, rest: CIDR blocks; true when one of them holds the address
+  local ip=$1 c a b len
+  local -a o base
+  shift
+  IFS=. read -ra o <<<"$ip"
+  a=$(( (o[0] << 24) + (o[1] << 16) + (o[2] << 8) + o[3] ))
+  for c in "$@"; do
+    [[ "$c" =~ ^[0-9.]+(/[0-9]+)?$ ]] || continue
+    len=32; [[ "$c" != */* ]] || len=${c#*/}
+    IFS=. read -ra base <<<"${c%/*}"
+    b=$(( (base[0] << 24) + (base[1] << 16) + (base[2] << 8) + base[3] ))
+    [ $(( a >> (32 - len) )) != $(( b >> (32 - len) )) ] || return 0
+  done
+  return 1
+}
+# README, "Limiting which networks can reach the cluster": allow_cidrs doesn't block the virtual
+# network, because Azure's own AllowVnetInBound rule lets it in. The runner VM is in the cluster's
+# virtual network and outside allow_cidrs, so it must be able to connect. If the provider ever adds
+# a deny rule, this check fails: the expected result and the README then change together.
+check_network_access() {
+  local ip self rule log="$log_dir/network-access.txt" try code
+  local -a cidrs
+  [ "$auth" = msi ] || return 0   # a GitHub-hosted runner isn't on the virtual network
+  az_fresh
+  if ! ip=$(timeout 300 az network nic list -g "$rg" -o json 2>>"$log" \
+      | jq -er --arg t "$run_tag" --arg p "$name-" "$owned_nic"'
+          [.[] | select(owned) | .ipConfigurations[] | select(.primary == true) | .privateIPAddress] | first // empty' 2>>"$log") \
+    || ! rule=$(timeout 300 az network nsg list -g "$rg" -o json 2>>"$log" \
+      | jq -er --arg p "$name-" '
+          [.[] | select(.name | startswith($p)) | .securityRules[]
+           | select(.name == "AllowRestAPI" and .access == "Allow") | .sourceAddressPrefixes[], (.sourceAddressPrefix // empty)]
+          | if length == 0 then error("no AllowRestAPI rule") else join(" ") end' 2>>"$log") \
+    || ! self=$(ip -4 route get "$ip" 2>>"$log" | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1) || [ -z "$self" ]; then
+    step network-access "FAILED (could not be read)"; result=1; return
+  fi
+  read -ra cidrs <<<"$rule"
+  echo "runner $self, node $ip, allowed: $rule" >>"$log"
+  if [[ " $rule " == *" * "* || " $rule " == *" VirtualNetwork "* ]] || in_cidrs "$self" "${cidrs[@]}"; then
+    step network-access "FAILED (the runner is inside allow_cidrs)"; result=1; return
+  fi
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 10
+    # Any HTTP answer is a connection. No credentials are sent, so the certificate isn't checked.
+    curl -sk --noproxy '*' -m 10 -o /dev/null "https://$ip:8000/v1/version"; code=$?
+    echo "try $try: curl exit $code" >>"$log"
+    [ "$code" != 0 ] || { step network-access "ok (reachable from outside allow_cidrs, as documented)"; return; }
+  done
+  step network-access "FAILED (no connection)"; result=1
+}
 # The rights that only the wrapper's own tools use, checked as the deployer. The apply's watch never
 # fails an apply that worked and hides refused calls, so a missing right shows only here.
 check_tools() {
-  local vms vm ws n=0 try f found=0
+  local vms vm ws n=0 try f found=0 start
   az_fresh
   if grep -q -E '\(local-exec\):.*(node VMs: [0-9]+ created|provisioner VM created|provisioner: )' "$log_dir/apply.stdout"; then
     step apply-watch ok
@@ -515,9 +564,11 @@ check_tools() {
 
   # The lookup and the query of tools/get-provisioner-log.sh, without the az extension it installs.
   # Rows can take minutes to arrive, so no rows passes. The create makes the table, so a missing one fails.
+  # The log service has refused a deployer whose role was assigned 13 minutes earlier, so ask for 10 minutes.
   : >"$work/provisioner-log.stderr"
-  for try in 1 2 3; do
-    [ "$try" = 1 ] || sleep 20
+  start=$(date +%s)
+  for try in {1..21}; do
+    [ "$try" = 1 ] || { sleep 30; az_fresh; }
     ws=$(timeout 120 az monitor log-analytics workspace list -g "$rg" \
       --query "[?ends_with(name, '-logs')] | [0].customerId" -o tsv 2>>"$work/provisioner-log.stderr") && [ -n "$ws" ] \
       || { echo "no workspace listed" >>"$work/provisioner-log.stderr"; continue; }
@@ -526,8 +577,12 @@ check_tools() {
       --body '{"query": "QumuloProvisioner_CL | sort by TimeGenerated asc | project RawData"}' \
       >/dev/null 2>>"$work/provisioner-log.stderr" && { found=1; break; }
   done
-  if [ "$found" = 1 ]; then
+  if [ "$found" = 1 ] && [ "$try" = 1 ]; then
     step provisioner-log ok
+  elif [ "$found" = 1 ]; then
+    # The run's scan for refused calls reads this file, and these refusals were not a missing right.
+    echo "$((try - 1)) earlier tries failed, then ok" >"$work/provisioner-log.stderr"
+    step provisioner-log "ok (after $(( $(date +%s) - start )) s, try $try)"
   else
     step provisioner-log "FAILED (see provisioner-log.stderr)"; result=1
   fi
@@ -682,6 +737,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+check_network_access
 check_tools
 
 tf_plan replan -no-color -detailed-exitcode "${vars[@]}"; rc=$?

@@ -25,12 +25,18 @@ case "$*" in
   "monitor log-analytics workspace list "*) [ -f "$CASE/no-workspace" ] || echo 11111111-2222-3333-4444-555555555555 ;;
   "rest --method post "*)
     echo "$*" >>"$CASE/queries"
-    [ -f "$CASE/log-refused" ] && { echo "Forbidden({InsufficientAccessError})" >&2; exit 1; }
+    [ "$(wc -l <"$CASE/queries")" -le "$(cat "$CASE/log-refusals" 2>/dev/null || echo 0)" ] && { echo "Forbidden({InsufficientAccessError})" >&2; exit 1; }
     echo '{"tables": [{"rows": [["ROWTEXT"]]}]}' ;;
+  # For the network-access check: one node, which the fake curl always reaches.
+  "network nic list "*) echo '[{"name":"lpm3f-1-node-1-nic","virtualMachine":{"id":"/x/lpm3f-1-node-1"},"ipConfigurations":[{"primary":true,"privateIPAddress":"10.240.0.5"}]}]' ;;
+  "network nsg list "*) echo '[{"name":"lpm3f-1-qumulo-cluster-nsg","securityRules":[{"name":"AllowRestAPI","access":"Allow","sourceAddressPrefixes":["10.240.0.0/24"]}]}]' ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 exit 0
 EOF
+# shellcheck disable=SC2016  # the fake expands this, not this script
+printf '#!/bin/sh\necho "$4 dev eth0 src 10.240.1.4 uid 1000"\n' >"$fakebin/ip"
+printf '#!/bin/sh\nexit 0\n' >"$fakebin/curl"
 cat >"$fakebin/git" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
@@ -103,9 +109,17 @@ run
 check stdout "$watch"$'\nboot-logs FAILED (see boot-logs.stderr)\n'"$export"$'\nRESULT fail' "$out"
 
 new_case provisioner-log-refused
-touch "$CASE/log-refused"
+echo 999 >"$CASE/log-refusals"
 run
 check stdout "$watch"$'\n'"$boot"$'\nprovisioner-log FAILED (see provisioner-log.stderr)\nRESULT fail' "$out"; check exit 1 "$rc"
+check "it asks for 10 minutes" 600 "$(awk '$1 == 30 { s += $1 } END { print s }' "$CASE/sleeps")"
+check "every refusal is logged" 21 "$(grep -c InsufficientAccessError "$CASE/log/provisioner-log.stderr")"
+
+new_case provisioner-log-refused-at-first
+echo 4 >"$CASE/log-refusals"
+run
+check stdout "$watch"$'\n'"$boot"$'\nprovisioner-log ok (after N s, try 5)\nRESULT pass' "$(sed -E 's/after [0-9]+ s/after N s/' <<<"$out")"; check exit 0 "$rc"
+check "the earlier refusals are only counted" "4 earlier tries failed, then ok" "$(cat "$CASE/log/provisioner-log.stderr")"
 
 new_case no-workspace-listed
 touch "$CASE/no-workspace"

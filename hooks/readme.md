@@ -31,6 +31,9 @@ chain must therefore be **bash**, and the chain must remain valid when merged:
   `tools/hooks/watch-hooks.sh [<resource-group>]` or
   `tools\hooks\watch-hooks.ps1 [-ResourceGroup <name>]` shows the same lines.
 
+Windows (CRLF) line endings are fine: the wrapper converts them to LF when it
+inlines a hook, since bash cannot run a script with carriage returns.
+
 Terraform enforces the cheap parts at plan time (`.sh` suffix, no shebang).
 Check the rest -- including that the merged chain parses -- with:
 

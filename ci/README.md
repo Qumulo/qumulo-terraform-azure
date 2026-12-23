@@ -145,9 +145,10 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `plan` | `ok`, `FAILED`, `FAILED (state locked)` |
   | `apply` | `ok`, `FAILED` |
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
+  | `network-access` | only with `--auth msi`: `ok (reachable from outside allow_cidrs, as documented)`, `FAILED (no connection)`, `FAILED (the runner is inside allow_cidrs)`, `FAILED (could not be read)` |
   | `apply-watch` | `ok`, `FAILED (no VM or provisioner line)` |
   | `boot-logs` | `ok (<n> node VMs)`, `FAILED (see boot-logs.stderr)` |
-  | `provisioner-log` | `ok`, `FAILED (see provisioner-log.stderr)` |
+  | `provisioner-log` | `ok`, `ok (after <n> s, try <n>)`, `FAILED (see provisioner-log.stderr)`, after 10 minutes of tries |
   | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
   | `tag-edit` | `ok`, `FAILED` |
   | `<step>` | `ok`, `FAILED`, and for `ns-vm-type=S` also `skipped (NeuralSearch is off)` |
@@ -241,6 +242,15 @@ Tests for the second try of a plan when Nexus did not answer, with fakes of ever
 ci/tests/test-nexus-retry.sh
 ```
 
+## `tests/test-network-access.sh`
+
+Offline tests of the check that runs after the create: the runner, which is on the cluster's virtual
+network and outside `allow_cidrs`, can connect to a node, as the README says.
+
+```sh
+ci/tests/test-network-access.sh
+```
+
 ## `tests/test-tool-rights.sh`
 
 Tests the `apply-watch`, `boot-logs`, and `provisioner-log` checks, with fakes of every tool:
@@ -275,3 +285,25 @@ ci/tests/test-wait-for-private-endpoints.sh
 ```
 
 Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1 on any failure.
+
+## Azure tests: `azure-watch.sh` and the workflows
+
+Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there is one copy of the code.
+
+| Workflow | Starts | Tests | Result |
+|---|---|---|---|
+| `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
+| `azure-topology.yml` | by hand on any branch | cluster resizes and zone changes | the commit status `azure / topology` |
+
+- **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
+  Without a version it takes the newest provider release. The branch must contain the workflow.
+- **One at a time:** a second topology run waits for the first. GitHub keeps one waiting run: starting a
+  third cancels the one that waits.
+- **The status** is `success` only for a full pass. `failure` means that the tested code failed, and `error`
+  that nothing was tested or the run was cancelled. It names the provider version and links the run. A
+  version that cannot be found fails the run and leaves the commit's status as it was.
+- **For a gate that reads the status:** any writer can post a status of this name. Take only those that
+  `github-actions[bot]` created.
+
+`azure-watch.sh newest` finds the provider version, and `azure-watch.sh status` posts the commit status. The
+head of the script describes both. The script needs bash, curl, and jq.
