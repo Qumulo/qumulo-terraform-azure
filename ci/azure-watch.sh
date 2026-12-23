@@ -17,7 +17,8 @@
 #   2. the same release, when no run "azure-topology X.Y.Z" is on main, and neither the head commit nor the
 #      newest hand start without a version has a result with it: azure-topology.yml with that version;
 #   3. in the evening, US Pacific time: azure-topology.yml with the newest release, unless one with it began on
-#      main this evening, or the head commit has passed with it or was tested with it today.
+#      main this evening, or the head commit has passed or failed with it, or a run with it began on the
+#      commit today. A commit that was not tested, status error, is tried again the next evening.
 # A run counts as a start whatever its end, so a cancelled one is not started again; the issue names it.
 # The run titles and the commit statuses are the only memory. A list that cannot be read starts nothing.
 #
@@ -362,8 +363,8 @@ start_one() {
     problem 'no time zone data for the daily topology'
   elif ((rc == 1)); then
     say 'nothing to start'
-  elif [[ "$tested" == success ]]; then
-    say "nothing to start: $head has passed topology with provider $AVAILABLE"
+  elif [[ "$tested" == success || "$tested" == failure ]]; then
+    say "nothing to start: $head has a topology result with provider $AVAILABLE: $tested"
   elif has_run azure-topology.yml '(.title | IN("azure-topology newest", "azure-topology " + $version))
       and (.created >= $since or (.created >= $day and .sha == $head and .conclusion != "cancelled"))' \
     --arg version "$AVAILABLE" --arg head "$head" --argjson since "$since" \
