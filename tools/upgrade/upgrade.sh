@@ -1494,6 +1494,8 @@ elif [ "$is_legacy" = 1 ]; then
   say "  2. Set the Nexus API token, which every command below needs: nexus_api_token_or_keyvault_secret_id in"
   say "     terraform.tfvars, or QUMULO_NEXUS_API_TOKEN in the environment."
   say "  3. terraform init"
+  say "     If you deploy with tools/least-privilege, apply it now (see \"Using identities you already have\" in its"
+  say "     README). The nodes' identity can't change after the import, nor provisioner_identity_id once it is set."
   say "  4. terraform import qumulo_filesystem_azure.cluster \"$import_id\""
   say "  5. Check the cluster's capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp) and set"
   say "     soft_capacity_limit_tb to it, in TB (decimal; the cluster may report slightly less than the round"
