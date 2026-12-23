@@ -125,6 +125,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `leftovers.tsv` then holds what the listing before it showed, if anything.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
   leftovers check could not run.
+- **Nexus:** a plan that fails with `Could not contact Nexus` is made once more after 30 s, and the
+  second result counts. Its logs are `nexus-retry-<name>` in the log directory; stdout shows only
+  the final result.
 - **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
   detail. Never upload it from a public repository; publish only stdout.
 - **Stdout:** every line has the shape `printf '%-14s %s'` of a label and a status (the label padded
@@ -206,6 +209,14 @@ step that made the call instead.
   that file from a public repository.
 - **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
   the Azure Activity Log, so the provider log is the only record.
+
+## `tests/test-nexus-retry.sh`
+
+Tests for the second try of a plan when Nexus did not answer, with fakes of every tool:
+
+```
+ci/tests/test-nexus-retry.sh
+```
 
 ## `tests/test-leftovers.sh`
 

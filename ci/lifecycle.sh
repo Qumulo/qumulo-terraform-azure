@@ -348,7 +348,19 @@ tf() { # $1 log name (unique per run), rest: terraform arguments
   lock_check
   return "$rc"
 }
-lock_error() { grep -q -F 'Error acquiring the state lock' "$log_dir/$1.stderr" 2>/dev/null; }
+lock_error() { grep -q -F 'Error acquiring the state lock' "$log_dir/$1.stderr" "$log_dir/nexus-retry-$1.stderr" 2>/dev/null; }
+# A plan that failed only because Nexus did not answer while the provider started says nothing about
+# the wrapper, so it is made once more. The second try has its own logs, nexus-retry-<name>, and its
+# result counts whatever it is. Only for plans: they change nothing.
+tf_plan() { # $1 log name, rest: terraform plan arguments
+  local s=$1 rc; shift
+  tf "$s" plan "$@"; rc=$?
+  if [ "$rc" = 1 ] && grep -q -F 'Error: Could not contact Nexus' "$log_dir/$s.stderr"; then
+    sleep 30
+    tf "nexus-retry-$s" plan "$@"; rc=$?
+  fi
+  return "$rc"
+}
 vars=(-var-file="$work/ci.tfvars")
 # Optional steps change one setting each through a second file, which outranks the first.
 : >"$work/step.tfvars"
@@ -605,7 +617,7 @@ if ! tf init init -no-color -backend-config="$work/backend.hcl"; then
 fi
 step init ok
 
-if ! tf plan plan -no-color "${vars[@]}" -out="$work/create.tfplan"; then
+if ! tf_plan plan -no-color "${vars[@]}" -out="$work/create.tfplan"; then
   # Another run holding this state is a setup problem, not a verdict on the wrapper.
   if lock_error plan; then step plan "FAILED (state locked)"; result=3; else step plan FAILED; result=1; fi
   exit
@@ -619,7 +631,7 @@ fi
 step apply ok
 check_floats create
 
-tf replan plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
+tf_plan replan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
 case "$rc" in
   0) step replan "ok (no changes)" ;;
   2) step replan "FAILED (changes after a fresh apply)"; result=1 ;;
@@ -682,7 +694,7 @@ for st in "${steps[@]}"; do
   esac
   if tf "$log" apply -no-color -auto-approve "${vars[@]}"; then
     step "$n" ok
-    tf "$log-replan" plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
+    tf_plan "$log-replan" -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
     case "$st" in
