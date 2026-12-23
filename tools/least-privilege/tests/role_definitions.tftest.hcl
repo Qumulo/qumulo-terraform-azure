@@ -246,3 +246,125 @@ run "supplied_role_lacking_rights_refused" {
 
   expect_failures = [data.azurerm_role_definition.supplied]
 }
+
+run "neuralsearch_off_adds_nothing" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_resource_group.search) == 0 && length(azurerm_role_assignment.deployer_search) == 0 && length(azurerm_role_definition.deployer[0].assignable_scopes) == 1
+    error_message = "Without ns_provision the module must not touch a search resource group."
+  }
+}
+
+run "neuralsearch_grants_the_deployer_its_group" {
+  command = plan
+
+  variables {
+    ns_provision = true
+  }
+
+  override_resource {
+    target          = azurerm_resource_group.search
+    override_during = plan
+    values          = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg-search" }
+  }
+
+  assert {
+    condition     = azurerm_resource_group.search[0].name == "cnq-rg-search"
+    error_message = "The search resource group must have the provider's default name."
+  }
+
+  assert {
+    condition     = endswith(azurerm_role_assignment.deployer_search[0].scope, "/cnq-rg-search") && azurerm_role_assignment.deployer_search[0].condition == azurerm_role_assignment.deployer_resource_group.condition
+    error_message = "The deployer must hold its role on the search group under the same condition."
+  }
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer[0].assignable_scopes) == 2 && contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.Compute/virtualMachines/runCommand/action")
+    error_message = "The Deployer role must be assignable on the search group and allow Run Command."
+  }
+}
+
+run "neuralsearch_named_group_is_created_and_granted" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "search-apps"
+  }
+
+  override_resource {
+    target          = azurerm_resource_group.search
+    override_during = plan
+    values          = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps" }
+  }
+
+  assert {
+    condition     = azurerm_resource_group.search[0].name == "search-apps" && endswith(azurerm_role_assignment.deployer_search[0].scope, "/search-apps")
+    error_message = "The module must create the named search group and grant the deployer there."
+  }
+
+  assert {
+    condition     = output.wrapper_tfvars.ns_resource_group_name == "search-apps"
+    error_message = "The wrapper must be told the same group name."
+  }
+}
+
+run "neuralsearch_existing_group_is_only_granted" {
+  command = plan
+
+  variables {
+    ns_provision             = true
+    ns_resource_group_name   = "search-apps"
+    create_ns_resource_group = false
+  }
+
+  override_data {
+    target = data.azurerm_resource_group.search
+    values = {
+      id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps"
+      location = "westus2"
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_resource_group.deployment) == 1 && length(azurerm_resource_group.search) == 0 && data.azurerm_resource_group.search[0].name == "search-apps"
+    error_message = "With create_ns_resource_group = false the module must read the named group, not create it."
+  }
+
+  assert {
+    condition     = endswith(azurerm_role_assignment.deployer_search[0].scope, "/search-apps") && contains(azurerm_role_definition.deployer[0].assignable_scopes, "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps")
+    error_message = "The deployer must be granted its role on the existing search group."
+  }
+}
+
+run "neuralsearch_in_the_cluster_group_is_refused" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "CNQ-RG"
+  }
+
+  expect_failures = [var.ns_resource_group_name]
+}
+
+run "neuralsearch_existing_group_in_another_region_is_refused" {
+  command = plan
+
+  variables {
+    ns_provision             = true
+    ns_resource_group_name   = "search-apps"
+    create_ns_resource_group = false
+  }
+
+  override_data {
+    target = data.azurerm_resource_group.search
+    values = {
+      id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps"
+      location = "eastus"
+    }
+  }
+
+  expect_failures = [data.azurerm_resource_group.search]
+}

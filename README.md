@@ -219,12 +219,92 @@ The subnet's Microsoft.Storage and Microsoft.KeyVault service endpoints stay req
 mode: a private endpoint changes nothing about traffic until DNS points at it, so deployment and
 scale-up traffic ride the service-endpoint path until the records exist.
 
+When your own platform automation, not this wrapper, adds private endpoints and DNS records to the
+deployment's services after the provider creates them and then disables public access, wire
+`hooks/wait-for-private-endpoints.sh` as the provisioner pre_run hook: it holds cluster create until
+the names of the services you list at its top (storage and Key Vault by default) resolve to private
+addresses. Do not list services
+whose endpoints the `create_*_private_endpoint` flags create -- those endpoints only appear after
+the cluster, so the hook would wait until the create timeout. See `hooks/readme.md`.
+
 Capacity scale-ups on the Azure DNS path extend everything in one apply: the provider adds
 accounts and (last) their endpoints, the wrapper adds their records and, if lockdown is on, locks
 the new accounts down. On the external-DNS path, a scale-up refreshes
 the `private_endpoints` output; publish the new entries to your DNS, then lock the new account
 down from your own tooling -- the new account stays reachable through the subnet's service
 endpoint until you do.
+
+## Restricted networks (optional)
+
+Set `air_gapped = true` when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The provisioner then skips those checks, and the cluster is not registered with Nexus, so Threat Detection is unavailable.
+
+This does not cover a site without any access to Nexus. **The machine that runs Terraform still needs to reach Nexus** on every plan and apply. The provider copies the Qumulo Core packages from Nexus into a storage account it creates for the cluster, and the nodes install from there.
+
+The subnet still needs to reach:
+
+| Service | Used for |
+|---|---|
+| Azure Storage and Key Vault | Persistent storage, the package storage account, and the provisioner's inputs. The service endpoints every deployment needs cover these. |
+| App Configuration | The provisioner's progress. Set `create_appconfig_private_endpoint = true`, or allow the `AppConfiguration` service tag. |
+| The `AzureResourceManager` and `AzureActiveDirectory` service tags | Nodes and the provisioner sign in with their managed identity. |
+| `packages.microsoft.com` and `aka.ms` | Nodes and the provisioner install the Azure CLI. |
+| Operating system package repositories | Point the image at a mirror the subnet can reach, in a custom image (`custom_image_id`) or with a `pre_run` hook. |
+
+The package storage account accepts requests from any network, and reading a package needs a signed link. NeuralSearch downloads its software from the internet at first boot, so it does not install in such a subnet.
+
+## NeuralSearch (optional)
+
+Qumulo NeuralSearch is a single-VM search appliance that indexes the files on this cluster. The wrapper deploys it with the `qumulo_neuralsearch_azure` provider resource (`neuralsearch.tf`), which needs qumulo provider 1.4.26 or later. It is off by default.
+
+### Enabling
+
+Set these variables in `terraform.tfvars`. See `examples/azure-neuralsearch.tf` for a complete example.
+
+```hcl
+ns_provision           = true
+ns_resource_group_name = null # null keeps <resource_group_name>-search
+ns_allow_cidrs         = null # null keeps the VirtualNetwork service tag
+ns_vm_type             = null # null keeps the provider default, Standard_D16as_v5
+```
+
+`ns_allow_cidrs` sets which CIDR blocks may reach the UI on TCP 443. The default `VirtualNetwork` service tag covers the cluster VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute. Setting CIDRs replaces the tag. The appliance has no public IP.
+
+### Networking requirements
+
+- **Outbound HTTPS at first boot.** The appliance downloads and installs everything on first boot. The subnet must allow outbound HTTPS (typically through a NAT gateway) to `qumulo-neuralsearch.s3.us-west-2.amazonaws.com`, `get.docker.com`, `download.docker.com`, `public.ecr.aws`, and the Ubuntu package mirrors. Without it the appliance never finishes bootstrapping and the apply waits until the provider timeout.
+- **Azure agent connectivity.** The provider checks first boot by running a command on the VM through Azure Run Command, so the VM needs its normal Azure agent connectivity.
+- **Appliance to cluster.** The appliance reaches the cluster on TCP 8000 (the Qumulo REST API) and over NFS. The default cluster `allow_cidrs` (the subnet's address prefixes) already covers this because the appliance sits in the same subnet. If you set `allow_cidrs` explicitly, make sure it includes the subnet.
+
+### Resource group
+
+The appliance is created in its own resource group, `<resource_group_name>-search` unless you set `ns_resource_group_name`. The provider creates the group if it does not exist, and never changes or deletes one that does. An existing group must be in the cluster's region, because the appliance is created in the group's region. The cluster resource group must stay dedicated to the cluster (see the floating-IP reconciler note in `main.tf`), so the wrapper refuses it here. A deployer set up with [`tools/least-privilege`](tools/least-privilege/README.md) needs rights on this group too: re-apply that module with `ns_provision = true` first. Deletion protection follows `deletion_protection`. When it is `true`, the appliance VM carries a CanNotDelete lock and `terraform destroy` is refused until you set it to `false` and apply.
+
+### Cost
+
+The appliance has a 1 TiB Premium SSD OS disk. The provider raises it to the P50 performance tier, and Azure bills it at the P50 rate. The default VM size, Standard_D16as_v5, has 16 vCPU and 64 GiB of memory.
+
+### Accessing the appliance
+
+Password login is disabled. There are two ways in.
+
+- **Azure Run Command.** The VM name is the last segment of the `neuralsearch_vm_id` output.
+
+  ```bash
+  az vm run-command invoke --resource-group <cluster_rg>-search --name <vm-name> \
+    --command-id RunShellScript --scripts "systemctl status neuralsearch"
+  ```
+
+- **SSH.** Set `ssh_public_key_path` and connect as `qsadmin` from inside the VNet. Without `ssh_public_key_path` there is no SSH access.
+
+### First-boot setup
+
+1. Open the `neuralsearch_ui_url` output in a browser. The UI presents a self-signed certificate at first, so expect a certificate warning.
+2. In the setup wizard, enter the cluster REST endpoint (`https://<cluster-ip>:8000`), an API key, and the NFS export host. Terraform does not pass cluster credentials to the appliance. The search index is stored on the cluster in the `/.neuralsearch` NFS export.
+3. Sign in with a cluster account (password or SSO) that holds the Administrators or Observers role.
+
+### Limitations
+
+`qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_resource_group_name` or `ssh_public_key_path` replaces the appliance. Changing `ns_vm_type` resizes it in place with qumulo provider 1.4.32 or later (search is down for about 5 to 10 minutes) and replaces it with earlier versions.
 
 ## Terraform Documentation
 
@@ -239,13 +319,14 @@ endpoint until you do.
 | <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | >= 3.0 |
 | <a name="requirement_null"></a> [null](#requirement\_null) | >= 3.1 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 3.1 |
-| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.15 |
+| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.29 |
 
 ## Inputs
 
 | Name | Description | Type | Default | Required |
 |------|-------------|------|---------|:--------:|
 | <a name="input_admin_pwd_or_keyvault_secret_id"></a> [admin\_pwd\_or\_keyvault\_secret\_id](#input\_admin\_pwd\_or\_keyvault\_secret\_id) | Provide either a plaintext administrator password, the resource ID of an Azure Key Vault secret (`<key_vault_resource_id>/secrets/<secret_name>`), or a Key Vault secret URI (`https://<vault>.vault.azure.net/secrets/<secret_name>/<version>`). The URI's optional `/<version>` segment is accepted but ignored -- Terraform always reads the secret's current/latest version, even if an older version is named. This value is write-only, so Terraform never stores it in state, but its current value is resupplied to the provider on every apply that touches this resource (not just creation), since node/vm\_type changes must authenticate to the existing cluster with it. It does NOT itself rotate an already-running cluster's password -- use the Qumulo UI or qumulo-cli to change the password after creation, and update the Key Vault secret to match (or vice versa) any time you do. **Warning:** there is no pre-flight check that this value matches an existing cluster's actual password -- if it has drifted out of sync, an apply that needs to authenticate to that cluster (scaling, vm\_type changes, etc.) can fail partway through with no automatic cleanup. Verify the two match before applying changes to an existing cluster. | `string` | n/a | yes |
+| <a name="input_air_gapped"></a> [air\_gapped](#input\_air\_gapped) | OPTIONAL: Set `true` when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The cluster is then not registered with Nexus, so Threat Detection is unavailable. The machine that runs Terraform still needs to reach Nexus: the provider copies the Qumulo Core packages from there into a storage account named after `deployment_unique_name`, and the nodes install from it. Setting this back to `false` registers the cluster on the next apply. See "Restricted networks" in the README. | `bool` | `null` | no |
 | <a name="input_allow_cidrs"></a> [allow\_cidrs](#input\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided. | `list(string)` | `null` | no |
 | <a name="input_appconfig_private_dns_zone_id"></a> [appconfig\_private\_dns\_zone\_id](#input\_appconfig\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.azconfig.io` (public) / `privatelink.azconfig.azure.us` (US Gov) private DNS zone; the wrapper creates the App Configuration endpoint's A record. Requires `create_appconfig_private_endpoint`; same subscription as the other zones. | `string` | `null` | no |
 | <a name="input_availability_zones"></a> [availability\_zones](#input\_availability\_zones) | OPTIONAL: Availability zones for deployment, e.g. `["1", "2", "3"]`. Omit for zoneless regions. Zone support is validated dynamically by the provider. | `list(string)` | `null` | no |
@@ -284,7 +365,12 @@ endpoint until you do.
 | <a name="input_node_count"></a> [node\_count](#input\_node\_count) | Number of nodes in the cluster. Valid values: 1 (single node), or 3-24. 2 is not supported, and 4 requires a single availability zone. | `number` | n/a | yes |
 | <a name="input_node_hooks_files"></a> [node\_hooks\_files](#input\_node\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into each node's boot script at pre\_run\_file / post\_run\_file anchors. Runs only on first boot. `override_file` replaces the entire node boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
 | <a name="input_node_replacement_when_changed"></a> [node\_replacement\_when\_changed](#input\_node\_replacement\_when\_changed) | OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Edit it to any new value (e.g. today's date, a short note) with no other change to force a full cluster replace: every node rebuilt one at a time, same `vm_type` and `node_count`. Use it to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Requires a provider version that ships `node_replacement_when_changed` on `qumulo_filesystem_azure`. | `string` | `null` | no |
+| <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag. | `list(string)` | `null` | no |
+| <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns\_resource\_group\_name). Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
+| <a name="input_ns_resource_group_name"></a> [ns\_resource\_group\_name](#input\_ns\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource\_group\_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group. | `string` | `null` | no |
+| <a name="input_ns_vm_type"></a> [ns\_vm\_type](#input\_ns\_vm\_type) | OPTIONAL: Azure VM size for the NeuralSearch appliance. Null keeps the provider default, Standard_D16as_v5. | `string` | `null` | no |
 | <a name="input_nsg_allow_ingress_icmp"></a> [nsg\_allow\_ingress\_icmp](#input\_nsg\_allow\_ingress\_icmp) | OPTIONAL: Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics. | `bool` | `false` | no |
+| <a name="input_package_url"></a> [package\_url](#input\_package\_url) | OPTIONAL: URL of the qumulo-core package the nodes install, in place of the one Qumulo Nexus serves for cluster\_version. The nodes download it directly, so the cluster's subnet must reach the URL. Requires cluster\_version. Setting it also skips the plan-time check that cluster\_version is a released version. A presigned URL carries a credential, so the value is sensitive here and reaches the provider's write-only package\_url, which never stores it in state. | `string` | `null` | no |
 | <a name="input_persistent_storage_resource_group"></a> [persistent\_storage\_resource\_group](#input\_persistent\_storage\_resource\_group) | OPTIONAL: For clusters adopted from azure-terraform-cnq only: the resource group where that cluster's persistent storage accounts already live, when it differs from resource\_group\_name. It does not place anything: a new cluster's storage accounts and Key Vault are always created in resource\_group\_name. Leave it null for a new cluster; setting it there makes later updates and destroy look for the accounts in the wrong group and refuse to run. | `string` | `null` | no |
 | <a name="input_private_link_appconfig_dns_zone_id"></a> [private\_link\_appconfig\_dns\_zone\_id](#input\_private\_link\_appconfig\_dns\_zone\_id) | LEGACY: Resource ID of the privatelink.azconfig.io private DNS zone; the provider creates the App Configuration private endpoint bound to it during deployment. Superseded by the `create_*_private_endpoint` variables. | `string` | `null` | no |
 | <a name="input_private_link_keyvault_dns_zone_id"></a> [private\_link\_keyvault\_dns\_zone\_id](#input\_private\_link\_keyvault\_dns\_zone\_id) | LEGACY: Resource ID of the privatelink.vaultcore.azure.net private DNS zone; the provider creates the Key Vault private endpoint bound to it during deployment. Superseded by the `create_*_private_endpoint` variables. | `string` | `null` | no |
@@ -316,6 +402,9 @@ endpoint until you do.
 | <a name="output_deployment_unique_name"></a> [deployment\_unique\_name](#output\_deployment\_unique\_name) | Unique deployment identifier |
 | <a name="output_endpoint_ips"></a> [endpoint\_ips](#output\_endpoint\_ips) | Client-facing IPs. Floating IPs if configured, otherwise primary node IPs. |
 | <a name="output_endpoints"></a> [endpoints](#output\_endpoints) | Connection endpoints for various protocols |
+| <a name="output_neuralsearch_private_ip"></a> [neuralsearch\_private\_ip](#output\_neuralsearch\_private\_ip) | Private IP address of the NeuralSearch appliance. Null when ns_provision is false. |
+| <a name="output_neuralsearch_ui_url"></a> [neuralsearch\_ui\_url](#output\_neuralsearch\_ui\_url) | HTTPS URL of the NeuralSearch web UI (private IP, self-signed certificate). Null when ns_provision is false. |
+| <a name="output_neuralsearch_vm_id"></a> [neuralsearch\_vm\_id](#output\_neuralsearch\_vm\_id) | Azure resource ID of the NeuralSearch appliance VM. Null when ns_provision is false. |
 | <a name="output_private_dns_records"></a> [private\_dns\_records](#output\_private\_dns\_records) | fqdn -> private IP of the Azure Private DNS A records the wrapper created. Empty on the external-DNS path. |
 | <a name="output_private_endpoints"></a> [private\_endpoints](#output\_private\_endpoints) | Descriptors of every private endpoint serving this deployment (storage accounts, Key Vault, App Configuration). The feed for external DNS systems such as Infoblox. |
 | <a name="output_primary_ips"></a> [primary\_ips](#output\_primary\_ips) | Per-node primary IPs. Use these directly when no floating IPs are configured, or for per-node access. |

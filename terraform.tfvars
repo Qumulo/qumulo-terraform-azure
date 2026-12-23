@@ -10,6 +10,7 @@
 # vm_type                       - Azure VM size for cluster nodes. Only L-series storage-optimized VMs are supported (e.g. Standard_L8s_v4).
 # azure_subscription_id         - Azure subscription ID. The qumulo provider only falls back to the ARM_SUBSCRIPTION_ID environment variable, not the
 #                                  active Azure CLI context, so `az login` alone is not enough -- set this explicitly.
+# air_gapped                    - (OPTIONAL) Set to true when the subnet cannot reach Qumulo Nexus or MissionQ. The machine that runs Terraform still needs Nexus. See "Restricted networks" in the README.
 # allow_cidrs                   - (OPTIONAL) CIDR blocks allowed to access the cluster (the subnet's address prefixes are used by default). Production clusters should restrict to known client/management networks. ie: 10.0.1.0/24
 # availability_zones            - (OPTIONAL) Availability zones for deployment, e.g. ["1", "2", "3"]. Omit for zoneless regions.
 # azure_environment             - (OPTIONAL) Azure cloud environment for the qumulo provider. "public" or "usgovernment". Default = "public".
@@ -35,6 +36,7 @@ vm_type               = "Standard_L8s_v4"
 azure_subscription_id = "00000000-0000-0000-0000-000000000000"
 
 #------------OPTIONAL------------------
+air_gapped               = null
 allow_cidrs              = null
 availability_zones       = ["1", "2", "3"]
 azure_environment        = "public"
@@ -68,6 +70,7 @@ tags = {
 # deletion_protection            - Protects the cluster's VMs and storage accounts from deletion with CanNotDelete management locks. Default = true. Set to false to destroy.
 # cluster_uuid                   - (OPTIONAL) UUID of an existing cluster to import/adopt. Leave null for new deployments.
 # cluster_version                - (OPTIONAL) Qumulo software version. Defaults to latest. Immutable after creation. Upgrade version via cluster UI/API.
+# package_url                    - (OPTIONAL) URL of the qumulo-core package the nodes install instead of the one Qumulo Nexus serves for cluster_version. The cluster's subnet must reach it. Requires cluster_version. Sensitive (a presigned URL carries a credential); the provider never stores it in state.
 # floating_ip_count              - (OPTIONAL) Number of floating IPs to assign to the cluster. Must be 0, or between 3 and 100. Requires networking_mode "host_managed". Default=3.
 # provider_timeout_minutes       - (OPTIONAL) The default timeout, in minutes, applied to any of create/update/delete not overridden individually below. Default is 30 minutes.
 # provider_create_timeout_minutes - (OPTIONAL) Timeout override for cluster creation, in minutes. Defaults to provider_timeout_minutes if unset. Consider raising this for larger node_count deployments.
@@ -99,6 +102,7 @@ deletion_protection             = true
 #------------OPTIONAL------------------
 cluster_uuid                    = null
 cluster_version                 = null
+package_url                     = null
 floating_ip_count               = 3
 provider_timeout_minutes        = 30
 provider_create_timeout_minutes = null
@@ -193,3 +197,26 @@ blob_private_dns_zone_id                  = null
 keyvault_private_dns_zone_id              = null
 appconfig_private_dns_zone_id             = null
 disable_public_network_access_post_deploy = false
+
+# ***** OPTIONAL NEURALSEARCH *****
+# Deploys a single-VM Qumulo NeuralSearch appliance in the cluster's VNet and subnet. It gets its own
+# resource group, <resource_group_name>-search by default, so the cluster resource group stays dedicated.
+# Networking requirements:
+#  - The subnet needs outbound HTTPS (typically through a NAT gateway) to
+#    qumulo-neuralsearch.s3.us-west-2.amazonaws.com, get.docker.com, download.docker.com,
+#    public.ecr.aws, and the Ubuntu package mirrors. Without it the appliance never finishes
+#    bootstrapping and the apply waits until the provider timeout.
+#  - The VM needs normal Azure agent connectivity. The provider checks first boot by running a
+#    command on the VM through Azure Run Command.
+#  - The appliance reaches the cluster on TCP 8000 and NFS. The default cluster allow_cidrs (the
+#    subnet's address prefixes) already covers it because the appliance sits in the same subnet.
+# Deletion protection follows deletion_protection (a CanNotDelete lock on the appliance VM).
+# See README "NeuralSearch (optional)".
+# ns_provision           - (OPTIONAL, default false) Deploy the NeuralSearch appliance.
+# ns_resource_group_name - (OPTIONAL) Resource group for the appliance. Null keeps <resource_group_name>-search. Not the cluster's resource group.
+# ns_allow_cidrs         - (OPTIONAL) CIDR blocks allowed to reach the UI on TCP 443. Null keeps the VirtualNetwork service tag (VNet, peered VNets, VPN and ExpressRoute ranges). Setting it replaces the tag.
+# ns_vm_type             - (OPTIONAL) Azure VM size for the appliance. Null keeps the provider default, Standard_D16as_v5.
+ns_provision           = false
+ns_resource_group_name = null
+ns_allow_cidrs         = null
+ns_vm_type             = null

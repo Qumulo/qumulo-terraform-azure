@@ -1,0 +1,1979 @@
+# .github/workflows/azure.yml
+# Starts the Azure test in Qumulo/cnq-wrapper-ci and reports it as the check "azure / test".
+# Never add pull_request_target, workflow_run, issue_comment or any trigger outside the lint's allow-list (the step "lint").
+name: azure
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      provider_version:
+        type: string
+        required: false
+        default: ""
+        description: "X.Y.Z, or empty for the newest provider release"
+permissions: {}
+jobs:
+  test:
+    name: test
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355 # PUBLIC_JOB_TIMEOUT
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('azure-test-pr-{0}', github.event.pull_request.number) || format('azure-test-run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      actions: write # used only for the job's cancel of its own run, when the check must read cancelled
+    steps:
+      - id: start # the event, the commit, the branch, the fork rule, the helper library
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_PROVIDER_VERSION: ${{ inputs.provider_version }}
+        run: |
+          dir="${RUNNER_TEMP:?}/azure-ci"
+          mkdir -p "$dir"
+          chmod 0700 "$dir"
+          umask 077
+          # START: every deadline of this job is measured from it.
+          date -u +%s >"$dir/start"
+
+          # stop <code> <text>: the end of a job that dispatches nothing.
+          stop() {
+            printf '[0 min] result %s: %s\n' "$1" "$2"
+            printf '::error title=azure / test::%s\n' "$2"
+            printf '%s\n' "$2" >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          # 1. The fork rule, before anything else: a pull request whose head is not
+          # this repository (or whose fork is gone) is not tested. The job fails
+          # rather than skips, since a skipped job would satisfy a required check.
+          if [[ "${EVENT-}" == pull_request ]] \
+            && [[ -z "${PR_HEAD_REPO_ID-}" || "${PR_HEAD_REPO_ID-}" != "${GITHUB_REPOSITORY_ID-}" ]]; then
+            stop fork 'not tested: fork pull requests are not tested; push the branch to this repository'
+          fi
+
+          # 2. The tested commit and its branch, by event.
+          provider_version=''
+          case ${EVENT-} in
+            pull_request)
+              commit=${PR_HEAD_SHA-}
+              branch=${PR_HEAD_REF-}
+              diff_from="pr:${PR_BASE_SHA-}"
+              ;;
+            push)
+              commit=${GITHUB_SHA-}
+              branch=main
+              diff_from="push:${PUSH_BEFORE-}"
+              ;;
+            workflow_dispatch)
+              # A hand start runs on a branch, never on a tag.
+              [[ "${REF_TYPE-}" == branch ]] || stop refused 'not tested: inputs refused'
+              commit=${GITHUB_SHA-}
+              branch=${REF_NAME-}
+              diff_from=none
+              provider_version=${IN_PROVIDER_VERSION-}
+              ;;
+            *) stop refused 'not tested: inputs refused' ;;
+          esac
+
+          # 3. The formats of the dispatch payload.
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ || ! "$branch" =~ ^[A-Za-z0-9._/-]{1,200}$ \
+            || ! "$provider_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)?$ \
+            || ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]{0,19}$ || ! "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+            stop refused 'not tested: inputs refused'
+          fi
+          # A diff that cannot be taken runs the test.
+          if [[ ! "$diff_from" =~ ^(pr|push):[0-9a-f]{40}$ ]]; then diff_from=none; fi
+          printf '[0 min] event %s commit %s\n' "$EVENT" "$commit"
+
+          # 4. The helper library, and the tested commit for the step "release".
+          printf '%s\n' "$commit" >"$dir/commit"
+          cat >"$dir/lib.sh" <<'AZURE_CI_LIB'
+          # The helper library of the check "azure / test". The step "start" writes
+          # it; the steps "lint", "docs", "wait" and "release" source it. Nothing here
+          # prints the body of an API answer, a token, or the key: the log holds only
+          # the lines listed under "log" below and HTTP status codes.
+          set +x
+          umask 077
+
+          # ---------------------------------------------------------------------------
+          # Constants. This job cannot read the private repository, so each value is
+          # written out here under the name the CI's constant table gives it.
+          # ---------------------------------------------------------------------------
+          readonly PUBLIC_JOB_TIMEOUT=355        # PUBLIC_JOB_TIMEOUT, minutes: the job's timeout-minutes
+          readonly PUBLIC_END_MARGIN=3           # PUBLIC_END_MARGIN, minutes: the job stops itself this long before its timeout
+          readonly REDISPATCH_STOP=310           # REDISPATCH_STOP, minutes: no dispatch with this much or less of the job left
+          readonly REDISPATCH_INTERVAL=5         # REDISPATCH_INTERVAL, minutes: between dispatches, and between approval reads
+          readonly STATUS_READ_TRIES=3           # STATUS_READ_TRIES, tries of one call
+          readonly DISPATCH_TRIES=3              # DISPATCH_TRIES, tries of one dispatch
+          readonly STATUS_POLL_INTERVAL=60       # STATUS_POLL_INTERVAL, seconds: between reads of the private run
+          readonly LOOKUP_POLL=10                # LOOKUP_POLL, seconds: between lookups of a run by its name
+          readonly PUBLIC_API_TIMEOUT=30         # PUBLIC_API_TIMEOUT, seconds: one REST call
+          readonly APP_TOKEN_REMINT=50           # APP_TOKEN_REMINT, minutes: a token this old is replaced
+          readonly APP_JWT_LIFETIME=9            # APP_JWT_LIFETIME, minutes: the App's JSON Web Token
+          readonly BOOT_WATCHDOG=20              # BOOT_WATCHDOG, minutes: launch done and the test job still queued
+          readonly FORCE_CANCEL_DELAY=2          # FORCE_CANCEL_DELAY, minutes: after a cancel, and the self-cancel's wait
+          readonly SETTLE_SLACK=60               # SETTLE_SLACK, seconds: added to a role set's settle time
+          readonly VERDICT_ARTIFACT_MAX=64000    # VERDICT_ARTIFACT_MAX, bytes: a larger artifact is refused
+          readonly DUPLICATE_LOOKUP_WINDOW=5     # DUPLICATE_LOOKUP_WINDOW, minutes: after a dispatch, for a second run or a run not shown yet
+          readonly APPROVAL_WAIT_MAX=35          # APPROVAL_WAIT_MAX, days: how far back approval runs are listed
+          readonly ROLES_JOB_TIMEOUT=10          # ROLES_JOB_TIMEOUT, minutes: the private roles job's timeout
+          readonly LAUNCH_JOB_TIMEOUT=20         # LAUNCH_JOB_TIMEOUT, minutes: the private launch job's timeout
+          readonly TEST_JOB_TIMEOUT_BASIC=255    # TEST_JOB_TIMEOUT_BASIC, minutes: the private test job's timeout
+
+          # Seconds between the tries of one call and of one dispatch: "tries 60
+          # seconds apart".
+          readonly TRY_GAP=60
+          # The repository whose Actions the dispatch App reaches, and nothing else.
+          readonly PRIVATE_REPO='Qumulo/cnq-wrapper-ci'
+          readonly ISO_TIME='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          readonly RUN_ID='^[1-9][0-9]{0,19}$'
+          readonly TOKEN_SHAPE='^[A-Za-z0-9._-]{1,4096}$'
+
+          # ---------------------------------------------------------------------------
+          # The job's own files, its start, and its two credentials
+          # ---------------------------------------------------------------------------
+          AZ_DIR="${RUNNER_TEMP:?}/azure-ci"
+          RESPONSE="$AZ_DIR/response"            # the body of the last answer; its headers in "$RESPONSE.headers"
+          TOKEN_FILE="$AZ_DIR/token"
+          STATE_FILE="$AZ_DIR/state.json"
+
+          START=''
+          if [[ -f "$AZ_DIR/start" ]]; then START=$(<"$AZ_DIR/start"); fi
+          if [[ ! "$START" =~ ^[1-9][0-9]{0,11}$ ]]; then START=$(date -u +%s); fi
+          # The end of time: the step "wait" stops on its own here, and no wait
+          # between the tries of a call is started that would end after it.
+          END_OF_TIME=$((START + (PUBLIC_JOB_TIMEOUT - PUBLIC_END_MARGIN) * 60))
+
+          API=${GITHUB_API_URL:-https://api.github.com}
+          API=${API%/}
+          if [[ ! "$API" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$ ]]; then
+            API=https://api.github.com
+          fi
+
+          # The key and the job's token leave the environment here, once, so that no
+          # program this job starts inherits either. Only "wait" and "release" are
+          # given the key.
+          SIGNING_KEY=${APP_KEY-}
+          unset APP_KEY
+          CLIENT_ID=${APP_CLIENT_ID-}
+          JOB_TOKEN=${GH_TOKEN-}
+          unset GH_TOKEN
+
+          # The tested commit: "wait" is given it; "release" reads what "start" kept.
+          if [[ -z "${COMMIT-}" && -f "$AZ_DIR/commit" ]]; then COMMIT=$(<"$AZ_DIR/commit"); fi
+
+          # The installation token in hand and the time it was minted. The token
+          # file holds the same two, for the step "release".
+          TOKEN=''
+          TOKEN_MINTED=0
+          if [[ -f "$TOKEN_FILE" ]]; then
+            read -r TOKEN TOKEN_MINTED < <(jq -r '
+              if type == "object" and (.token | type) == "string" and (.minted | type) == "number"
+              then "\(.token) \(.minted | floor)" else "" end' "$TOKEN_FILE" 2>/dev/null) || :
+            if [[ ! "$TOKEN" =~ $TOKEN_SHAPE || ! "$TOKEN_MINTED" =~ ^[1-9][0-9]{0,11}$ ]]; then
+              TOKEN=''
+              TOKEN_MINTED=0
+            fi
+          fi
+
+          HTTP_CODE=000
+          NO_TOKEN=0
+          WAIT=0
+          LIMITED=0
+          READ_CODE=000
+          WITH_DETAILS=true
+          SEQ=0
+          PRIVATE_RUN=''
+          PRIVATE_NUMBER=''
+          LAST_NUMBER=''
+          DISPATCH_TRIES_USED=0
+          declare -ga FOUND_IDS=() FOUND_NUMBERS=()
+          declare -gA J_STATUS=() J_CONCLUSION=() J_STARTED=() J_BEGAN=() J_ENDED=() SEEN=() VERDICT_RC=()
+          ANY_CANCELLED=0
+          RUN_STATUS='' RUN_CONCLUSION='' RUN_NUMBER='' RUN_CREATED=''
+          V_CODE='' V_HASH='' V_SETTLE='' V_APPROVAL='' V_VALUE=''
+          APPLIED_SETTLE='' APPLIED_EPOCH=0
+          OWN_CANCEL=0 WATCHDOG_STAGE=0 LAUNCH_ABSENT_ONCE=0 LAUNCH_HANDED_ON=0
+          DECISION='' OUTCOME='' OUTCOME_VALUE='' REPORT_KIND=''
+          ASKED_TO_CANCEL=' '
+
+          # ---------------------------------------------------------------------------
+          # The log and the check's text
+          # ---------------------------------------------------------------------------
+
+          # log <line>: one line of the public log, after the minutes since the job
+          # started. The lines are: "event", "lint", "docs-only", "dispatch",
+          # "private run", "waiting", "watchdog", "status unreadable", "result", and
+          # the status code of a call that failed where nothing else shows it.
+          log() {
+            local t
+            t=$(date -u +%s) || t=$START
+            printf '[%s min] %s\n' "$(((t - START) / 60))" "$*"
+          }
+
+          # verdict_text <code> [<value>] [<private run number>]: the code's text.
+          # <value> fills the code's own placeholder: the label, the launch step, the
+          # role set's hash, or the workflow file.
+          verdict_text() {
+            local code=$1 value=${2:-?} number=${3:-?}
+            case $code in
+              pass) printf 'pass' ;;
+              docs-only) printf 'documentation only' ;;
+              fail) printf 'failure: %s FAILED' "$value" ;;
+              refused-calls) printf 'failure: Azure refused calls (see private run %s)' "$number" ;;
+              leak) printf 'failure: leak (resources left after destroy)' ;;
+              deadline) printf 'failure: deadline' ;;
+              killed) printf 'failure: killed' ;;
+              not-tested) printf 'not tested: %s FAILED' "$value" ;;
+              quota) printf 'not tested: quota' ;;
+              rights-not-ready) printf 'not tested: rights not ready' ;;
+              runner-lost) printf 'not tested: runner lost' ;;
+              runner-did-not-start) printf 'not tested: runner did not start' ;;
+              launch-failed) printf 'not tested: launch failed (%s)' "$value" ;;
+              roles-plan-failed) printf 'not tested: roles plan failed' ;;
+              refused) printf 'not tested: inputs refused' ;;
+              role-change-rejected) printf 'failure: role change rejected (ci-%s)' "$value" ;;
+              queue-too-long) printf 'not tested: queue too long' ;;
+              dispatch-failed) printf 'dispatch failed, re-run' ;;
+              private-cancelled) printf 'not tested: private run cancelled' ;;
+              fork) printf 'not tested: fork pull requests are not tested; push the branch to this repository' ;;
+              lint-failed) printf 'failure: trigger lint (%s)' "$value" ;;
+              superseded) printf 'cancelled: superseded by a newer push' ;;
+              waiting-for-approval) printf 'waiting for role approval of ci-%s; re-run once approved' "$value" ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # report <code> [<value>] [<private run number>]: writes the check's text as
+          # an annotation and as the first line of the job summary. With a private
+          # run's number the text ends with it. Sets REPORT_KIND to notice (success),
+          # warning (cancelled), or error (failure).
+          report() {
+            local code=$1 value=${2-} number=${3-} text kind
+            if ! text=$(verdict_text "$code" "$value" "$number"); then
+              code=runner-lost
+              text='not tested: runner lost'
+            fi
+            if [[ -n "$number" && "$code" != refused-calls ]]; then
+              text+=" (private run $number)"
+            fi
+            case $code in
+              pass | docs-only) kind=notice ;;
+              superseded | waiting-for-approval) kind=warning ;;
+              *) kind=error ;;
+            esac
+            log "result $code: $text"
+            printf '::%s title=azure / test::%s\n' "$kind" "$text"
+            if [[ -n "${GITHUB_STEP_SUMMARY-}" ]]; then
+              printf '%s\n' "$text" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            REPORT_KIND=$kind
+          }
+
+          # ---------------------------------------------------------------------------
+          # One call, and the rate-limit rule
+          # ---------------------------------------------------------------------------
+
+          # header_value <headers file> <name>: the value of that header in the last
+          # answer the file holds. Return 1 when it has none.
+          header_value() {
+            local file=$1 wanted=${2,,} line name value found=0 out=''
+            [[ -f "$file" ]] || return 1
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              line=${line%$'\r'}
+              if [[ "$line" == HTTP/* ]]; then
+                found=0
+                out=''
+                continue
+              fi
+              [[ "$line" == *:* ]] || continue
+              name=${line%%:*}
+              [[ "${name,,}" == "$wanted" ]] || continue
+              value=${line#*:}
+              value=${value#"${value%%[![:space:]]*}"}
+              value=${value%"${value##*[![:space:]]}"}
+              found=1
+              out=$value
+            done <"$file"
+            ((found)) || return 1
+            printf '%s\n' "$out"
+          }
+
+          # rate_limit <status> <headers file> <gap> <now> <time left>
+          # The one rate-limit rule of this CI. An answer is a rate limit when its
+          # status is 429, or 403 with a retry-after header or an
+          # x-ratelimit-remaining header of 0. The wait before the next try is the
+          # larger of the caller's gap and what the headers ask for: retry-after
+          # seconds, or the time to x-ratelimit-reset when the remaining count is 0.
+          # Prints "retry <wait>", or "fail <wait>" when that wait is longer than the
+          # time left, or "none" when the answer is no rate limit.
+          rate_limit() {
+            local status=$1 headers=$2 gap=$3 now=$4 left=$5
+            local seconds='^(0|[1-9][0-9]{0,11})$'
+            if [[ ! "$status" =~ ^[0-9]{1,3}$ || ! "$gap" =~ $seconds || ! "$now" =~ $seconds \
+              || ! "$left" =~ ^-?(0|[1-9][0-9]{0,11})$ ]]; then
+              return 2
+            fi
+            status=$((10#$status))
+            local retry_after='' remaining='' reset='' has_retry_after=0 limited=0
+            if retry_after=$(header_value "$headers" retry-after); then has_retry_after=1; fi
+            remaining=$(header_value "$headers" x-ratelimit-remaining) || remaining=''
+            reset=$(header_value "$headers" x-ratelimit-reset) || reset=''
+            if ((status == 429)); then
+              limited=1
+            elif ((status == 403)) && { ((has_retry_after)) || [[ "$remaining" == 0 ]]; }; then
+              limited=1
+            fi
+            if ((!limited)); then
+              printf 'none\n'
+              return 0
+            fi
+            # A header that is absent, or not whole seconds, asks for nothing.
+            local asked=0 wait=$gap
+            if [[ "$retry_after" =~ $seconds ]]; then asked=$retry_after; fi
+            if [[ "$remaining" == 0 && "$reset" =~ $seconds ]] && ((reset - now > asked)); then
+              asked=$((reset - now))
+            fi
+            if ((asked > wait)); then wait=$asked; fi
+            if ((wait > left)); then
+              printf 'fail %s\n' "$wait"
+            else
+              printf 'retry %s\n' "$wait"
+            fi
+          }
+
+          # retry_wait [401]: what follows a call that answered HTTP_CODE, for a
+          # caller with a try left. Retried: no answer (000), any 5xx, a rate limit,
+          # and 401 when the caller names it. Sets WAIT, the seconds before the next
+          # try, and LIMITED, whether the answer was a rate limit: its wait is
+          # counted from the answer. Return: 0 wait, then try again; 1 the answer
+          # is not retried; 3 the wait would end after the end of time, so the call
+          # has failed.
+          retry_wait() {
+            local t left verdict
+            t=$(date -u +%s)
+            left=$((END_OF_TIME - t))
+            WAIT=$TRY_GAP
+            LIMITED=0
+            verdict=$(rate_limit "$HTTP_CODE" "$RESPONSE.headers" "$TRY_GAP" "$t" "$left") || verdict=none
+            case $verdict in
+              'retry '*)
+                WAIT=${verdict#retry }
+                LIMITED=1
+                return 0
+                ;;
+              'fail '*)
+                WAIT=${verdict#fail }
+                LIMITED=1
+                return 3
+                ;;
+              *) ;;
+            esac
+            if [[ "$HTTP_CODE" == 000 || "$HTTP_CODE" == 5?? || ("$HTTP_CODE" == 401 && "${1-}" == 401) ]]; then
+              if ((TRY_GAP > left)); then return 3; fi
+              return 0
+            fi
+            return 1
+          }
+
+          # is_rate_limit: whether the last answer is a rate limit.
+          is_rate_limit() {
+            local t verdict
+            t=$(date -u +%s)
+            verdict=$(rate_limit "$HTTP_CODE" "$RESPONSE.headers" "$TRY_GAP" "$t" 0) || verdict=none
+            [[ "$verdict" != none ]]
+          }
+
+          # api_call <token> <method> <path> [<request body file>]
+          # One call of the REST API. Sets HTTP_CODE (000 for no answer) and leaves
+          # the answer's body in $RESPONSE and its headers in $RESPONSE.headers. The
+          # token reaches curl on its standard input, never on a command line.
+          api_call() {
+            local token=$1 method=$2 path=$3 body=${4-}
+            HTTP_CODE=000
+            : >"$RESPONSE"
+            : >"$RESPONSE.headers"
+            if [[ "$path" != /* || "$path" =~ [[:space:][:cntrl:]] ]]; then return 0; fi
+            local -a args=(
+              -sS --max-time "$PUBLIC_API_TIMEOUT" -X "$method"
+              -o "$RESPONSE" -D "$RESPONSE.headers" -w '%{http_code}'
+              -H 'Accept: application/vnd.github+json'
+              -H 'X-GitHub-Api-Version: 2022-11-28'
+            )
+            if [[ -n "$body" ]]; then
+              args+=(-H 'Content-Type: application/json' --data-binary "@$body")
+            fi
+            HTTP_CODE=$(printf 'Authorization: Bearer %s\n' "$token" | curl "${args[@]}" -H @- "$API$path" 2>/dev/null) || true
+            if [[ ! "$HTTP_CODE" =~ ^[0-9]{3}$ ]]; then HTTP_CODE=000; fi
+          }
+
+          # ---------------------------------------------------------------------------
+          # The dispatch App's token
+          # ---------------------------------------------------------------------------
+
+          b64url() {
+            base64 -w 0 | tr '+/' '-_' | tr -d '='
+          }
+
+          # app_jwt: prints a JSON Web Token for the App: issued 60 seconds ago, good
+          # for APP_JWT_LIFETIME, signed with the key through a process substitution,
+          # never through a file. Return 1 when the key cannot sign.
+          app_jwt() {
+            local t iat exp head claims signature
+            t=$(date -u +%s) || return 1
+            iat=$((t - 60))
+            exp=$((iat + APP_JWT_LIFETIME * 60))
+            head=$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | b64url) || return 1
+            claims=$(jq -cj -n --argjson iat "$iat" --argjson exp "$exp" --arg iss "$CLIENT_ID" \
+              '{iat: $iat, exp: $exp, iss: $iss}' | b64url) || return 1
+            signature=$(printf '%s' "$head.$claims" \
+              | openssl dgst -sha256 -sign <(printf '%s\n' "$SIGNING_KEY") 2>/dev/null | b64url) || return 1
+            [[ -n "$signature" ]] || return 1
+            printf '%s.%s.%s' "$head" "$claims" "$signature"
+          }
+
+          # app_call <method> <path> [<request body file>]: one call as the App, with
+          # a new JSON Web Token a try, up to STATUS_READ_TRIES. Return 1 when the
+          # key cannot sign.
+          app_call() {
+            local try jwt
+            for ((try = 1; ; try++)); do
+              if ! jwt=$(app_jwt); then
+                HTTP_CODE=000
+                return 1
+              fi
+              api_call "$jwt" "$@"
+              ((try < STATUS_READ_TRIES)) || break
+              retry_wait 401 || break
+              sleep "$WAIT"
+            done
+          }
+
+          # token_fresh: whether a token is in hand that is younger than
+          # APP_TOKEN_REMINT.
+          token_fresh() {
+            local t
+            [[ -n "$TOKEN" ]] || return 1
+            t=$(date -u +%s) || return 1
+            ((t - TOKEN_MINTED < APP_TOKEN_REMINT * 60))
+          }
+
+          # revoke <token>: deletes that token, up to STATUS_READ_TRIES. A revoke
+          # that fails is logged and nothing more: the token lapses within the hour.
+          revoke() {
+            local try
+            for ((try = 1; ; try++)); do
+              api_call "$1" DELETE /installation/token
+              ((try < STATUS_READ_TRIES)) || break
+              retry_wait || break
+              sleep "$WAIT"
+            done
+            if [[ "$HTTP_CODE" != 204 ]]; then log "revoke: HTTP $HTTP_CODE"; fi
+          }
+
+          # mint: a new installation token for the private repository's Actions, in
+          # the token file as {"token":..,"minted":<epoch>}, mode 0600; then the
+          # token it replaces is revoked. Return 1 when no token was minted.
+          mint() {
+            local old installation token t
+            if [[ -z "$SIGNING_KEY" || ! "$CLIENT_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+              log 'mint: no key or no client id'
+              return 1
+            fi
+            old=$TOKEN
+            if ! app_call GET "/repos/$PRIVATE_REPO/installation"; then
+              log 'mint: the key cannot sign'
+              return 1
+            fi
+            if [[ "$HTTP_CODE" != 200 ]]; then
+              log "mint: installation HTTP $HTTP_CODE"
+              return 1
+            fi
+            installation=$(jq -r 'if type == "object" and (.id | type) == "number" then .id else "" end' \
+              "$RESPONSE" 2>/dev/null) || installation=''
+            if [[ ! "$installation" =~ ^[1-9][0-9]{0,18}$ ]]; then
+              log 'mint: installation HTTP 200 without an id'
+              return 1
+            fi
+            printf '%s' '{"repositories":["cnq-wrapper-ci"],"permissions":{"actions":"write"}}' >"$AZ_DIR/mint.json"
+            if ! app_call POST "/app/installations/$installation/access_tokens" "$AZ_DIR/mint.json"; then
+              log 'mint: the key cannot sign'
+              return 1
+            fi
+            if [[ "$HTTP_CODE" != 201 ]]; then
+              log "mint: token HTTP $HTTP_CODE"
+              return 1
+            fi
+            token=$(jq -r 'if type == "object" and (.token | type) == "string" then .token else "" end' \
+              "$RESPONSE" 2>/dev/null) || token=''
+            : >"$RESPONSE"
+            if [[ ! "$token" =~ $TOKEN_SHAPE ]]; then
+              log 'mint: token HTTP 201 without a token'
+              return 1
+            fi
+            t=$(date -u +%s)
+            : >"$TOKEN_FILE.new"
+            chmod 0600 "$TOKEN_FILE.new"
+            printf '{"token":"%s","minted":%s}' "$token" "$t" >"$TOKEN_FILE.new"
+            mv -f "$TOKEN_FILE.new" "$TOKEN_FILE"
+            TOKEN=$token
+            TOKEN_MINTED=$t
+            if [[ -n "$old" ]]; then revoke "$old"; fi
+            return 0
+          }
+
+          # gh_api <method> <path> [<request body file>]
+          # One call with the App's installation token, minted first when there is
+          # none or the one in hand is APP_TOKEN_REMINT old. Sets HTTP_CODE as
+          # api_call does. When no token could be minted no call is made: HTTP_CODE
+          # is 000 and NO_TOKEN is 1.
+          gh_api() {
+            NO_TOKEN=0
+            if ! token_fresh && ! mint; then
+              NO_TOKEN=1
+              HTTP_CODE=000
+              return 0
+            fi
+            api_call "$TOKEN" "$@"
+          }
+
+          # gh_try <method> <path> [<request body file>]
+          # gh_api up to STATUS_READ_TRIES times, the tries TRY_GAP apart, again
+          # after no answer, a 5xx, a rate limit (after the wait it asks for, when
+          # that is longer), and a 401 (after a new token). Any other answer is
+          # returned at once, and so is one whose wait would end after the end of
+          # time: the caller treats what HTTP_CODE holds as the call's failure.
+          gh_try() {
+            local try code
+            for ((try = 1; ; try++)); do
+              gh_api "$@"
+              ((!NO_TOKEN)) || break
+              ((try < STATUS_READ_TRIES)) || break
+              retry_wait 401 || break
+              if [[ "$HTTP_CODE" == 401 ]]; then
+                code=$HTTP_CODE
+                if ! mint; then
+                  HTTP_CODE=$code
+                  break
+                fi
+              fi
+              sleep "$WAIT"
+            done
+          }
+
+          # ---------------------------------------------------------------------------
+          # The state file, and time
+          # ---------------------------------------------------------------------------
+
+          # state_write <seq> <private run id or empty> <dispatching> <final>
+          # What "release" reads: written to a temporary file, then renamed.
+          state_write() {
+            jq -cj -n --argjson seq "$1" --arg run "$2" --argjson dispatching "$3" --argjson final "$4" \
+              '{schema: 1, seq: $seq, private_run: $run, dispatching: $dispatching, final: $final}' >"$STATE_FILE.new"
+            mv -f "$STATE_FILE.new" "$STATE_FILE"
+          }
+
+          # dispatch_allowed_at <epoch>: whether a dispatch may be made at that time:
+          # only while more than REDISPATCH_STOP of the job is left.
+          dispatch_allowed_at() {
+            ((START + PUBLIC_JOB_TIMEOUT * 60 - $1 > REDISPATCH_STOP * 60))
+          }
+
+          # sleep_until <epoch>
+          sleep_until() {
+            local t
+            t=$(date -u +%s)
+            if (($1 > t)); then sleep "$(($1 - t))"; fi
+          }
+
+          # utc <epoch>: that time as YYYY-MM-DDTHH:MM:SSZ.
+          utc() {
+            date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
+          }
+
+          # ---------------------------------------------------------------------------
+          # Dispatch: payload, lookup by name, retries
+          # ---------------------------------------------------------------------------
+
+          # next_page: prints the path of the "next" page the last answer's Link
+          # header names. Return 1 when it names none on this API.
+          next_page() {
+            local link part url
+            link=$(header_value "$RESPONSE.headers" link) || return 1
+            while [[ -n "$link" ]]; do
+              part=${link%%,*}
+              if [[ "$part" == *'rel="next"'* && "$part" =~ \<([^\<\>[:space:]]+)\> ]]; then
+                url=${BASH_REMATCH[1]}
+                [[ "$url" == "$API"/* ]] || return 1
+                printf '%s' "${url#"$API"}"
+                return 0
+              fi
+              [[ "$link" == *,* ]] || break
+              link=${link#*,}
+            done
+            return 1
+          }
+
+          # lookup <seq> <gh_api|gh_try>: the private runs whose name is exactly
+          # "azure-test <run id>-<attempt>-<seq> <commit>", among the dispatched runs
+          # made since five minutes before this job started, on up to three pages of
+          # 100. Sets FOUND_IDS and FOUND_NUMBERS, lowest id first. Return 1 when
+          # the first page could not be read.
+          lookup() {
+            local seq=$1 call=$2 name since path page lines id number
+            FOUND_IDS=()
+            FOUND_NUMBERS=()
+            name="azure-test $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$seq $COMMIT"
+            since=$(utc "$((START - 300))") || return 1
+            path="/repos/$PRIVATE_REPO/actions/workflows/azure-test.yml/runs?event=workflow_dispatch&created=%3E%3D$since&per_page=100"
+            lines=''
+            for ((page = 1; page <= 3; page++)); do
+              "$call" GET "$path"
+              if [[ "$HTTP_CODE" != 200 ]]; then
+                ((page > 1)) || return 1
+                break
+              fi
+              lines+=$(jq -r --arg name "$name" '
+                .workflow_runs[]?
+                | select(type == "object" and .display_title == $name
+                         and (.id | type) == "number" and (.run_number | type) == "number")
+                | "\(.id) \(.run_number)"' "$RESPONSE" 2>/dev/null) || true
+              lines+=$'\n'
+              path=$(next_page) || break
+            done
+            while read -r id number; do
+              [[ "$id" =~ $RUN_ID && "$number" =~ ^[1-9][0-9]{0,11}$ ]] || continue
+              FOUND_IDS+=("$id")
+              FOUND_NUMBERS+=("$number")
+            done < <(printf '%s' "$lines" | sort -n -u -k1,1)
+            return 0
+          }
+
+          # cancel_other <run id>: best effort, logged.
+          cancel_other() {
+            gh_api POST "/repos/$PRIVATE_REPO/actions/runs/$1/cancel"
+            log "second run of the name: cancel HTTP $HTTP_CODE"
+            if [[ "$HTTP_CODE" == 2?? ]]; then ASKED_TO_CANCEL+="$1 "; fi
+          }
+
+          # lookup_keep <seq>: the lookup while no run is followed yet. Of several
+          # runs of the name it keeps the one with the lowest id and cancels the
+          # others. Sets PRIVATE_RUN and PRIVATE_NUMBER. Return 1 when none is found.
+          lookup_keep() {
+            local -a ids
+            local i
+            lookup "$1" gh_api || return 1
+            ((${#FOUND_IDS[@]} > 0)) || return 1
+            PRIVATE_RUN=${FOUND_IDS[0]}
+            PRIVATE_NUMBER=${FOUND_NUMBERS[0]}
+            ids=("${FOUND_IDS[@]}")
+            for ((i = 1; i < ${#ids[@]}; i++)); do
+              cancel_other "${ids[i]}"
+            done
+            return 0
+          }
+
+          # payload <seq>: the dispatch's body, in $AZ_DIR/payload.json.
+          payload() {
+            local version
+            # The one place that decides the provider version a dispatch carries. A
+            # hand start sends the version it named and every other event sends
+            # none: the step "start" passes a version on for workflow_dispatch
+            # alone. The private run accepts a version from a hand start and from no
+            # other event of this workflow.
+            version=${PROVIDER_VERSION-}
+            jq -cj -n --arg commit "$COMMIT" --arg branch "$BRANCH" --arg event "$EVENT" \
+              --arg version "$version" --arg run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$1" \
+              --argjson details "$WITH_DETAILS" '
+              {ref: "main",
+               inputs: {commit: $commit, branch: $branch, event: $event, preset: "basic",
+                        provider_version: $version, public_run: $run}}
+              + (if $details then {return_run_details: true} else {} end)' >"$AZ_DIR/payload.json"
+          }
+
+          # poll_lookup <seq> <until epoch>: lookup_keep every LOOKUP_POLL until that
+          # time. Return 0 as soon as a run is found.
+          poll_lookup() {
+            local t
+            while :; do
+              if lookup_keep "$1"; then return 0; fi
+              t=$(date -u +%s)
+              (($2 > t)) || return 1
+              if (($2 - t < LOOKUP_POLL)); then sleep "$(($2 - t))"; else sleep "$LOOKUP_POLL"; fi
+            done
+          }
+
+          # dispatch <seq>: starts the private run, DISPATCH_TRIES tries TRY_GAP
+          # apart. Before every try but the first it looks the run up by name, since
+          # an earlier POST may have worked. Sets PRIVATE_RUN, and PRIVATE_NUMBER
+          # when the lookup found the run, and DISPATCH_TRIES_USED. Return 1 for
+          # dispatch-failed.
+          dispatch() {
+            local seq=$1 try try_start id t rc
+            PRIVATE_RUN=''
+            PRIVATE_NUMBER=''
+            for ((try = 1; try <= DISPATCH_TRIES; try++)); do
+              DISPATCH_TRIES_USED=$try
+              try_start=$(date -u +%s)
+              if ((try > 1)) && lookup_keep "$seq"; then return 0; fi
+              while :; do
+                payload "$seq"
+                state_write "$seq" '' true false
+                gh_api POST "/repos/$PRIVATE_REPO/actions/workflows/azure-test.yml/dispatches" "$AZ_DIR/payload.json"
+                # A 422 to a body that asks for the run's id: the field is taken to
+                # be the refused part. The same body goes once more, at once, without
+                # it, and no later POST of this job carries it.
+                if [[ "$HTTP_CODE" == 422 && "$WITH_DETAILS" == true ]]; then
+                  WITH_DETAILS=false
+                  continue
+                fi
+                break
+              done
+              case $HTTP_CODE in
+                2??)
+                  id=$(jq -r 'if type == "object" and (.workflow_run_id | type) == "number"
+                              then .workflow_run_id else "" end' "$RESPONSE" 2>/dev/null) || id=''
+                  if [[ "$id" =~ $RUN_ID ]]; then
+                    PRIVATE_RUN=$id
+                    return 0
+                  fi
+                  # Accepted, with no run id in the answer: the run is found by name.
+                  ((try < DISPATCH_TRIES)) || break
+                  if poll_lookup "$seq" "$((try_start + TRY_GAP))"; then return 0; fi
+                  continue
+                  ;;
+                400 | 404 | 422) return 1 ;;
+                403)
+                  if ! is_rate_limit; then return 1; fi
+                  ;;
+                401)
+                  # A new token; this try counts.
+                  mint || :
+                  HTTP_CODE=401
+                  ;;
+                *) ;;
+              esac
+              ((try < DISPATCH_TRIES)) || break
+              rc=0
+              retry_wait || rc=$?
+              if ((rc == 3)); then break; fi
+              if ((rc == 1)); then WAIT=$TRY_GAP; fi
+              # The tries are TRY_GAP apart, start to start. After a rate limit
+              # the wait is the one its answer asked for, from that answer on.
+              if ((LIMITED)); then
+                sleep "$WAIT"
+              else
+                sleep_until "$((try_start + WAIT))"
+              fi
+            done
+            t=$(date -u +%s)
+            if poll_lookup "$seq" "$((t + TRY_GAP))"; then return 0; fi
+            return 1
+          }
+
+          # dispatch_sweep: starts the private repository's sweep, on main, with no
+          # inputs: DISPATCH_TRIES tries. Return 1 when it was not started.
+          dispatch_sweep() {
+            local try rc
+            printf '%s' '{"ref":"main"}' >"$AZ_DIR/sweep.json"
+            for ((try = 1; try <= DISPATCH_TRIES; try++)); do
+              gh_api POST "/repos/$PRIVATE_REPO/actions/workflows/azure-sweep.yml/dispatches" "$AZ_DIR/sweep.json"
+              case $HTTP_CODE in
+                2??) return 0 ;;
+                400 | 404 | 422) return 1 ;;
+                403)
+                  if ! is_rate_limit; then return 1; fi
+                  ;;
+                401)
+                  mint || :
+                  HTTP_CODE=401
+                  ;;
+                *) ;;
+              esac
+              ((try < DISPATCH_TRIES)) || break
+              rc=0
+              retry_wait || rc=$?
+              if ((rc == 3)); then return 1; fi
+              if ((rc == 1)); then WAIT=$TRY_GAP; fi
+              sleep "$WAIT"
+            done
+            return 1
+          }
+
+          # ---------------------------------------------------------------------------
+          # Reading the private run
+          # ---------------------------------------------------------------------------
+
+          # read_run <run id>: sets RUN_STATUS, RUN_CONCLUSION, RUN_NUMBER, and
+          # RUN_CREATED. Return: 0 read; 1 the run is gone (404); 2 unreadable, with
+          # the status code in READ_CODE.
+          read_run() {
+            local line
+            gh_try GET "/repos/$PRIVATE_REPO/actions/runs/$1"
+            READ_CODE=$HTTP_CODE
+            if [[ "$HTTP_CODE" == 404 ]]; then return 1; fi
+            if [[ "$HTTP_CODE" != 200 ]]; then return 2; fi
+            line=$(jq -r '
+              def word: if type == "string" and test("\\A[a-z_]{1,20}\\z") then . else "none" end;
+              select(type == "object")
+              | [ (.status | word), (.conclusion | word),
+                  (.run_number | if type == "number" and . >= 1 then floor else 0 end),
+                  (.created_at | if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z")
+                                 then . else "-" end)
+                ] | join(" ")' "$RESPONSE" 2>/dev/null) || line=''
+            read -r RUN_STATUS RUN_CONCLUSION RUN_NUMBER RUN_CREATED <<<"$line"
+            if [[ -z "$RUN_CREATED" || ! "$RUN_NUMBER" =~ ^[0-9]{1,12}$ ]]; then return 2; fi
+            if [[ "$RUN_NUMBER" == 0 ]]; then RUN_NUMBER='?'; fi
+            return 0
+          }
+
+          # jobs_digest: the roles, launch, and test jobs of the jobs list in
+          # $RESPONSE, one line each: name, status ("absent" when the list does not
+          # hold the job), conclusion, whether it started, and its start and end as
+          # epoch seconds (0 when unknown); then "cancelled <0|1>", whether any job
+          # of the list concluded cancelled.
+          #
+          # A job started when a runner ran it: its status is in_progress, or it is
+          # completed with a step that is neither queued nor pending. A job that is
+          # queued, waiting, pending, requested, or not in the list has not started,
+          # nor has one that completed with no step that ran, or was skipped.
+          jobs_digest() {
+            jq -r '
+              def word: if type == "string" and test("\\A[a-z_]{1,20}\\z") then . else "none" end;
+              def epoch: if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z")
+                         then (sub("\\.[0-9]+Z\\z"; "Z") | fromdateiso8601) else 0 end;
+              select(type == "object")
+              | [.jobs[]? | select(type == "object")] as $jobs
+              | ( ("roles", "launch", "test") as $name
+                  | ([$jobs[] | select(.name == $name)] | last) as $job
+                  | if $job == null then "\($name) absent none 0 0 0"
+                    else
+                      ($job.status | word) as $status
+                      | ($job.conclusion | word) as $conclusion
+                      | (if $status == "in_progress" then 1
+                         elif $status == "completed" and $conclusion != "skipped"
+                              and ([$job.steps[]? | select(type == "object") | .status
+                                    | select(. != "queued" and . != "pending")] | length > 0) then 1
+                         else 0 end) as $started
+                      | "\($name) \($status) \($conclusion) \($started) \($job.started_at | epoch) \($job.completed_at | epoch)"
+                    end ),
+                "cancelled \(if any($jobs[]; .conclusion == "cancelled") then 1 else 0 end)"
+            ' "$RESPONSE" 2>/dev/null
+          }
+
+          # read_jobs <run id>: the jobs of the run's latest attempt, into J_STATUS,
+          # J_CONCLUSION, J_STARTED, J_BEGAN, J_ENDED (by job name) and
+          # ANY_CANCELLED. Return: 0 read; 2 unreadable, with READ_CODE.
+          read_jobs() {
+            local lines name status conclusion started began ended count=0
+            gh_try GET "/repos/$PRIVATE_REPO/actions/runs/$1/jobs?filter=latest&per_page=100"
+            READ_CODE=$HTTP_CODE
+            if [[ "$HTTP_CODE" != 200 ]]; then return 2; fi
+            lines=$(jobs_digest) || return 2
+            while read -r name status conclusion started began ended; do
+              case $name in
+                roles | launch | test)
+                  J_STATUS[$name]=$status
+                  J_CONCLUSION[$name]=$conclusion
+                  J_STARTED[$name]=$started
+                  J_BEGAN[$name]=$began
+                  J_ENDED[$name]=$ended
+                  count=$((count + 1))
+                  ;;
+                cancelled)
+                  ANY_CANCELLED=$status
+                  count=$((count + 1))
+                  ;;
+                *) ;;
+              esac
+            done <<<"$lines"
+            if ((count != 4)); then return 2; fi
+            return 0
+          }
+
+          # other_test_started <run id>: for a run this job does not follow, one
+          # call. Return: 0 its test job started; 1 it has not; 2 unreadable.
+          other_test_started() {
+            local lines name status conclusion started rest
+            "${2:-gh_api}" GET "/repos/$PRIVATE_REPO/actions/runs/$1/jobs?filter=latest&per_page=100"
+            if [[ "$HTTP_CODE" != 200 ]]; then return 2; fi
+            lines=$(jobs_digest) || return 2
+            while read -r name status conclusion started rest; do
+              if [[ "$name" == test ]]; then
+                if [[ "$started" == 1 ]]; then return 0; fi
+                return 1
+              fi
+            done <<<"$lines"
+            return 2
+          }
+
+          # completed_after_start <job>: the job completed, and a runner had run it.
+          completed_after_start() {
+            [[ "${J_STATUS[$1]}" == completed && "${J_STARTED[$1]}" == 1 ]]
+          }
+
+          # skipped <job>
+          skipped() {
+            [[ "${J_STATUS[$1]}" == completed && "${J_CONCLUSION[$1]}" == skipped ]]
+          }
+
+          # at_timeout <job> <its timeout in minutes>: the job was cancelled at its
+          # own timeout: it concluded cancelled or timed_out at least that long after
+          # it started. That is no cancel by someone.
+          at_timeout() {
+            local conclusion=${J_CONCLUSION[$1]} began=${J_BEGAN[$1]} ended=${J_ENDED[$1]}
+            [[ "$conclusion" == cancelled || "$conclusion" == timed_out ]] || return 1
+            ((began > 0 && ended > 0 && ended - began >= $2 * 60))
+          }
+
+          # log_job_changes: "private run <number>: <job> <status> <minutes>" for
+          # each of roles, launch, and test whose status changed since the last
+          # read; a completed job shows its conclusion, and the minutes it ran.
+          log_job_changes() {
+            local job word minutes t began ended
+            t=$(date -u +%s)
+            for job in roles launch test; do
+              word=${J_STATUS[$job]}
+              [[ "$word" != absent ]] || continue
+              if [[ "$word" == completed ]]; then word=${J_CONCLUSION[$job]}; fi
+              [[ "$word" != "${SEEN[$job]-}" ]] || continue
+              SEEN[$job]=$word
+              minutes=0
+              began=${J_BEGAN[$job]}
+              ended=${J_ENDED[$job]}
+              if ((began > 0 && ended >= began)); then
+                minutes=$(((ended - began) / 60))
+              elif ((began > 0 && t > began)) && [[ "${J_STATUS[$job]}" == in_progress ]]; then
+                minutes=$(((t - began) / 60))
+              fi
+              log "private run $LAST_NUMBER: $job $word $minutes"
+            done
+          }
+
+          # ---------------------------------------------------------------------------
+          # Artifacts: the verdicts, and an approval run's "applied"
+          # ---------------------------------------------------------------------------
+
+          # fetch_artifact <run id> <artifact name> <file in it>
+          # The newest artifact of that name that has not expired: refused over
+          # VERDICT_ARTIFACT_MAX, downloaded, and that one file of it extracted to
+          # $AZ_DIR/member.json. The Authorization header goes to the REST API's own
+          # host only: the address the API redirects to is read from its answer and
+          # fetched by a second call that carries no credential.
+          # Return: 0 extracted; 1 absent (none, expired, too large, not an archive
+          # that holds the file); 2 unreadable, with READ_CODE.
+          fetch_artifact() {
+            local run=$1 name=$2 member=$3 line id size location code bytes
+            local store='^https://[A-Za-z0-9._~:/?&=%+,;@!*()-]+$'
+            rm -f "$AZ_DIR/artifact.zip" "$AZ_DIR/member.json"
+            gh_try GET "/repos/$PRIVATE_REPO/actions/runs/$run/artifacts?name=$name&per_page=100"
+            READ_CODE=$HTTP_CODE
+            if [[ "$HTTP_CODE" != 200 ]]; then return 2; fi
+            line=$(jq -r --arg name "$name" '
+              [ .artifacts[]?
+                | select(type == "object" and .name == $name and .expired != true
+                         and (.id | type) == "number" and (.size_in_bytes | type) == "number") ]
+              | sort_by((.created_at | if type == "string" then . else "" end), .id) | last
+              | if . == null then empty else "\(.id) \(.size_in_bytes)" end' "$RESPONSE" 2>/dev/null) || line=''
+            [[ -n "$line" ]] || return 1
+            read -r id size <<<"$line"
+            [[ "$id" =~ $RUN_ID && "$size" =~ ^[0-9]{1,15}$ ]] || return 1
+            ((size <= VERDICT_ARTIFACT_MAX)) || return 1
+
+            gh_try GET "/repos/$PRIVATE_REPO/actions/artifacts/$id/zip"
+            READ_CODE=$HTTP_CODE
+            case $HTTP_CODE in
+              302) ;;
+              404 | 410) return 1 ;;
+              *) return 2 ;;
+            esac
+            location=$(header_value "$RESPONSE.headers" location) || return 2
+            [[ "$location" =~ $store ]] || return 2
+            code=$(printf 'url = "%s"\n' "$location" | curl -sS --max-time "$PUBLIC_API_TIMEOUT" --proto '=https' \
+              -o "$AZ_DIR/artifact.zip" -w '%{http_code}' -K - 2>/dev/null) || true
+            if [[ ! "$code" =~ ^[0-9]{3}$ ]]; then code=000; fi
+            READ_CODE=$code
+            case $code in
+              200) ;;
+              404) return 1 ;;
+              *) return 2 ;;
+            esac
+            unzip -p "$AZ_DIR/artifact.zip" "$member" 2>/dev/null \
+              | head -c "$((VERDICT_ARTIFACT_MAX + 1))" >"$AZ_DIR/member.json" || true
+            rm -f "$AZ_DIR/artifact.zip"
+            bytes=$(wc -c <"$AZ_DIR/member.json") || bytes=0
+            if ((bytes == 0 || bytes > VERDICT_ARTIFACT_MAX)); then return 1; fi
+            return 0
+          }
+
+          # verdict_fields <job> <file>: the fields of a verdict.json. It is accepted
+          # only as valid JSON with schema 1, that job, a code the job may write, and
+          # the fields the code needs. Prints one line, "-" for a field that is
+          # empty: the code, the hash, the settle time, the approval run, and the
+          # value of the code's placeholder (the label of fail and not-tested, the
+          # step of launch-failed), taken from the verdict's text only when the text
+          # is the code's own and the value is one of the words listed here for that
+          # code, and "?" otherwise. The tested code runs where the test job's verdict
+          # is written, so no word of its own choosing may reach this public log.
+          # Prints nothing for a verdict that breaks a rule. The text itself is
+          # never printed.
+          verdict_fields() {
+            jq -r -s --arg job "$1" '
+              def hex16: type == "string" and test("\\A[0-9a-f]{16}\\z");
+              def utc: type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z");
+              def run_id: type == "string" and test("\\A[1-9][0-9]{0,19}\\z");
+              # A step value of the lifecycle test, with "=" and "," turned into "-".
+              def step_value:
+                test("\\A(replace|rotate-ssh-key|float-reattach|vm-type-Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type-Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold-[0-9]{1,2}|nodes-[0-9]{1,2}|zones-[1-3](-[1-3]){0,2}|nodes-[0-9]{1,2}-zones-[1-3](-[1-3]){0,2})\\z");
+              def lifecycle_label:
+                IN("login", "checkout", "lock", "init", "plan", "apply", "floats", "replan", "tag-edit", "rotation",
+                   "resize", "search-vm", "hold", "float-reattach", "destroy", "leftovers", "lifecycle") or step_value;
+              def job_label:
+                IN("prepare", "clone", "source-check", "preset", "rights-wait", "tripwire", "verdict");
+              def launch_step:
+                IN("inputs", "roles-output", "condition", "set", "approval-queue", "usage", "ticket", "names",
+                   "record", "groups", "network", "zones", "state-account", "deployer-subscription", "assignments",
+                   "assignment-check", "tfvars", "runner-config", "vm", "internal", "unknown");
+              def placeholder(re; known):
+                if type == "string" then ([capture(re) | .v | select(known)] | first // "?") else "?" end;
+              "( \\(private run [0-9]{1,20}\\))?\\z" as $tail
+              | "(?<v>[A-Za-z0-9_-]{1,40})" as $word
+              | { roles: ["refused", "roles-plan-failed", "superseded"],
+                  launch: ["approval-queued", "set-settling", "no-ticket", "launch-failed", "role-change-rejected"],
+                  test: ["pass", "fail", "refused-calls", "leak", "deadline", "killed", "not-tested", "quota",
+                         "rights-not-ready", "superseded"] } as $codes
+              | select(length == 1) | .[0]
+              | select(type == "object" and .schema == 1 and .job == $job and (.code | type) == "string")
+              | .code as $code
+              | select($codes[$job] | index($code) != null)
+              | select((($code == "approval-queued" or $code == "set-settling" or $code == "role-change-rejected") | not)
+                       or (.hash | hex16))
+              | select($code != "set-settling" or (.settle_at | utc))
+              | select($code != "approval-queued" or .approval_run == "" or (.approval_run | run_id))
+              | [ $code,
+                  (if (.hash | hex16) then .hash else "-" end),
+                  (if (.settle_at | utc) then .settle_at else "-" end),
+                  (if (.approval_run | run_id) then .approval_run else "-" end),
+                  (if $code == "fail" then .text | placeholder("\\Afailure: " + $word + " FAILED" + $tail; lifecycle_label)
+                   elif $code == "not-tested" then .text | placeholder("\\Anot tested: " + $word + " FAILED" + $tail; lifecycle_label or job_label)
+                   elif $code == "launch-failed" then .text | placeholder("\\Anot tested: launch failed \\(" + $word + "\\)" + $tail; launch_step)
+                   else "-" end)
+                ] | join(" ")' "$2" 2>/dev/null
+          }
+
+          # read_verdict <job>: the verdict artifact of the followed run's roles,
+          # launch, or test job, through verdict_fields. Sets V_CODE, V_HASH,
+          # V_SETTLE, V_APPROVAL, and V_VALUE.
+          # Return: 0 present; 1 absent, which an artifact that breaks a rule is
+          # too; 2 unreadable.
+          read_verdict() {
+            local job=$1 rc=0 line
+            V_CODE='' V_HASH='' V_SETTLE='' V_APPROVAL='' V_VALUE=''
+            fetch_artifact "$PRIVATE_RUN" "verdict-$job" verdict.json || rc=$?
+            if ((rc != 0)); then return "$rc"; fi
+            line=$(verdict_fields "$job" "$AZ_DIR/member.json") || line=''
+            rm -f "$AZ_DIR/member.json"
+            [[ -n "$line" ]] || return 1
+            read -r V_CODE V_HASH V_SETTLE V_APPROVAL V_VALUE <<<"$line"
+            [[ -n "$V_VALUE" ]] || return 1
+            if [[ "$V_HASH" == - ]]; then V_HASH=''; fi
+            if [[ "$V_SETTLE" == - ]]; then V_SETTLE=''; fi
+            if [[ "$V_APPROVAL" == - ]]; then V_APPROVAL=''; fi
+            if [[ "$V_VALUE" == - ]]; then V_VALUE=''; fi
+            return 0
+          }
+
+          # verdict_of <job>: read_verdict, once a read of the run: a second question
+          # about the same job within one read answers from the first.
+          verdict_of() {
+            local rc=0
+            if [[ -n "${VERDICT_RC[$1]-}" ]]; then
+              if [[ "${VERDICT_RC[$1]}" == 0 ]]; then
+                read -r V_CODE V_HASH V_SETTLE V_APPROVAL V_VALUE <<<"${VERDICT_RC[$1.fields]}"
+                if [[ "$V_HASH" == - ]]; then V_HASH=''; fi
+                if [[ "$V_SETTLE" == - ]]; then V_SETTLE=''; fi
+                if [[ "$V_APPROVAL" == - ]]; then V_APPROVAL=''; fi
+                if [[ "$V_VALUE" == - ]]; then V_VALUE=''; fi
+              fi
+              return "${VERDICT_RC[$1]}"
+            fi
+            read_verdict "$1" || rc=$?
+            VERDICT_RC[$1]=$rc
+            VERDICT_RC[$1.fields]="$V_CODE ${V_HASH:--} ${V_SETTLE:--} ${V_APPROVAL:--} ${V_VALUE:--}"
+            return "$rc"
+          }
+
+          # launch_verdict: verdict_of launch, with the launch artifact's own rule:
+          # the first time it is absent it is read once more at the next read of the
+          # run before it counts as absent. Return: as read_verdict, and 3 for "read
+          # again at the next read".
+          launch_verdict() {
+            local rc=0
+            verdict_of launch || rc=$?
+            if ((rc == 1 && !LAUNCH_ABSENT_ONCE)); then
+              LAUNCH_ABSENT_ONCE=1
+              VERDICT_RC[launch]=3
+              return 3
+            fi
+            return "$rc"
+          }
+
+          # read_applied <approval run id> <hash>: the settle time of that run's
+          # "applied" artifact, accepted only with schema 1, that hash, and a settle
+          # time in the UTC form. Sets APPLIED_SETTLE, and APPLIED_EPOCH, the same
+          # time as epoch seconds. Return: 1 absent or invalid; 2 unreadable.
+          read_applied() {
+            local rc=0 line
+            APPLIED_SETTLE=''
+            APPLIED_EPOCH=0
+            fetch_artifact "$1" applied applied.json || rc=$?
+            if ((rc != 0)); then return "$rc"; fi
+            line=$(jq -r -s --arg hash "$2" '
+              select(length == 1) | .[0]
+              | select(type == "object" and .schema == 1 and .hash == $hash and (.settle_at | type) == "string"
+                       and (.settle_at | test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z")))
+              | "\(.settle_at) \(.settle_at | fromdateiso8601)"' "$AZ_DIR/member.json" 2>/dev/null) || line=''
+            rm -f "$AZ_DIR/member.json"
+            read -r APPLIED_SETTLE APPLIED_EPOCH <<<"$line"
+            [[ "$APPLIED_SETTLE" =~ $ISO_TIME && "$APPLIED_EPOCH" =~ ^[0-9]{1,12}$ ]] || return 1
+            return 0
+          }
+
+          # ---------------------------------------------------------------------------
+          # Following the private run: the decision table and the watchdog
+          # ---------------------------------------------------------------------------
+
+          # final <code> [<value>]
+          final() {
+            DECISION=final
+            OUTCOME=$1
+            OUTCOME_VALUE=${2-}
+          }
+
+          # row_1: the run or a job concluded cancelled, the cancel was neither this
+          # job's own nor a job's own timeout, the test job has not started, and no
+          # verdict exists for that point: private-cancelled. Return 1 when the row
+          # does not hold.
+          row_1() {
+            local rc=0
+            ((!OWN_CANCEL)) || return 1
+            [[ "${J_STARTED[test]}" != 1 ]] || return 1
+            [[ "$RUN_CONCLUSION" == cancelled || "$ANY_CANCELLED" == 1 ]] || return 1
+            if at_timeout roles "$ROLES_JOB_TIMEOUT" || at_timeout launch "$LAUNCH_JOB_TIMEOUT" \
+              || at_timeout test "$TEST_JOB_TIMEOUT_BASIC"; then
+              return 1
+            fi
+            if completed_after_start launch; then
+              launch_verdict || rc=$?
+            elif [[ "${J_STATUS[roles]}" == completed ]]; then
+              verdict_of roles || rc=$?
+            else
+              rc=1
+            fi
+            case $rc in
+              0) return 1 ;;
+              1) final private-cancelled ;;
+              2) DECISION=unreadable ;;
+              *) DECISION=poll ;;
+            esac
+            return 0
+          }
+
+          # row_2: the test job completed after it started: its verdict's code, or
+          # without one runner-lost (runner-did-not-start after the watchdog's own
+          # cancel).
+          row_2() {
+            local rc=0
+            completed_after_start test || return 1
+            verdict_of test || rc=$?
+            case $rc in
+              0)
+                final "$V_CODE" "$V_VALUE"
+                ;;
+              1)
+                if ((WATCHDOG_STAGE > 0)); then final runner-did-not-start; else final runner-lost; fi
+                ;;
+              *) DECISION=unreadable ;;
+            esac
+            return 0
+          }
+
+          # row_3: the launch job completed after it started. Its verdict decides:
+          # a wait for approval-queued, set-settling, and no-ticket; final for
+          # launch-failed and role-change-rejected. Without a verdict: launch
+          # succeeded and the test job was skipped, or launch did not succeed:
+          # launch-failed with the step "unknown"; launch succeeded otherwise: the
+          # run launched, and row 5 goes on. Return 1 when the row does not hold or
+          # hands on to row 5.
+          row_3() {
+            local rc=0
+            completed_after_start launch || return 1
+            if ((LAUNCH_HANDED_ON)); then
+              # The artifact was absent twice and is not read again, unless the test
+              # job turns out skipped: then the launch ended the run after all.
+              if ! skipped test; then return 1; fi
+              LAUNCH_HANDED_ON=0
+            fi
+            launch_verdict || rc=$?
+            case $rc in
+              0)
+                case $V_CODE in
+                  approval-queued | set-settling | no-ticket)
+                    DECISION='wait'
+                    OUTCOME=$V_CODE
+                    ;;
+                  role-change-rejected) final "$V_CODE" "$V_HASH" ;;
+                  *) final "$V_CODE" "$V_VALUE" ;;
+                esac
+                ;;
+              1)
+                if [[ "${J_CONCLUSION[launch]}" != success ]] || skipped test; then
+                  final launch-failed unknown
+                else
+                  LAUNCH_HANDED_ON=1
+                  return 1
+                fi
+                ;;
+              2) DECISION=unreadable ;;
+              *) DECISION=poll ;;
+            esac
+            return 0
+          }
+
+          # row_4: the roles job completed. Its verdict's code is final. Without a
+          # verdict: roles succeeded and the launch job was skipped, or roles did
+          # not succeed: roles-plan-failed; roles succeeded otherwise: wait for
+          # launch. Return 1 when the row does not hold or waits for launch.
+          row_4() {
+            local rc=0
+            [[ "${J_STATUS[roles]}" == completed ]] || return 1
+            verdict_of roles || rc=$?
+            case $rc in
+              0) final "$V_CODE" ;;
+              1)
+                if [[ "${J_CONCLUSION[roles]}" != success ]] || skipped launch; then
+                  final roles-plan-failed
+                else
+                  return 1
+                fi
+                ;;
+              *) DECISION=unreadable ;;
+            esac
+            return 0
+          }
+
+          # row_5: launch succeeded with no verdict, and the test job has neither
+          # started nor been skipped: keep reading, and the watchdog runs: once the
+          # launch job ended BOOT_WATCHDOG ago the decision is "watchdog".
+          row_5() {
+            local t
+            ((LAUNCH_HANDED_ON)) || return 1
+            [[ "${J_STARTED[test]}" != 1 ]] || return 1
+            ! skipped test || return 1
+            DECISION=poll
+            t=$(date -u +%s)
+            if ((WATCHDOG_STAGE == 0 && J_ENDED[launch] > 0 && t - J_ENDED[launch] >= BOOT_WATCHDOG * 60)); then
+              DECISION=watchdog
+            fi
+            return 0
+          }
+
+          # decide: the decision table, after a read of the run and its jobs; the
+          # first row that holds decides. Sets DECISION: final (OUTCOME and
+          # OUTCOME_VALUE), wait (OUTCOME is the launch's code), poll, unreadable, or
+          # watchdog.
+          decide() {
+            VERDICT_RC=()
+            DECISION=poll
+            if ((WATCHDOG_STAGE == 1)); then
+              # FORCE_CANCEL_DELAY after the watchdog's cancel.
+              if [[ "${J_STARTED[test]}" != 1 ]]; then
+                watchdog_force
+                final runner-did-not-start
+                return 0
+              fi
+              # The runner took the job during the cancel: the run is followed on.
+              WATCHDOG_STAGE=2
+            fi
+            row_1 && return 0
+            row_2 && return 0
+            row_3 && return 0
+            if ! completed_after_start launch; then
+              row_4 && return 0
+            fi
+            row_5 && return 0
+            # Row 6: the run is still queued or in progress: keep reading.
+            # Row 7: the run completed and no row above decided.
+            if [[ "$RUN_STATUS" == completed ]]; then final runner-lost; fi
+            return 0
+          }
+
+          # watchdog_cancel: the launch job ended BOOT_WATCHDOG ago and no runner has
+          # taken the test job. The cancel is this job's own.
+          watchdog_cancel() {
+            gh_try POST "/repos/$PRIVATE_REPO/actions/runs/$PRIVATE_RUN/cancel"
+            OWN_CANCEL=1
+            WATCHDOG_STAGE=1
+            if [[ "$HTTP_CODE" == 2?? ]]; then
+              log 'watchdog: cancelled'
+            else
+              log "watchdog: cancel HTTP $HTTP_CODE"
+            fi
+            sleep "$((FORCE_CANCEL_DELAY * 60))"
+          }
+
+          # watchdog_force: the test job has still not started: the run is
+          # force-cancelled, which skips its cleanup job, so the sweep is started.
+          watchdog_force() {
+            gh_try POST "/repos/$PRIVATE_REPO/actions/runs/$PRIVATE_RUN/force-cancel"
+            if [[ "$HTTP_CODE" == 2?? ]]; then
+              log 'watchdog: force-cancelled'
+            else
+              log "watchdog: force-cancel HTTP $HTTP_CODE"
+            fi
+            if dispatch_sweep; then
+              log 'watchdog: sweep started'
+            else
+              log 'watchdog: sweep not started'
+            fi
+          }
+
+          # cancel_duplicates <seq>: after a dispatch that needed more than one try,
+          # a second run of the same name may show late. Each one other than the run
+          # being followed is cancelled while its test job has not started.
+          cancel_duplicates() {
+            local -a ids
+            local id rc
+            lookup "$1" gh_api || return 0
+            ids=("${FOUND_IDS[@]}")
+            for id in "${ids[@]}"; do
+              [[ "$id" != "$PRIVATE_RUN" && "$ASKED_TO_CANCEL" != *" $id "* ]] || continue
+              rc=0
+              other_test_started "$id" || rc=$?
+              if ((rc == 1)); then cancel_other "$id"; fi
+            done
+          }
+
+          # cancel_unstarted: the followed run is cancelled unless it completed or
+          # its test job started; a run that cannot be read is sent the cancel
+          # without knowing its state. A normal cancel never stops a test that is
+          # running, so the only test it can stop is one that has not started.
+          cancel_unstarted() {
+            local rc=0
+            read_run "$PRIVATE_RUN" || rc=$?
+            if ((rc == 0)); then read_jobs "$PRIVATE_RUN" || rc=$?; fi
+            if ((rc == 2)) || { ((rc == 0)) && [[ "$RUN_STATUS" != completed && "${J_STARTED[test]}" != 1 ]]; }; then
+              gh_try POST "/repos/$PRIVATE_REPO/actions/runs/$PRIVATE_RUN/cancel"
+              if [[ "$HTTP_CODE" != 2?? ]]; then log "cancel: HTTP $HTTP_CODE"; fi
+            fi
+          }
+
+          # follow <seq>: reads the run PRIVATE_RUN and its jobs every
+          # STATUS_POLL_INTERVAL until the decision table decides or time runs out.
+          # A read that fails all its tries is logged and decides nothing. Sets
+          # OUTCOME: a final code (with OUTCOME_VALUE), or approval-queued,
+          # set-settling, or no-ticket with the verdict's fields in V_*.
+          follow() {
+            local seq=$1 t rc returned logged=0 read_once=0
+            OWN_CANCEL=0
+            WATCHDOG_STAGE=0
+            LAUNCH_ABSENT_ONCE=0
+            LAUNCH_HANDED_ON=0
+            SEEN=()
+            ASKED_TO_CANCEL=' '
+            OUTCOME=''
+            OUTCOME_VALUE=''
+            returned=$(date -u +%s)
+            LAST_NUMBER=${PRIVATE_NUMBER:-?}
+            if [[ -n "$PRIVATE_NUMBER" ]]; then
+              log "dispatch $seq: private run $PRIVATE_NUMBER"
+              logged=1
+            fi
+            while :; do
+              t=$(date -u +%s)
+              if ((t >= END_OF_TIME)); then
+                # The end of time: the job reports its own conclusion.
+                cancel_unstarted
+                final queue-too-long
+                return 0
+              fi
+              rc=0
+              read_run "$PRIVATE_RUN" || rc=$?
+              # GitHub can answer 404 for a run it has only just made. Until the
+              # run has been read once, a 404 in the first minutes is no answer.
+              if ((rc == 0)); then read_once=1; fi
+              if ((rc == 1 && (read_once || t > returned + DUPLICATE_LOOKUP_WINDOW * 60))); then
+                # The run was deleted: as cancelled by someone else.
+                final private-cancelled
+                return 0
+              fi
+              if ((rc == 0)); then
+                if ((!logged)); then
+                  PRIVATE_NUMBER=$RUN_NUMBER
+                  LAST_NUMBER=$RUN_NUMBER
+                  log "dispatch $seq: private run $RUN_NUMBER"
+                  logged=1
+                fi
+                read_jobs "$PRIVATE_RUN" || rc=$?
+              fi
+              if ((rc != 0)); then
+                log "status unreadable (HTTP $READ_CODE)"
+              else
+                log_job_changes
+                if ((DISPATCH_TRIES_USED > 1 && t <= returned + DUPLICATE_LOOKUP_WINDOW * 60)); then
+                  cancel_duplicates "$seq"
+                fi
+                decide
+                case $DECISION in
+                  final | wait) return 0 ;;
+                  unreadable) log "status unreadable (HTTP $READ_CODE)" ;;
+                  watchdog)
+                    watchdog_cancel
+                    continue
+                    ;;
+                  *) ;;
+                esac
+              fi
+              t=$(date -u +%s)
+              if ((END_OF_TIME - t < STATUS_POLL_INTERVAL)); then
+                sleep_until "$END_OF_TIME"
+              else
+                sleep "$STATUS_POLL_INTERVAL"
+              fi
+            done
+          }
+
+          # ---------------------------------------------------------------------------
+          # Waiting, and dispatching again
+          # ---------------------------------------------------------------------------
+
+          # settle_wait <hash> <settle time>: waits until the settle time plus
+          # SETTLE_SLACK, or REDISPATCH_INTERVAL from now when the settle time is
+          # already past. Return 1, at once, when that is past the last allowed
+          # dispatch.
+          settle_wait() {
+            local hash=$1 settle=$2 t epoch target
+            log "waiting: set ci-$hash settling until $settle"
+            t=$(date -u +%s)
+            epoch=$(date -u -d "$settle" +%s 2>/dev/null) || epoch=0
+            if ((epoch < t)); then
+              target=$((t + REDISPATCH_INTERVAL * 60))
+            else
+              target=$((epoch + SETTLE_SLACK))
+            fi
+            dispatch_allowed_at "$target" || return 1
+            sleep_until "$target"
+            return 0
+          }
+
+          # approval_runs <hash> <created since>: every approval run of the hash,
+          # whichever branch or person asked for it: the runs of azure-roles.yml
+          # whose name starts with "azure-roles ci-<hash> ", on up to ten pages.
+          # Writes one line a run to $AZ_DIR/approvals: id, status, conclusion, and
+          # the time of its last update as epoch seconds. Return 1 when a page could
+          # not be read, with READ_CODE.
+          approval_runs() {
+            local path page
+            : >"$AZ_DIR/approvals"
+            path="/repos/$PRIVATE_REPO/actions/workflows/azure-roles.yml/runs?created=%3E%3D$2&per_page=100"
+            for ((page = 1; page <= 10; page++)); do
+              gh_try GET "$path"
+              READ_CODE=$HTTP_CODE
+              if [[ "$HTTP_CODE" != 200 ]]; then return 1; fi
+              jq -r --arg prefix "azure-roles ci-$1 " '
+                def word: if type == "string" and test("\\A[a-z_]{1,20}\\z") then . else "none" end;
+                .workflow_runs[]?
+                | select(type == "object" and (.display_title | type) == "string"
+                         and (.display_title | startswith($prefix)) and (.id | type) == "number")
+                | [ .id, (.status | word), (.conclusion | word),
+                    (.updated_at | if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z")
+                                   then fromdateiso8601 else 0 end)
+                  ] | join(" ")' "$RESPONSE" >>"$AZ_DIR/approvals" 2>/dev/null || return 1
+              path=$(next_page) || break
+            done
+            return 0
+          }
+
+          # approval_wait <hash> <wait start>: follows the hash, not one run. Every
+          # REDISPATCH_INTERVAL, the first time one interval after the launch's
+          # verdict, it reads every approval run of the hash. A run that completed
+          # with success at or after the wait's start and left a valid "applied"
+          # artifact made the set usable: the wait goes on as for a settling set,
+          # to the earliest such settle time. Otherwise, while a run of the hash is
+          # still queued, waiting, or in progress, the wait goes on. Otherwise every
+          # run of the hash failed, was cancelled, or applied nothing: return 0, and
+          # the caller dispatches again. Return 1 when time ran out first.
+          approval_wait() {
+            local hash=$1 wait_start=$2 start_epoch since t wake id status conclusion updated
+            local earliest earliest_epoch waiting unread rc
+            local -a runs
+            start_epoch=$(date -u -d "$wait_start" +%s 2>/dev/null) || start_epoch=$START
+            since=$(utc "$((start_epoch - APPROVAL_WAIT_MAX * 86400))") || return 1
+            while :; do
+              t=$(date -u +%s)
+              wake=$((t + REDISPATCH_INTERVAL * 60))
+              # No dispatch is allowed at the next read: the wait is over.
+              dispatch_allowed_at "$wake" || return 1
+              sleep_until "$wake"
+              if ! approval_runs "$hash" "$since"; then
+                log "status unreadable (HTTP $READ_CODE)"
+                continue
+              fi
+              mapfile -t runs <"$AZ_DIR/approvals"
+              earliest=''
+              earliest_epoch=0
+              waiting=0
+              unread=0
+              for id in "${runs[@]}"; do
+                read -r id status conclusion updated <<<"$id"
+                [[ "$id" =~ $RUN_ID ]] || continue
+                case $status in
+                  completed)
+                    [[ "$conclusion" == success && "$updated" =~ ^[0-9]{1,12}$ ]] || continue
+                    ((updated >= start_epoch)) || continue
+                    rc=0
+                    read_applied "$id" "$hash" || rc=$?
+                    if ((rc == 2)); then unread=1; fi
+                    ((rc == 0)) || continue
+                    if [[ -z "$earliest" ]] || ((APPLIED_EPOCH < earliest_epoch)); then
+                      earliest=$APPLIED_SETTLE
+                      earliest_epoch=$APPLIED_EPOCH
+                    fi
+                    ;;
+                  queued | requested | pending | waiting | in_progress) waiting=1 ;;
+                  *) ;;
+                esac
+              done
+              if [[ -n "$earliest" ]]; then
+                settle_wait "$hash" "$earliest" || return 1
+                return 0
+              fi
+              if ((waiting)); then continue; fi
+              if ((unread)); then
+                log "status unreadable (HTTP $READ_CODE)"
+                continue
+              fi
+              return 0
+            done
+          }
+
+          # ---------------------------------------------------------------------------
+          # The end of the step "wait"
+          # ---------------------------------------------------------------------------
+
+          # self_cancel: a check that ends cancelled: the job cancels its own run
+          # with the job's token and waits FORCE_CANCEL_DELAY for the cancel to
+          # interrupt it. When the cancel is refused, or does not arrive in time, it
+          # returns and the step fails with the same text.
+          self_cancel() {
+            if [[ ! "$JOB_TOKEN" =~ $TOKEN_SHAPE || ! "${GITHUB_REPOSITORY-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ \
+              || ! "${GITHUB_RUN_ID-}" =~ $RUN_ID ]]; then
+              log 'self-cancel: HTTP 000'
+              return 0
+            fi
+            api_call "$JOB_TOKEN" POST "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+            if [[ "$HTTP_CODE" == 2?? ]]; then
+              sleep "$((FORCE_CANCEL_DELAY * 60))"
+            else
+              log "self-cancel: HTTP $HTTP_CODE"
+            fi
+          }
+
+          # conclude <code> [<value>] [<private run number>]: the one conclusion of
+          # this attempt. success: a notice, exit 0. failure: an error, exit 1.
+          # cancelled: a warning, then the self-cancel; exit 1 if it did not take.
+          conclude() {
+            if ((SEQ >= 1)); then
+              state_write "$SEQ" "$PRIVATE_RUN" false true
+            fi
+            report "$@"
+            case $REPORT_KIND in
+              notice) exit 0 ;;
+              warning)
+                self_cancel
+                exit 1
+                ;;
+              *) exit 1 ;;
+            esac
+          }
+
+          # wait_step: the step "wait": dispatch, follow, wait, and dispatch again
+          # until one verdict is final or time runs out.
+          wait_step() {
+            local t target hash='' number
+            if [[ -z "$SIGNING_KEY" || ! "$CLIENT_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+              # No key or no client id: a missing secret, or a context that gets none.
+              conclude dispatch-failed
+            fi
+            if [[ ! "${COMMIT-}" =~ ^[0-9a-f]{40}$ || ! "${BRANCH-}" =~ ^[A-Za-z0-9._/-]{1,200}$ \
+              || ! "${EVENT-}" =~ ^(pull_request|push|workflow_dispatch)$ \
+              || ! "${PROVIDER_VERSION-}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)?$ \
+              || ! "${GITHUB_RUN_ID-}" =~ $RUN_ID || ! "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+              conclude refused
+            fi
+            while :; do
+              t=$(date -u +%s)
+              if ((SEQ >= 9999)) || ! dispatch_allowed_at "$t"; then
+                # Time ran out: in the approval or settling wait the check waits for
+                # the role set; otherwise the queue was too long.
+                if [[ -n "$hash" ]]; then conclude waiting-for-approval "$hash" "$LAST_NUMBER"; fi
+                conclude queue-too-long '' "$LAST_NUMBER"
+              fi
+              SEQ=$((SEQ + 1))
+              hash=''
+              if ! dispatch "$SEQ"; then
+                state_write "$SEQ" '' false false
+                conclude dispatch-failed
+              fi
+              state_write "$SEQ" "$PRIVATE_RUN" false false
+              follow "$SEQ"
+              case $OUTCOME in
+                no-ticket)
+                  log 'waiting: no ticket'
+                  t=$(date -u +%s)
+                  target=$((t + REDISPATCH_INTERVAL * 60))
+                  # The next dispatch would come too late: the wait ends at once.
+                  dispatch_allowed_at "$target" || conclude queue-too-long '' "$LAST_NUMBER"
+                  sleep_until "$target"
+                  ;;
+                set-settling)
+                  hash=$V_HASH
+                  settle_wait "$hash" "$V_SETTLE" || conclude waiting-for-approval "$hash" "$LAST_NUMBER"
+                  ;;
+                approval-queued)
+                  hash=$V_HASH
+                  number='?'
+                  if [[ -n "$V_APPROVAL" ]]; then
+                    gh_try GET "/repos/$PRIVATE_REPO/actions/runs/$V_APPROVAL"
+                    if [[ "$HTTP_CODE" == 200 ]]; then
+                      number=$(jq -r 'if type == "object" and (.run_number | type) == "number" and .run_number >= 1
+                                      then .run_number | floor else "?" end' "$RESPONSE" 2>/dev/null) || number='?'
+                      [[ "$number" =~ ^[1-9][0-9]{0,11}$ ]] || number='?'
+                    fi
+                  fi
+                  log "waiting: approval of ci-$hash (private run $number)"
+                  approval_wait "$hash" "$RUN_CREATED" || conclude waiting-for-approval "$hash" "$LAST_NUMBER"
+                  ;;
+                *) conclude "$OUTCOME" "$OUTCOME_VALUE" "$LAST_NUMBER" ;;
+              esac
+            done
+          }
+
+          # ---------------------------------------------------------------------------
+          # The step "release"
+          # ---------------------------------------------------------------------------
+
+          # release_cancel <run id>
+          release_cancel() {
+            gh_try POST "/repos/$PRIVATE_REPO/actions/runs/$1/cancel"
+            if [[ "$HTTP_CODE" != 2?? ]]; then log "release: cancel HTTP $HTTP_CODE"; fi
+          }
+
+          # release_step: after every outcome. A private run whose verdict this job
+          # has not read is cancelled while its test job has not started, or when it
+          # cannot be read; so is a run whose dispatch was in flight when the job
+          # was cancelled. Then the last token is revoked. Nothing here fails the
+          # job.
+          release_step() {
+            local line seq run dispatching final rc id
+            local -a ids
+            line=''
+            if [[ -f "$STATE_FILE" ]]; then
+              line=$(jq -r -s '
+                select(length == 1) | .[0]
+                | select(type == "object" and .schema == 1 and (.seq | type) == "number"
+                         and (.private_run | type) == "string" and (.dispatching | type) == "boolean"
+                         and (.final | type) == "boolean")
+                | "\(.seq) \(if .private_run == "" then "-" else .private_run end) \(.dispatching) \(.final)"
+                ' "$STATE_FILE" 2>/dev/null) || line=''
+            fi
+            read -r seq run dispatching final <<<"$line"
+            if [[ "$seq" =~ ^[1-9][0-9]{0,3}$ && "$final" == false && "${GITHUB_RUN_ID-}" =~ $RUN_ID \
+              && "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+              if [[ "$run" == - && "$dispatching" == true && "${COMMIT-}" =~ ^[0-9a-f]{40}$ ]]; then
+                # Cancelled while a dispatch POST was in flight: the run may exist.
+                if lookup "$seq" gh_try; then
+                  ids=("${FOUND_IDS[@]}")
+                  for id in "${ids[@]}"; do
+                    rc=0
+                    other_test_started "$id" gh_try || rc=$?
+                    if ((rc != 0)); then release_cancel "$id"; fi
+                  done
+                else
+                  log "release: lookup HTTP $HTTP_CODE"
+                fi
+              elif [[ "$run" =~ $RUN_ID ]]; then
+                rc=0
+                read_run "$run" || rc=$?
+                if ((rc == 0)); then read_jobs "$run" || rc=$?; fi
+                if ((rc == 2)); then
+                  # Sent without knowing the run's state.
+                  release_cancel "$run"
+                elif ((rc == 0)) && [[ "$RUN_STATUS" != completed && "${J_STARTED[test]}" != 1 ]]; then
+                  release_cancel "$run"
+                fi
+              fi
+            fi
+            if [[ -n "$TOKEN" ]]; then revoke "$TOKEN"; fi
+            TOKEN=''
+            rm -f "$TOKEN_FILE" "$TOKEN_FILE.new" "$RESPONSE" "$RESPONSE.headers"
+            return 0
+          }
+          AZURE_CI_LIB
+          chmod 0600 "$dir/lib.sh"
+
+          {
+            printf 'go=yes\n'
+            printf 'commit=%s\n' "$commit"
+            printf 'branch=%s\n' "$branch"
+            printf 'diff_from=%s\n' "$diff_from"
+            printf 'provider_version=%s\n' "$provider_version"
+          } >>"$GITHUB_OUTPUT"
+      - if: ${{ steps.start.outputs.go == 'yes' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.start.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: lint # no trigger an outsider can start, no second check named test
+        if: ${{ steps.start.outputs.go == 'yes' }}
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          # shellcheck source=/dev/null
+          source "${RUNNER_TEMP:?}/azure-ci/lib.sh"
+
+          # The files are read as data: nothing of the tested commit is run.
+          if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            # Fail closed, visibly.
+            log 'lint FAILED .github/workflows: trigger lint could not run'
+            report lint-failed 'could not run'
+            exit 1
+          fi
+
+          status=0
+          python3 -I - "${GITHUB_WORKSPACE:-.}" >"$AZ_DIR/lint" 2>/dev/null <<'AZURE_CI_LINT' || status=$?
+          import os
+          import re
+          import sys
+
+          import yaml
+
+          # The events a workflow of this repository may listen to. Every other one
+          # either runs the default branch's workflow with secrets for an outsider,
+          # or has no use here.
+          ALLOWED = ("push", "pull_request", "workflow_dispatch", "merge_group", "schedule", "workflow_call")
+          OWN = ".github/workflows/azure.yml"
+
+
+          def clean(text):
+              return re.sub(r"[^A-Za-z0-9._/ -]", "?", str(text))[:100] or "?"
+
+
+          def fail(path, what):
+              print("FAILED\t%s\t%s" % (clean(path), clean(what)))
+              sys.exit(1)
+
+
+          def events_of(path, trigger):
+              """The events of a trigger: a string, a list, or a mapping's keys."""
+              if trigger is None:
+                  return []
+              if isinstance(trigger, str):
+                  return [trigger]
+              if isinstance(trigger, (list, dict)):
+                  events = list(trigger)
+                  if all(isinstance(event, str) for event in events):
+                      return events
+              fail(path, "cannot be parsed")
+
+
+          def check(root, path):
+              try:
+                  with open(os.path.join(root, path), "rb") as handle:
+                      workflow = yaml.safe_load(handle)
+              except Exception:
+                  fail(path, "cannot be parsed")
+              if not isinstance(workflow, dict):
+                  fail(path, "cannot be parsed")
+              # The YAML loader reads the key "on" as the boolean true.
+              for key in ("on", True):
+                  if key in workflow:
+                      for event in events_of(path, workflow[key]):
+                          if event not in ALLOWED:
+                              fail(path, event)
+              jobs = workflow.get("jobs")
+              if jobs is None:
+                  jobs = {}
+              if not isinstance(jobs, dict):
+                  fail(path, "cannot be parsed")
+              if path == OWN:
+                  # This workflow has exactly one job, with the id and the name test.
+                  if list(jobs) != ["test"] or not isinstance(jobs["test"], dict) or jobs["test"].get("name") != "test":
+                      fail(path, "not exactly one job test")
+                  return
+              for job_id, job in jobs.items():
+                  # The check name: the job's name when it is a plain string (an
+                  # expression in it is compared as written), else the job's id.
+                  name = job.get("name") if isinstance(job, dict) else None
+                  if not isinstance(name, str):
+                      name = str(job_id)
+                  if name.lower() == "test":
+                      fail(path, name)
+
+
+          def main():
+              root = sys.argv[1]
+              top = os.path.join(root, ".github", "workflows")
+              paths = []
+              for folder, _, names in os.walk(top):
+                  for name in names:
+                      if name.endswith((".yml", ".yaml")):
+                          paths.append(os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/"))
+              for path in sorted(paths):
+                  check(root, path)
+              print("ok")
+
+
+          main()
+          AZURE_CI_LINT
+
+          verdict=''
+          path=''
+          what=''
+          IFS=$'\t' read -r verdict path what <"$AZ_DIR/lint" || true
+          rm -f "$AZ_DIR/lint"
+          if [[ "$status" == 0 && "$verdict" == ok ]]; then
+            log 'lint ok'
+            exit 0
+          fi
+          if [[ "$verdict" != FAILED || ! "$path" =~ ^[A-Za-z0-9._/?\ -]{1,100}$ ]]; then path='?'; fi
+          if [[ "$verdict" != FAILED || ! "$what" =~ ^[A-Za-z0-9._/?\ -]{1,100}$ ]]; then what='?'; fi
+          log "lint FAILED $path: $what"
+          report lint-failed "$path"
+          exit 1
+      - id: docs # a change to documentation alone is not tested
+        if: ${{ steps.start.outputs.go == 'yes' }}
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          DIFF_FROM: ${{ steps.start.outputs.diff_from }}
+          COMMIT: ${{ steps.start.outputs.commit }}
+        run: |
+          # shellcheck source=/dev/null
+          source "${RUNNER_TEMP:?}/azure-ci/lib.sh"
+
+          # Documentation the patterns below match but Terraform reads through
+          # file() or templatefile(). Empty today; add such a file here when one
+          # appears, so that a change to it runs the test.
+          exclude=()
+
+          # is_documentation <path>
+          is_documentation() {
+            local path=$1 item
+            # Hook files are sent to the nodes: never documentation.
+            [[ "$path" != hooks/* ]] || return 1
+            for item in "${exclude[@]}"; do
+              [[ "$path" != "$item" ]] || return 1
+            done
+            case $path in
+              *.md | docs/* | images/* | LICENSE | .gitignore | .config/.terraform-docs.yml) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # The changed paths, without rename detection: with it a file renamed to
+          # a documentation name would be listed under its new name alone. A diff
+          # that cannot be taken runs the test, and so does an empty one.
+          sha='^[0-9a-f]{40}$'
+          zeros=0000000000000000000000000000000000000000
+          list="$AZ_DIR/paths"
+          taken=0
+          case ${DIFF_FROM-} in
+            pr:*)
+              # From the merge base with the pull request's own base branch.
+              base=${DIFF_FROM#pr:}
+              if [[ "$base" =~ $sha && "${COMMIT-}" =~ $sha ]] \
+                && merge_base=$(git merge-base "$base" "$COMMIT" 2>/dev/null) && [[ "$merge_base" =~ $sha ]] \
+                && git diff --name-only --no-renames -z "$merge_base" "$COMMIT" -- >"$list" 2>/dev/null; then
+                taken=1
+              fi
+              ;;
+            push:*)
+              before=${DIFF_FROM#push:}
+              if [[ "$before" =~ $sha && "$before" != "$zeros" && "${COMMIT-}" =~ $sha ]] \
+                && git diff --name-only --no-renames -z "$before" "$COMMIT" -- >"$list" 2>/dev/null; then
+                taken=1
+              fi
+              ;;
+            *) ;;
+          esac
+
+          count=0
+          docs=no
+          if ((taken)); then
+            mapfile -d '' -t paths <"$list"
+            count=${#paths[@]}
+            if ((count > 0)); then
+              docs=yes
+              for path in "${paths[@]}"; do
+                if ! is_documentation "$path"; then
+                  docs=no
+                  break
+                fi
+              done
+            fi
+          fi
+          rm -f "$list"
+
+          log "docs-only $docs ($count paths)"
+          if [[ "$docs" == yes ]]; then
+            printf 'run_test=no\n' >>"$GITHUB_OUTPUT"
+            report docs-only
+            exit 0
+          fi
+          printf 'run_test=yes\n' >>"$GITHUB_OUTPUT"
+      - id: wait # dispatch the private run, follow it, report its verdict
+        if: ${{ steps.docs.outputs.run_test == 'yes' }}
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          APP_CLIENT_ID: ${{ vars.CI_DISPATCH_CLIENT_ID }}
+          APP_KEY: ${{ secrets.CI_DISPATCH_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.start.outputs.commit }}
+          BRANCH: ${{ steps.start.outputs.branch }}
+          EVENT: ${{ github.event_name }}
+          PROVIDER_VERSION: ${{ steps.start.outputs.provider_version }}
+        run: |
+          # shellcheck source=/dev/null
+          source "${RUNNER_TEMP:?}/azure-ci/lib.sh"
+          wait_step
+      - id: release # after every outcome: cancel an unstarted private run, revoke the token
+        if: ${{ always() }}
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          APP_CLIENT_ID: ${{ vars.CI_DISPATCH_CLIENT_ID }}
+          APP_KEY: ${{ secrets.CI_DISPATCH_PRIVATE_KEY }}
+        run: |
+          # Nothing here fails the job: the conclusion stays the one already reached.
+          # The work runs in a subshell, so that a fault in it ends there too.
+          set +e
+          lib="${RUNNER_TEMP-}/azure-ci/lib.sh"
+          if [[ -f "$lib" ]]; then
+            (
+              # shellcheck source=/dev/null
+              source "$lib" && release_step
+            )
+          fi
+          exit 0

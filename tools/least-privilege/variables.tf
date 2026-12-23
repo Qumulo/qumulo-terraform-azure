@@ -125,6 +125,37 @@ variable "deletion_protection" {
   default     = false
 }
 
+variable "ns_provision" {
+  description = "The wrapper's ns_provision. When true, the deployer also gets the Qumulo CNQ Deployer role on the NeuralSearch appliance's resource group (see ns_resource_group_name and create_ns_resource_group)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ns_resource_group_name" {
+  description = "OPTIONAL: The wrapper's ns_resource_group_name, the NeuralSearch appliance's resource group. Null means the provider's default, <resource_group_name>-search. Used only when ns_provision is true."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.ns_resource_group_name == null || (can(regex("^[a-zA-Z0-9._()-]{1,90}$", var.ns_resource_group_name)) && !endswith(coalesce(var.ns_resource_group_name, "-"), "."))
+    error_message = "ns_resource_group_name must be a valid Azure resource group name: 1-90 characters of letters, digits, periods, underscores, hyphens, or parentheses, not ending in a period."
+  }
+
+  validation {
+    condition     = lower(coalesce(var.ns_resource_group_name, "-")) != lower(var.resource_group_name)
+    error_message = "ns_resource_group_name must not be the cluster's resource_group_name: that group must stay dedicated to the cluster."
+  }
+}
+
+variable "create_ns_resource_group" {
+  description = "OPTIONAL: Create the NeuralSearch appliance's resource group here (true) or reference one that already exists (false). Null follows create_resource_group."
+  type        = bool
+  default     = null
+  nullable    = true
+}
+
 variable "key_vault_id" {
   description = "OPTIONAL: Resource ID of a customer-managed Key Vault (the wrapper's key_vault_id). Key Vault grants are scoped to it instead of the deployment resource group."
   type        = string

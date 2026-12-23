@@ -2,7 +2,8 @@
 
 Scripts for testing the wrapper's least-privilege path: deploy a real cluster as the deployer
 identity that `tools/least-privilege` creates, holding only those grants, and fail on any call Azure
-refuses. Workflows run the scripts in the commit under test.
+refuses. Workflows run the scripts in the commit under test. `tests/` holds local tests that need no
+cloud access.
 
 ## `lifecycle.sh`
 
@@ -55,7 +56,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `ci-lock`), and no `listKeys` on the account: an account key would give full control of every
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
-  workflows pass instead of free-form steps. `basic` has none; `topology` is the full sequence below.
+  workflows pass instead of free-form steps. `basic`, which every pull
+  request runs, resizes the cluster's nodes and the NeuralSearch VM; `topology` is the full sequence
+  below.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -77,6 +80,11 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   - `replace`: the wrapper's replace trigger.
   - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
     replaced. The deployer needs Reader on the new key first.
+  - `vm-type=S`: change `vm_type` to another L-series size, which the provider does as a full
+    replacement; fails unless every node VM is a new one of that size and the
+    NeuralSearch VM, if there is one, is untouched.
+  - `ns-vm-type=S`: change `ns_vm_type` to another D-series size; fails unless the NeuralSearch
+    appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
   - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
     every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
     example moving the deployment onto a shared role set, and the later steps run under the new
@@ -110,8 +118,16 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
   not in Terraform's logs.
+- **Leftovers check:** after the destroy, anything in the run's resource groups that carries its
+  `ci_run` tag or its deployment name was left behind. Azure's resource list lags behind deletes, so
+  while it shows something the script lists again every 30 s, for about 3 minutes over all the
+  groups; what the last listing shows is a leak. A listing that fails is `UNKNOWN`, also a leak;
+  `leftovers.tsv` then holds what the listing before it showed, if anything.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
   leftovers check could not run.
+- **Nexus:** a plan that fails with `Could not contact Nexus` is made once more after 30 s, and the
+  second result counts. Its logs are `nexus-retry-<name>` in the log directory; stdout shows only
+  the final result.
 - **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
   detail. Never upload it from a public repository; publish only stdout.
 - **Stdout:** every line has the shape `printf '%-14s %s'` of a label and a status (the label padded
@@ -131,12 +147,14 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
   | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
   | `tag-edit` | `ok`, `FAILED` |
-  | `<step>` | `ok`, `FAILED` |
+  | `<step>` | `ok`, `FAILED`, and for `ns-vm-type=S` also `skipped (NeuralSearch is off)` |
+  | `resize` | `ok (<n> node VMs replaced, all <size>)`, `ok (same VM, now <size>)`, `FAILED (see resize-vms.txt)` |
+  | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
-  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` for `deployment` |
+  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment` |
 
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to
@@ -191,3 +209,38 @@ step that made the call instead.
   that file from a public repository.
 - **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
   the Azure Activity Log, so the provider log is the only record.
+
+## `tests/test-nexus-retry.sh`
+
+Tests for the second try of a plan when Nexus did not answer, with fakes of every tool:
+
+```
+ci/tests/test-nexus-retry.sh
+```
+
+## `tests/test-leftovers.sh`
+
+Tests `lifecycle.sh`'s leftovers check with no cloud access: it runs the whole script with fake `az`,
+`git` and `terraform` commands and a fake clock on `PATH`, and scripts what each listing answers.
+
+```
+ci/tests/test-leftovers.sh
+```
+
+Needs only bash, coreutils, grep, sed, awk, pkill, curl and jq. Prints a pass/fail count; exits 1 on
+any failure.
+
+## `tests/test-wait-for-private-endpoints.sh`
+
+Tests `hooks/wait-for-private-endpoints.sh` with no cloud access. Each case builds a script shaped
+like the provider's provisioner boot script (the variables it sets above the pre_run hook point,
+optionally an earlier chained hook, then the hook text with carriage returns stripped) and runs it
+under `bash -xe` and again under `bash -xeu -o pipefail`. Fake `getent` and `sleep` commands on
+`PATH` script the DNS answers per wait round and end a run that keeps waiting. It also runs
+`bash -n` and `tools/validate-hooks.sh` on the hook and on the shipped provisioner chain.
+
+```
+ci/tests/test-wait-for-private-endpoints.sh
+```
+
+Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1 on any failure.

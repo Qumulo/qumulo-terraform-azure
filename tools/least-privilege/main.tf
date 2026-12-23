@@ -13,6 +13,11 @@ locals {
 
   resource_group_id = var.create_resource_group ? azurerm_resource_group.deployment[0].id : data.azurerm_resource_group.deployment[0].id
 
+  #The NeuralSearch appliance's group. The provider's default name is <resource_group_name>-search.
+  search_resource_group_name   = coalesce(var.ns_resource_group_name, "${var.resource_group_name}-search")
+  create_search_resource_group = coalesce(var.create_ns_resource_group, var.create_resource_group)
+  search_resource_group_id     = !var.ns_provision ? null : (local.create_search_resource_group ? azurerm_resource_group.search[0].id : data.azurerm_resource_group.search[0].id)
+
   persistent_storage_scope = var.persistent_storage_resource_group == null ? null : data.azurerm_resource_group.persistent_storage[0].id
 
   key_vault_scope = coalesce(var.key_vault_id, local.resource_group_id)
@@ -86,6 +91,29 @@ data "azurerm_resource_group" "deployment" {
   count = var.create_resource_group ? 0 : 1
 
   name = var.resource_group_name
+}
+
+#Created here because the deployer's rights are per resource group: it cannot create the group itself.
+#The provider uses a group that exists, and leaves it in place on destroy.
+resource "azurerm_resource_group" "search" {
+  count = var.ns_provision && local.create_search_resource_group ? 1 : 0
+
+  name     = local.search_resource_group_name
+  location = var.location
+  tags     = var.tags
+}
+
+data "azurerm_resource_group" "search" {
+  count = var.ns_provision && !local.create_search_resource_group ? 1 : 0
+
+  name = local.search_resource_group_name
+
+  lifecycle {
+    postcondition {
+      condition     = lower(replace(self.location, " ", "")) == lower(replace(var.location, " ", ""))
+      error_message = "The NeuralSearch resource group must be in the cluster's region: the provider creates the appliance in the group's region, and it needs the cluster's virtual network."
+    }
+  }
 }
 
 data "azurerm_resource_group" "persistent_storage" {
@@ -239,7 +267,7 @@ resource "azurerm_role_definition" "deployer" {
   scope       = local.resource_group_id
   description = local.role_permissions.deployer.description
 
-  assignable_scopes = [local.resource_group_id]
+  assignable_scopes = compact([local.resource_group_id, local.search_resource_group_id])
 
   permissions {
     actions      = local.role_permissions.deployer.actions
@@ -421,6 +449,24 @@ resource "azurerm_role_assignment" "deployer_resource_group" {
       condition     = !var.constrain_deployer_role_assignments || local.deployer_principal_type != "Group" || var.deployer_caller_object_ids != null
       error_message = "With a Group as the deployer, set deployer_caller_object_ids to the members that run Terraform: the provider grants App Configuration Data Reader to the caller, and the condition must name it."
     }
+  }
+}
+
+#The same role, under the same condition, on the NeuralSearch appliance's resource group.
+resource "azurerm_role_assignment" "deployer_search" {
+  count = var.ns_provision ? 1 : 0
+
+  scope                            = local.search_resource_group_id
+  role_definition_id               = local.role_definition_ids.deployer
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  condition         = var.constrain_deployer_role_assignments ? local.deployer_role_assignment_condition : null
+  condition_version = var.constrain_deployer_role_assignments ? "2.0" : null
+
+  lifecycle {
+    create_before_destroy = true
   }
 }
 

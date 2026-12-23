@@ -60,6 +60,12 @@ variable "admin_pwd_or_keyvault_secret_id" {
   }
 }
 
+variable "air_gapped" {
+  description = "OPTIONAL: Set true when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The cluster is then not registered with Nexus, so Threat Detection is unavailable. The machine that runs Terraform still needs to reach Nexus: the provider copies the Qumulo Core packages from there into a storage account named after deployment_unique_name, and the nodes install from it. Setting this back to false registers the cluster on the next apply. See \"Restricted networks\" in the README."
+  type        = bool
+  default     = null
+}
+
 variable "allow_cidrs" {
   description = "OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided."
   type        = list(string)
@@ -519,10 +525,56 @@ variable "node_replacement_when_changed" {
   nullable    = true
 }
 
+variable "ns_allow_cidrs" {
+  description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag."
+  type        = list(string)
+  default     = null
+  nullable    = true
+}
+
+variable "ns_provision" {
+  description = "OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns_resource_group_name). Requires qumulo provider 1.4.26 or later."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ns_resource_group_name" {
+  description = "OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource_group_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.ns_resource_group_name == null || (can(regex("^[a-zA-Z0-9._()-]{1,90}$", var.ns_resource_group_name)) && !endswith(coalesce(var.ns_resource_group_name, "-"), "."))
+    error_message = "ns_resource_group_name must be a valid Azure resource group name: 1-90 characters of letters, digits, periods, underscores, hyphens, or parentheses, not ending in a period."
+  }
+
+  validation {
+    condition     = lower(coalesce(var.ns_resource_group_name, "-")) != lower(var.resource_group_name)
+    error_message = "ns_resource_group_name must not be the cluster's resource_group_name: that group must stay dedicated to the cluster."
+  }
+}
+
+variable "ns_vm_type" {
+  description = "OPTIONAL: Azure VM size for the NeuralSearch appliance. Null keeps the provider default, Standard_D16as_v5."
+  type        = string
+  default     = null
+  nullable    = true
+}
+
 variable "nsg_allow_ingress_icmp" {
   description = "OPTIONAL: Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics."
   type        = bool
   default     = false
+}
+
+variable "package_url" {
+  description = "OPTIONAL: URL of the qumulo-core package the nodes install, in place of the one Qumulo Nexus serves for cluster_version. The nodes download it directly, so the cluster's subnet must reach the URL. Requires cluster_version. Setting it also skips the plan-time check that cluster_version is a released version. A presigned URL carries a credential, so the value is sensitive here and reaches the provider's write-only package_url, which never stores it in state."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
 }
 
 variable "persistent_storage_resource_group" {
