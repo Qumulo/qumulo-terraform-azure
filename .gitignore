@@ -205,3 +205,9 @@ cython_debug/
 
 # VSCode settings
 .vscode*
+
+# tools/upgrade copies: the *.pre-upgrade-* ones hold the old values, secrets included, and the
+# .release ones are the release's examples. Never commit them by accident.
+*.pre-upgrade-*
+terraform.tfvars.release
+backend.tf.release

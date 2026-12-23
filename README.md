@@ -84,6 +84,19 @@ output "outputs_cloud_native_qumulo" {
 
 ---
 
+## Moving to a new release
+
+`tools/upgrade` carries your settings from an older release (v1.4.3 or later) into a new one: the variables you set, `backend.tf`, local state, and `tools/least-privilege`. Unpack the new release next to your current checkout, then run this in the new one:
+
+```bash
+tools/upgrade/upgrade.sh --from ../<old checkout> --dry-run   # reports, writes nothing
+tools/upgrade/upgrade.sh --from ../<old checkout>
+```
+
+On Windows, use `tools/upgrade/upgrade.ps1 -From ..\<old checkout>`, which works in the PowerShell 5.1 built into Windows. If you update a git clone instead, use `--in-place --from-ref <old tag>` (`-InPlace -FromRef <old tag>`).
+
+The scripts change nothing in Azure and never run `init`, `plan`, or `apply`. Run `terraform init` and `terraform plan` yourself, and read the plan before you apply. `upgrade.sh --help` lists every option.
+
 ## SSH access to cluster nodes
 
 Every node VM has a `qumulo` login, and the provider installs the SSH public key you supply on it. The key is installed only on nodes the provider creates, so set it before the first apply, or before a node replacement, for the key to land on those nodes.
