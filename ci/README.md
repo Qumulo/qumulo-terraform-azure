@@ -118,6 +118,11 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
   not in Terraform's logs.
+- **Leftovers check:** after the destroy, anything in the run's resource groups that carries its
+  `ci_run` tag or its deployment name was left behind. Azure's resource list lags behind deletes, so
+  while it shows something the script lists again every 30 s, for about 3 minutes over all the
+  groups; what the last listing shows is a leak. A listing that fails is `UNKNOWN`, also a leak;
+  `leftovers.tsv` then holds what the listing before it showed, if anything.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
   leftovers check could not run.
 - **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
@@ -146,7 +151,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
-  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` for `deployment` |
+  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment` |
 
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to
@@ -201,6 +206,18 @@ step that made the call instead.
   that file from a public repository.
 - **Logging is required:** run Terraform with `TF_LOG_PROVIDER=INFO`. Refused calls do not reach
   the Azure Activity Log, so the provider log is the only record.
+
+## `tests/test-leftovers.sh`
+
+Tests `lifecycle.sh`'s leftovers check with no cloud access: it runs the whole script with fake `az`,
+`git` and `terraform` commands and a fake clock on `PATH`, and scripts what each listing answers.
+
+```
+ci/tests/test-leftovers.sh
+```
+
+Needs only bash, coreutils, grep, sed, awk, pkill, curl and jq. Prints a pass/fail count; exits 1 on
+any failure.
 
 ## `tests/test-wait-for-private-endpoints.sh`
 
