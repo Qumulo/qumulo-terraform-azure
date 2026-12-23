@@ -258,6 +258,28 @@ The subnet still needs to reach:
 
 The package storage account accepts requests from any network, and reading a package needs a signed link. NeuralSearch downloads its software from the internet at first boot, so it does not install in such a subnet.
 
+## Staggering node maintenance windows (optional)
+
+A patching tool that selects VMs by tag, such as Azure Update Manager, reboots every VM with the same tag value in the same window. If all nodes share a value, the cluster loses quorum. `node_tags` gives each node VM its own value:
+
+```hcl
+node_count = 3
+
+tags = {
+  maintenanceWindow = "other-0600"
+}
+
+node_tags = {
+  maintenanceWindow = ["sun-0200", "sun-0300", "sun-0400"]
+}
+```
+
+- **One value per node:** the first node VM gets the first value, and so on. Each list needs at least `node_count` values, or the plan fails. When you raise `node_count`, extend the list in the same apply. Added nodes take the next values, and existing nodes keep theirs.
+- **Set the key in `tags` too,** with a value that no node uses. The provisioner VM, the NeuralSearch VM, disks, and network interfaces keep that value, so a policy that requires the tag still passes.
+- **Space the windows** so that each node can patch, reboot, and rejoin before the next one starts. About an hour is a reasonable start. The tags only set when a reboot starts, so also have the patching tool wait until the cluster is healthy.
+- **Node replacement:** the new nodes take the values from the start of each list, so an old node and its replacement carry the same value while both exist. Do not replace nodes during a patch window.
+- **Adopted clusters:** the provider cannot tell the order of nodes that another tool created, so it refuses `node_tags` on them until their nodes are replaced.
+
 ## Limiting which networks can reach the cluster
 
 `allow_cidrs` adds networks that can reach the cluster. It doesn't block the networks that Azure already allows.
@@ -339,7 +361,7 @@ Password login is disabled. There are two ways in.
 | <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | >= 3.0 |
 | <a name="requirement_null"></a> [null](#requirement\_null) | >= 3.1 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 3.1 |
-| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.29 |
+| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.5.1 |
 
 ## Inputs
 
@@ -385,6 +407,7 @@ Password login is disabled. There are two ways in.
 | <a name="input_node_count"></a> [node\_count](#input\_node\_count) | Number of nodes in the cluster. Valid values: 1 (single node), or 3-24. 2 is not supported, and 4 requires a single availability zone. | `number` | n/a | yes |
 | <a name="input_node_hooks_files"></a> [node\_hooks\_files](#input\_node\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into each node's boot script at pre\_run\_file / post\_run\_file anchors. Runs only on first boot. `override_file` replaces the entire node boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
 | <a name="input_node_replacement_when_changed"></a> [node\_replacement\_when\_changed](#input\_node\_replacement\_when\_changed) | OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Edit it to any new value (e.g. today's date, a short note) with no other change to force a full cluster replace: every node rebuilt one at a time, same `vm_type` and `node_count`. Use it to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Requires a provider version that ships `node_replacement_when_changed` on `qumulo_filesystem_azure`. | `string` | `null` | no |
+| <a name="input_node_tags"></a> [node\_tags](#input\_node\_tags) | OPTIONAL: Tag values that differ per node, for a patching tool that selects VMs by tag. Each key maps to a list with at least node\_count values: the first node VM gets the first value, the second node VM the second, and so on, in place of the tags value for that key. Only node VMs get them; every other resource keeps the tags value, so set the key in tags too, with a value that no node uses. A change retags the node VMs in place. See "Staggering node maintenance windows" in the README. | `map(list(string))` | `null` | no |
 | <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Null adds no other ranges. | `list(string)` | `null` | no |
 | <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns\_resource\_group\_name). Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
 | <a name="input_ns_resource_group_name"></a> [ns\_resource\_group\_name](#input\_ns\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource\_group\_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group. | `string` | `null` | no |
