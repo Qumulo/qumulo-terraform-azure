@@ -263,3 +263,25 @@ ci/tests/test-wait-for-private-endpoints.sh
 ```
 
 Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1 on any failure.
+
+## Azure tests: `azure-watch.sh` and the workflows
+
+Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there is one copy of the code.
+
+| Workflow | Starts | Tests | Result |
+|---|---|---|---|
+| `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
+| `azure-topology.yml` | by hand on any branch | cluster resizes and zone changes | the commit status `azure / topology` |
+
+- **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
+  Without a version it takes the newest provider release. The branch must contain the workflow.
+- **One at a time:** a second topology run waits for the first. GitHub keeps one waiting run: starting a
+  third cancels the one that waits.
+- **The status** is `success` only for a full pass. `failure` means that the tested code failed, and `error`
+  that nothing was tested or the run was cancelled. It names the provider version and links the run. A
+  version that cannot be found fails the run and leaves the commit's status as it was.
+- **For a gate that reads the status:** any writer can post a status of this name. Take only those that
+  `github-actions[bot]` created.
+
+`azure-watch.sh newest` finds the provider version, and `azure-watch.sh status` posts the commit status. The
+head of the script describes both. The script needs bash, curl, and jq.
