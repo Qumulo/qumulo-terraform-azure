@@ -76,7 +76,7 @@
 # they are also in README.md, under "From the legacy azure-terraform-cnq module". The legacy
 # backend is never carried: the wrapper needs a state of its own.
 #
-# Needs: bash 3.2 or later (macOS's own works), terraform 1.9 or later, jq, and sha256sum or shasum.
+# Needs: bash 3.2 or later (macOS's own works), terraform 1.12 or later, jq, and sha256sum or shasum.
 # Exit: 0 done; 1 usage, a refusal or a failure; 2 written, but the new release's variable checks
 # reject a value (fix it before running plan).
 set -euo pipefail
@@ -883,7 +883,7 @@ legacy() {
       (if $a.q_audit_logging == true then "q_audit_logging had no effect in the legacy module; audit settings made on the cluster stay as they are." else empty end),
       (if ($a.az_tags // $a.tags // null) != ($q.az_tags // $q.tags // null) and ($q.az_tags // $q.tags // null) != null then "the persistent-storage tags differ from the compute tags; the wrapper has one tag map, applied to the storage accounts too." else empty end),
       (if .soft != null and .accounts != null and ([([((.soft / 200) | ceil), 5] | max), 100] | min) != .accounts then "the cluster has \(.accounts) storage accounts; the provider expects \([([((.soft / 200) | ceil), 5] | max), 100] | min) for \(.soft) TB, which skews later capacity increases." else empty end),
-      (if $fsrc == "tfvars" then "the state doesn'"'"'t record the floating IPs the legacy provisioner gave Qumulo Core; floating_ip_count \($nfloat) is from the tfvars cluster_floating_ips. Check it against the cluster before the import: a wrong count can remove floating IPs." else empty end),
+      (if $fsrc == "tfvars" then "the state doesn'"'"'t record the floating IPs the legacy provisioner gave Qumulo Core; floating_ip_count \($nfloat) is from the tfvars cluster_floating_ips. Check it against the cluster before the import." else empty end),
       (if $a.enable_trusted_launch == true and $cd[0].enable_trusted_launch != true then "Trusted Launch stays on the existing nodes; nodes the wrapper builds later get it only on v4 sizes." else empty end),
       (if ($a.private_ip_address_host_offset // null) != null and $a.private_ip_address_host_offset != $cd[0].private_ip_address_host_offset then "private_ip_address_host_offset no longer applies: nodes the wrapper adds get addresses from Azure." else empty end),
       (if ($a.az_storage_acnt_name // "") != "" then "the legacy install-package storage account \($a.az_storage_acnt_name) is no longer used (the provider downloads Qumulo Core itself); clean it up after the move." else empty end),

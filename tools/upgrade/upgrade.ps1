@@ -59,7 +59,7 @@ carried, or reported with what happens to it. The script ends with the import st
 they are also in README.md, under "From the legacy azure-terraform-cnq module". The legacy
 backend is never carried: the wrapper needs a state of its own.
 
-Needs: Windows PowerShell 5.1 (built into Windows) or PowerShell 7, terraform 1.9 or later. Run
+Needs: Windows PowerShell 5.1 (built into Windows) or PowerShell 7, terraform 1.12 or later. Run
 it with -ExecutionPolicy Bypass as in the examples: Windows refuses unsigned scripts from a
 downloaded release otherwise. Exit: 0 done; 1 usage, a refusal or a
 failure; 2 written, but the new release's variable checks reject a value (fix it before running
@@ -1950,7 +1950,7 @@ function Invoke-Legacy {
                 }
             }
         },
-        { if ($fsrc -ceq 'tfvars') { "the state doesn't record the floating IPs the legacy provisioner gave Qumulo Core; floating_ip_count $nfloatText is from the tfvars cluster_floating_ips. Check it against the cluster before the import: a wrong count can remove floating IPs." } },
+        { if ($fsrc -ceq 'tfvars') { "the state doesn't record the floating IPs the legacy provisioner gave Qumulo Core; floating_ip_count $nfloatText is from the tfvars cluster_floating_ips. Check it against the cluster before the import." } },
         { if ((Test-JEqual ($a['enable_trusted_launch']) $true) -and -not (Test-JEqual ($cr.Defaults['enable_trusted_launch']) $true)) { 'Trusted Launch stays on the existing nodes; nodes the wrapper builds later get it only on v4 sizes.' } },
         { if ((Test-JTruthy ($a['private_ip_address_host_offset'])) -and -not (Test-JEqual ($a['private_ip_address_host_offset']) ($cr.Defaults['private_ip_address_host_offset']))) { 'private_ip_address_host_offset no longer applies: nodes the wrapper adds get addresses from Azure.' } },
         { if (-not (Test-JEqual (Get-JAlt ($a['az_storage_acnt_name']) '') '')) { "the legacy install-package storage account $(Get-JRaw ($a['az_storage_acnt_name'])) is no longer used (the provider downloads Qumulo Core itself); clean it up after the move." } },
