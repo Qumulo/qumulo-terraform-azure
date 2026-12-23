@@ -155,6 +155,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
   | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment` |
+  | `encryption-key` | only with `key_vault_key_id`: `ok (<n> disks, <n> storage accounts)`, `FAILED (disks, see encryption-key.txt)`, `FAILED (storage accounts, see encryption-key.txt)`, `FAILED (could not be read)` |
+  | `key-grants` | only with `key_vault_key_id`: `ok (none left)`, `FAILED (<n> left, see key-grants.txt)`, `FAILED (could not be read)` |
 
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to
@@ -224,6 +226,16 @@ Tests for the second try of a plan when Nexus did not answer, with fakes of ever
 
 ```
 ci/tests/test-nexus-retry.sh
+```
+
+## `tests/test-encryption-key.sh`
+
+Offline tests of the two checks that run when the inputs set `key_vault_key_id`: after the create and
+after each step, every disk and storage account uses the key, and after the destroy, the provider's
+role assignments on the key's vault are gone.
+
+```sh
+ci/tests/test-encryption-key.sh
 ```
 
 ## `tests/test-leftovers.sh`
