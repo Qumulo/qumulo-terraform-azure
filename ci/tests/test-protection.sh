@@ -10,7 +10,8 @@
 #
 # A case changes the fakes with files in its directory: fail-apply holds the number of an apply that
 # fails, interrupt the number of one during which the script gets INT; no-refresh, no-delete,
-# keeps-a-lock and forgets-a-lock say what goes wrong.
+# keeps-a-lock and forgets-a-lock say what goes wrong. lose-lease names the Terraform command (apply or
+# destroy) during which the lease of the apply lock is lost; such a case takes 15 real seconds.
 #
 # Usage: ci/tests/test-protection.sh
 # Needs only bash, coreutils, grep, sed, awk, pkill and jq. Exit 0 when every check passes, 1 otherwise.
@@ -48,16 +49,25 @@ case "$*" in
   "network nsg list "*) echo '[{"name":"lpm3f-1-nsg","securityRules":[{"name":"AllowRestAPI","access":"Allow","sourceAddressPrefixes":["10.240.0.0/24"]}]}]' ;;
   "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
   "monitor log-analytics workspace list "*) echo 11111111-2222-3333-4444-555555555555 ;;
+  *"lease renew"*) [ ! -e "$CASE/lease-gone" ] ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 EOF
+# Not through env: the process must be called terraform, or pkill would not find it.
 cat >"$fakebin/terraform" <<'EOF'
-#!/usr/bin/env bash
+#!/bin/bash
 sub=/subscriptions/00000000-0000-4000-8000-000000000000/resourceGroups
 own='/lpm3f-1-|/lpm3f1[0-9]+$'
 ours() { grep -E "$own" "$CASE/$1"; }
 drop() { grep -vE "$own" "$CASE/$1" >"$CASE/$1.new"; mv "$CASE/$1.new" "$CASE/$1"; }
 echo "$*" | sed -E 's/ -(no-color|auto-approve|var-file=[^ ]*|out=[^ ]*|backend-config=[^ ]*|input=[^ ]*)//g; s/ [^ ]*create.tfplan//' >>"$CASE/terraform"
+if [ "$(cat "$CASE/lose-lease" 2>/dev/null)" = "$1" ] && [ ! -e "$CASE/lease-gone" ]; then
+  echo $(( $(cat "$CASE/clock") + 60 )) >"$CASE/clock"
+  : >"$CASE/lease-gone"
+  for _ in {1..400}; do compgen -G "$TMPDIR/*/lock.lost" >/dev/null && break; /bin/sleep 0.1; done
+  /bin/sleep 1   # pkill comes right after that file
+  [ ! -e "$CASE/killed" ] || exit 130
+fi
 case "$1" in
   state)
     if [ "$2" = pull ]; then
@@ -89,7 +99,7 @@ case "$1" in
     echo "terraform_data.hook_watch[0] (local-exec): node VMs: 1 created" ;;
   destroy)
     if [[ "$*" != *-refresh=false* && ! -e "$CASE/no-refresh" ]]; then
-      if [ "$(ours res | sort)" = "$(ours locks | sort)" ]; then echo true; else echo false; fi >"$CASE/flag"
+      if [ -n "$(ours res)" ] && [ "$(ours res | sort)" = "$(ours locks | sort)" ]; then echo true; else echo false; fi >"$CASE/flag"
     fi
     if [ "$(cat "$CASE/flag")" = true ]; then echo "Error: Cluster is protected from deletion" >&2; exit 1; fi
     drop res; drop locks ;;
@@ -119,6 +129,12 @@ cat >"$fakebin/date" <<'EOF'
 #!/usr/bin/env bash
 [ "$*" = +%s ] && exec cat "$CASE/clock"
 exec /bin/date "$@"
+EOF
+# A shell can't catch an INT that its parent ignores, which Terraform can. So this one only finds the
+# process, and the fake terraform ends itself.
+cat >"$fakebin/pkill" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = -INT ] && pgrep "${@:2}" >>"$CASE/killed" || { rm -f "$CASE/killed"; exit 1; }
 EOF
 chmod +x "$fakebin"/*
 
@@ -250,6 +266,22 @@ clean
 new_case on-in-the-inputs-only
 inputs=true run ''
 check stdout $'destroy ok (retried without refresh)\nRESULT pass' "$(verdict)"
+clean
+
+new_case the-apply-locks-lease-is-lost-in-an-apply
+echo apply >"$CASE/lose-lease"
+run
+check stdout "$dropped"$'\ndestroy ok\nRESULT not-tested' "$(verdict)"
+check "the apply was stopped" 'init|plan|apply|destroy' "$(commands)"
+check "it says why" 1 "$(grep -c '^lock  *LOST' "$CASE/out")"
+clean
+
+new_case the-apply-locks-lease-is-lost-in-the-destroy
+echo destroy >"$CASE/lose-lease"
+run
+check stdout "$locked create)"$'\nprotection-off ok\nprotection ok (no locks left)\ndestroy ok\nRESULT pass' "$(verdict)"
+check "the lease was lost" 1 "$(grep -c ' lost$' "$CASE/log/lock.log")"
+check "the destroy was not stopped" 'destroy' "$(commands | sed 's/.*|//')"
 clean
 
 for steps in 'zones=2 deletion-protection' 'deletion-protection deletion-protection' 'deletion-protection start-nodes=3' 'deletion-protection=1'; do

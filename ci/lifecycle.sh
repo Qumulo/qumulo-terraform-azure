@@ -528,6 +528,7 @@ finish() {
   [ "$completed" = 1 ] || [ "$result" != 0 ] || result=3
   if [ "$applied" = 1 ]; then
     tf_session=1
+    : >"$cleaning_up"   # the renewer of the apply lock no longer stops Terraform
     az_fresh
     [ "$protect" = 0 ] || [ "$unlocked" = 1 ] || drop_locks
     if tf destroy destroy -auto-approve -no-color "${vars[@]}"; then
@@ -818,7 +819,7 @@ float_reattach() {
 # --- The apply lock -----------------------------------------------------------------------------
 # The renewer keeps its own az login (its own config directory), so it never races the script's
 # own az calls and can log in again on its own schedule.
-lease_id="" renewer="" lock_lost="$work/lock.lost"
+lease_id="" renewer="" lock_lost="$work/lock.lost" cleaning_up="$work/cleaning-up"
 lock_az() { # az storage blob <args> against ci-lock in the backend's account, as the renewer's login
   AZURE_CONFIG_DIR="$work/azure-lock" timeout 60 az storage blob "$@" \
     --account-name "$lock_account" --container-name ci-lock --auth-mode login --only-show-errors
@@ -859,8 +860,9 @@ acquire_lock() {
       elif [ $(( $(date +%s) - last_ok )) -ge 45 ]; then
         echo "$(date -u +%H:%M:%S) lost" ; : >"$lock_lost"
         # Stop the apply or plan in progress (a direct child of the script); the script then sees the
-        # flag and destroys. The cleanup destroy runs under setsid, so it is never a direct child.
-        pkill -INT -P "$parent" -x terraform
+        # flag and destroys. The cleanup's own destroy must go on. It is a direct child too: setsid
+        # does not fork here, Terraform just takes its place. So finish leaves a file to say so.
+        [ -f "$cleaning_up" ] || pkill -INT -P "$parent" -x terraform
         exit 0
       fi
     done ) </dev/null >>"$log_dir/lock.log" 2>&1 &
