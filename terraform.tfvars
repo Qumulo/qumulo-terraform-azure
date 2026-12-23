@@ -88,8 +88,10 @@ node_tags = null
 #                                    deploying identity needs capacityReservationGroups/deploy/action on it. Leave null to not use a reservation group.
 #                                    Provider 1.4.26 or later.
 # node_replacement_when_changed  - (OPTIONAL) Pure change-trigger, not a real setting -- its value is never inspected. Edit it to any new value
-#                                    (with no other change) to force a full cluster replace, node by node, same vm_type and node_count. Use this
-#                                    to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Leave null to do nothing.
+#                                    (with no other change) to replace every node, same vm_type and node_count: all the new nodes are created, the
+#                                    cluster moves to them in one step, then the old ones are deleted. Node IP addresses change, and you need quota
+#                                    and free subnet addresses for twice the node count meanwhile. Use this to pick up a disk-layout or tunable fix
+#                                    that only applies to newly-built nodes. Leave null to do nothing.
 # storage_class                  - (OPTIONAL) HOT cluster default is INTELLIGENT_TIERING, or override to STANDARD.
 # storage_replication_type       - (OPTIONAL) Azure storage replication type (immutable after creation). LRS or ZRS.
 # soft_capacity_limit_tb         - (OPTIONAL) Soft capacity limit in TB (50 to 10000). Default is 500TB. Can be increased to add storage, but cannot be decreased.  It's like a quota, unused capacity is not billed.

@@ -72,7 +72,7 @@ output "endpoints" {
     web_ui = "https://${try(qumulo_filesystem_azure.cluster.endpoint_ips[0], "pending")}"
     api    = "https://${try(qumulo_filesystem_azure.cluster.endpoint_ips[0], "pending")}:8000"
     nfs    = "${try(qumulo_filesystem_azure.cluster.endpoint_ips[0], "pending")}:/<NFS Export Name>"
-    smb    = "\\${try(qumulo_filesystem_azure.cluster.endpoint_ips[0], "pending")}\\<SMB Share Name>"
+    smb    = "\\\\${try(qumulo_filesystem_azure.cluster.endpoint_ips[0], "pending")}\\<SMB Share Name>"
   }
 }
 
