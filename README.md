@@ -84,6 +84,12 @@ output "outputs_cloud_native_qumulo" {
 
 ---
 
+## Following a deployment
+
+While `terraform apply` creates or changes the cluster, the wrapper prints the VMs as they appear, the provisioner's status, and the lines of any hook you wired. It needs the az CLI, logged in. Set `hooks_apply_watch = false` to turn it off.
+
+In CI, also set `TF_LOG_PROVIDER=INFO` on the runner for the provider's own progress lines. If a CI apply failed and the retry does not print the wrapper's lines, add `-replace='terraform_data.hook_watch[0]'`. It reruns only the watch and does not touch the cluster.
+
 ## SSH access to cluster nodes
 
 Every node VM has a `qumulo` login, and the provider installs the SSH public key you supply on it. The key is installed only on nodes the provider creates, so set it before the first apply, or before a node replacement, for the key to land on those nodes.
