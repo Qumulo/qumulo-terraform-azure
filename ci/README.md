@@ -87,7 +87,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
     appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
   - `node-tags`: set `node_tags` for the tag `ci_window`, and give the same tag a shared value in
     `tags`; fails unless each node VM has its own value, every NIC, disk and the NeuralSearch VM
-    has the shared one, and no node VM was replaced. It fails on fewer than 3 nodes. It needs no rights beyond the tag edit's.
+    has the shared one, and no node VM was replaced. The NeuralSearch OS disk is only listed: the
+    provider does not update its tags yet. It fails on fewer than 3 nodes. It needs no rights beyond the tag edit's.
   - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
     every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
     example moving the deployment onto a shared role set, and the later steps run under the new

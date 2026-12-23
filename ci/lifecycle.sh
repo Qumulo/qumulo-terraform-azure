@@ -512,10 +512,13 @@ check_node_tags() { # $1 and $2: the node VMs before and after, from node_vm_ids
     [ "$(awk -v k="$kind" '$1 == k && $2 ~ /-node-/ { print $2 }' <<<"$all" | sort -u | grep -c .)" = "$count" ] \
       || { step node-tags-check "FAILED (tags could not be read)"; result=1; return; }
   done
-  if [ -n "$search_rg" ] && ! grep -q '^vm .*-search' <<<"$all"; then
-    step node-tags-check "FAILED (tags could not be read)"; result=1; return
-  fi
-  if awk '!($1 == "vm" && $2 ~ /-node-/) && NF && $3 != "shared" { bad = 1 } END { exit !bad }' <<<"$all"; then
+  for kind in ${search_rg:+vm nic disk}; do
+    grep -q "^$kind .*-search " <<<"$all" || { step node-tags-check "FAILED (tags could not be read)"; result=1; return; }
+  done
+  # The provider does not update the tags of the NeuralSearch OS disk yet, so that disk only has to be
+  # listed. Check its value too once the provider updates it.
+  if awk '!($1 == "vm" && $2 ~ /-node-/) && !($1 == "disk" && $2 ~ /-search$/) && NF && $3 != "shared" { bad = 1 }
+          END { exit !bad }' <<<"$all"; then
     step node-tags-check "FAILED (shared value, see node-tags.txt)"; result=1; return
   fi
   step node-tags-check "ok ($count node VMs, one value each)"

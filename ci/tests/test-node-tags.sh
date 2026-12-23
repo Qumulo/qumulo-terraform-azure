@@ -123,6 +123,27 @@ echo "{\"name\": \"$d-search\", \"tags\": null}" | put main-search.vm
 run
 check stdout "$(failed 'shared value, see node-tags.txt')" "$out"
 
+new_case search-nic-untagged
+nic "$d-search" - | put main-search.nic
+run
+check stdout "$(failed 'shared value, see node-tags.txt')" "$out"
+
+# The provider does not update the tags of this disk yet.
+new_case search-disk-untagged
+echo "{\"name\": \"$d-search-osdisk\", \"managedBy\": \"/x/virtualMachines/$d-search\", \"tags\": null}" | put main-search.disk
+run
+check stdout "$passed" "$out"; check exit 0 "$rc"
+
+new_case search-disk-not-readable
+echo '[]' >"$CASE/main-search.disk"
+run
+check stdout "$(failed 'tags could not be read')" "$out"; check exit 1 "$rc"
+
+new_case search-nic-not-readable
+echo '[]' >"$CASE/main-search.nic"
+run
+check stdout "$(failed 'tags could not be read')" "$out"
+
 new_case nics-not-readable
 echo '[]' >"$CASE/main.nic"
 run
