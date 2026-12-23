@@ -252,6 +252,20 @@ The subnet still needs to reach:
 
 The package storage account accepts requests from any network, and reading a package needs a signed link. NeuralSearch downloads its software from the internet at first boot, so it does not install in such a subnet.
 
+## Limiting which networks can reach the cluster
+
+`allow_cidrs` adds networks that can reach the cluster. It doesn't block the networks that Azure already allows.
+
+The provider puts a network security group (NSG) on every node, with rules that allow the ranges in `allow_cidrs`. Every NSG also has a built-in Azure rule, `AllowVnetInBound`, that allows all traffic from the `VirtualNetwork` service tag: the cluster's VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute. A client on any of those networks can reach every port the nodes listen on, SSH included, even when `allow_cidrs` leaves it out. The same is true of `ns_allow_cidrs` and the NeuralSearch appliance.
+
+To limit access from those networks, put the rules in an NSG on the cluster's subnet, which this module doesn't manage:
+
+1. Allow all traffic from the cluster's subnet to itself. The nodes, the provisioner, and the NeuralSearch appliance need it.
+2. Allow your client and management networks, and any cluster that replicates with this one, on the ports they use.
+3. Deny all other traffic from `VirtualNetwork`, with a higher priority number than the allow rules.
+
+A subnet rule limits the nodes' rules and doesn't replace them. Keep `allow_cidrs` set to include the cluster's subnet and any client range outside the `VirtualNetwork` tag.
+
 ## NeuralSearch (optional)
 
 Qumulo NeuralSearch is a single-VM search appliance that indexes the files on this cluster. The wrapper deploys it with the `qumulo_neuralsearch_azure` provider resource (`neuralsearch.tf`), which needs qumulo provider 1.4.26 or later. It is off by default.
@@ -263,11 +277,11 @@ Set these variables in `terraform.tfvars`. See `examples/azure-neuralsearch.tf` 
 ```hcl
 ns_provision           = true
 ns_resource_group_name = null # null keeps <resource_group_name>-search
-ns_allow_cidrs         = null # null keeps the VirtualNetwork service tag
+ns_allow_cidrs         = null # null adds no ranges beyond the VirtualNetwork service tag
 ns_vm_type             = null # null keeps the provider default, Standard_D16as_v5
 ```
 
-`ns_allow_cidrs` sets which CIDR blocks may reach the UI on TCP 443. The default `VirtualNetwork` service tag covers the cluster VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute. Setting CIDRs replaces the tag. The appliance has no public IP.
+Clients in the cluster VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute can reach the UI on TCP 443. `ns_allow_cidrs` adds other CIDR blocks and doesn't limit those networks: see [Limiting which networks can reach the cluster](#limiting-which-networks-can-reach-the-cluster). The appliance has no public IP.
 
 ### Networking requirements
 
@@ -327,7 +341,7 @@ Password login is disabled. There are two ways in.
 |------|-------------|------|---------|:--------:|
 | <a name="input_admin_pwd_or_keyvault_secret_id"></a> [admin\_pwd\_or\_keyvault\_secret\_id](#input\_admin\_pwd\_or\_keyvault\_secret\_id) | Provide either a plaintext administrator password, the resource ID of an Azure Key Vault secret (`<key_vault_resource_id>/secrets/<secret_name>`), or a Key Vault secret URI (`https://<vault>.vault.azure.net/secrets/<secret_name>/<version>`). The URI's optional `/<version>` segment is accepted but ignored -- Terraform always reads the secret's current/latest version, even if an older version is named. This value is write-only, so Terraform never stores it in state, but its current value is resupplied to the provider on every apply that touches this resource (not just creation), since node/vm\_type changes must authenticate to the existing cluster with it. It does NOT itself rotate an already-running cluster's password -- use the Qumulo UI or qumulo-cli to change the password after creation, and update the Key Vault secret to match (or vice versa) any time you do. **Warning:** there is no pre-flight check that this value matches an existing cluster's actual password -- if it has drifted out of sync, an apply that needs to authenticate to that cluster (scaling, vm\_type changes, etc.) can fail partway through with no automatic cleanup. Verify the two match before applying changes to an existing cluster. | `string` | n/a | yes |
 | <a name="input_air_gapped"></a> [air\_gapped](#input\_air\_gapped) | OPTIONAL: Set `true` when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The cluster is then not registered with Nexus, so Threat Detection is unavailable. The machine that runs Terraform still needs to reach Nexus: the provider copies the Qumulo Core packages from there into a storage account named after `deployment_unique_name`, and the nodes install from it. Setting this back to `false` registers the cluster on the next apply. See "Restricted networks" in the README. | `bool` | `null` | no |
-| <a name="input_allow_cidrs"></a> [allow\_cidrs](#input\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided. | `list(string)` | `null` | no |
+| <a name="input_allow_cidrs"></a> [allow\_cidrs](#input\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to access the cluster, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Defaults to the cluster subnet's address prefixes. Doesn't block other clients on those networks: see "Limiting which networks can reach the cluster" in the README. | `list(string)` | `null` | no |
 | <a name="input_appconfig_private_dns_zone_id"></a> [appconfig\_private\_dns\_zone\_id](#input\_appconfig\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.azconfig.io` (public) / `privatelink.azconfig.azure.us` (US Gov) private DNS zone; the wrapper creates the App Configuration endpoint's A record. Requires `create_appconfig_private_endpoint`; same subscription as the other zones. | `string` | `null` | no |
 | <a name="input_availability_zones"></a> [availability\_zones](#input\_availability\_zones) | OPTIONAL: Availability zones for deployment, e.g. `["1", "2", "3"]`. Omit for zoneless regions. Zone support is validated dynamically by the provider. | `list(string)` | `null` | no |
 | <a name="input_azure_environment"></a> [azure\_environment](#input\_azure\_environment) | OPTIONAL: Azure cloud environment (`"public"` or `"usgovernment"`) for the qumulo, azurerm, and azapi providers. | `string` | `"public"` | no |
@@ -365,7 +379,7 @@ Password login is disabled. There are two ways in.
 | <a name="input_node_count"></a> [node\_count](#input\_node\_count) | Number of nodes in the cluster. Valid values: 1 (single node), or 3-24. 2 is not supported, and 4 requires a single availability zone. | `number` | n/a | yes |
 | <a name="input_node_hooks_files"></a> [node\_hooks\_files](#input\_node\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into each node's boot script at pre\_run\_file / post\_run\_file anchors. Runs only on first boot. `override_file` replaces the entire node boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
 | <a name="input_node_replacement_when_changed"></a> [node\_replacement\_when\_changed](#input\_node\_replacement\_when\_changed) | OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Edit it to any new value (e.g. today's date, a short note) with no other change to force a full cluster replace: every node rebuilt one at a time, same `vm_type` and `node_count`. Use it to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Requires a provider version that ships `node_replacement_when_changed` on `qumulo_filesystem_azure`. | `string` | `null` | no |
-| <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag. | `list(string)` | `null` | no |
+| <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Null adds no other ranges. | `list(string)` | `null` | no |
 | <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns\_resource\_group\_name). Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
 | <a name="input_ns_resource_group_name"></a> [ns\_resource\_group\_name](#input\_ns\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource\_group\_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group. | `string` | `null` | no |
 | <a name="input_ns_vm_type"></a> [ns\_vm\_type](#input\_ns\_vm\_type) | OPTIONAL: Azure VM size for the NeuralSearch appliance. Null keeps the provider default, Standard_D16as_v5. | `string` | `null` | no |
