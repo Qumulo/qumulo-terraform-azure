@@ -1977,7 +1977,8 @@ jobs:
 
           # Documentation the patterns below match but Terraform reads through
           # file() or templatefile(). Empty today; add such a file here when one
-          # appears, so that a change to it runs the test.
+          # appears, so that a change to it runs the test. ci/azure-watch.sh holds
+          # a copy of this list and of is_documentation: change both together.
           exclude=()
 
           # is_documentation <path>
