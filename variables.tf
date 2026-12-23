@@ -525,6 +525,13 @@ variable "node_replacement_when_changed" {
   nullable    = true
 }
 
+variable "node_tags" {
+  description = "OPTIONAL: Tag values that differ per node, for a patching tool that selects VMs by tag. Each key maps to a list with at least node_count values: the first node VM gets the first value, the second node VM the second, and so on, in place of the tags value for that key. Only node VMs get them; every other resource keeps the tags value, so set the key in tags too, with a value that no node uses. A change retags the node VMs in place. See \"Staggering node maintenance windows\" in the README."
+  type        = map(list(string))
+  default     = null
+  nullable    = true
+}
+
 variable "ns_allow_cidrs" {
   description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag."
   type        = list(string)

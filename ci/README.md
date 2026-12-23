@@ -85,6 +85,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
     NeuralSearch VM, if there is one, is untouched.
   - `ns-vm-type=S`: change `ns_vm_type` to another D-series size; fails unless the NeuralSearch
     appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
+  - `node-tags`: set `node_tags` for the tag `ci_window`, and give the same tag a shared value in
+    `tags`; fails unless each node VM has its own value, every NIC, disk and the NeuralSearch VM
+    has the shared one, and no node VM was replaced. It fails on fewer than 3 nodes. It needs no rights beyond the tag edit's.
   - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
     every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
     example moving the deployment onto a shared role set, and the later steps run under the new
@@ -108,10 +111,10 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   replacement in both directions:
 
   ```
-  --step nodes=3 --step rotate-ssh-key --step zones=1,2,3 --step zones=1 --step nodes=1
+  --step nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 --step nodes=1
   ```
 
-  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → 3 nodes across zones
+  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → one tag value per node → 3 nodes across zones
   (replacement) → 3 nodes in one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
   used.
 - **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
@@ -151,6 +154,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `resize` | `ok (<n> node VMs replaced, all <size>)`, `ok (same VM, now <size>)`, `FAILED (see resize-vms.txt)` |
   | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
+  | `node-tags-check` | `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)`, `FAILED (needs at least 3 nodes)`, `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
