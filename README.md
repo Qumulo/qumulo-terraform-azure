@@ -234,6 +234,24 @@ the `private_endpoints` output; publish the new entries to your DNS, then lock t
 down from your own tooling -- the new account stays reachable through the subnet's service
 endpoint until you do.
 
+## Restricted networks (optional)
+
+Set `air_gapped = true` when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The provisioner then skips those checks, and the cluster is not registered with Nexus, so Threat Detection is unavailable.
+
+This does not cover a site without any access to Nexus. **The machine that runs Terraform still needs to reach Nexus** on every plan and apply. The provider copies the Qumulo Core packages from Nexus into a storage account it creates for the cluster, and the nodes install from there.
+
+The subnet still needs to reach:
+
+| Service | Used for |
+|---|---|
+| Azure Storage and Key Vault | Persistent storage, the package storage account, and the provisioner's inputs. The service endpoints every deployment needs cover these. |
+| App Configuration | The provisioner's progress. Set `create_appconfig_private_endpoint = true`, or allow the `AppConfiguration` service tag. |
+| The `AzureResourceManager` and `AzureActiveDirectory` service tags | Nodes and the provisioner sign in with their managed identity. |
+| `packages.microsoft.com` and `aka.ms` | Nodes and the provisioner install the Azure CLI. |
+| Operating system package repositories | Point the image at a mirror the subnet can reach, in a custom image (`custom_image_id`) or with a `pre_run` hook. |
+
+The package storage account accepts requests from any network, and reading a package needs a signed link. NeuralSearch downloads its software from the internet at first boot, so it does not install in such a subnet.
+
 ## NeuralSearch (optional)
 
 Qumulo NeuralSearch is a single-VM search appliance that indexes the files on this cluster. The wrapper deploys it with the `qumulo_neuralsearch_azure` provider resource (`neuralsearch.tf`), which needs qumulo provider 1.4.26 or later. It is off by default.
@@ -301,13 +319,14 @@ Password login is disabled. There are two ways in.
 | <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | >= 3.0 |
 | <a name="requirement_null"></a> [null](#requirement\_null) | >= 3.1 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 3.1 |
-| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.26 |
+| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.29 |
 
 ## Inputs
 
 | Name | Description | Type | Default | Required |
 |------|-------------|------|---------|:--------:|
 | <a name="input_admin_pwd_or_keyvault_secret_id"></a> [admin\_pwd\_or\_keyvault\_secret\_id](#input\_admin\_pwd\_or\_keyvault\_secret\_id) | Provide either a plaintext administrator password, the resource ID of an Azure Key Vault secret (`<key_vault_resource_id>/secrets/<secret_name>`), or a Key Vault secret URI (`https://<vault>.vault.azure.net/secrets/<secret_name>/<version>`). The URI's optional `/<version>` segment is accepted but ignored -- Terraform always reads the secret's current/latest version, even if an older version is named. This value is write-only, so Terraform never stores it in state, but its current value is resupplied to the provider on every apply that touches this resource (not just creation), since node/vm\_type changes must authenticate to the existing cluster with it. It does NOT itself rotate an already-running cluster's password -- use the Qumulo UI or qumulo-cli to change the password after creation, and update the Key Vault secret to match (or vice versa) any time you do. **Warning:** there is no pre-flight check that this value matches an existing cluster's actual password -- if it has drifted out of sync, an apply that needs to authenticate to that cluster (scaling, vm\_type changes, etc.) can fail partway through with no automatic cleanup. Verify the two match before applying changes to an existing cluster. | `string` | n/a | yes |
+| <a name="input_air_gapped"></a> [air\_gapped](#input\_air\_gapped) | OPTIONAL: Set `true` when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The cluster is then not registered with Nexus, so Threat Detection is unavailable. The machine that runs Terraform still needs to reach Nexus: the provider copies the Qumulo Core packages from there into a storage account named after `deployment_unique_name`, and the nodes install from it. Setting this back to `false` registers the cluster on the next apply. See "Restricted networks" in the README. | `bool` | `null` | no |
 | <a name="input_allow_cidrs"></a> [allow\_cidrs](#input\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided. | `list(string)` | `null` | no |
 | <a name="input_appconfig_private_dns_zone_id"></a> [appconfig\_private\_dns\_zone\_id](#input\_appconfig\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.azconfig.io` (public) / `privatelink.azconfig.azure.us` (US Gov) private DNS zone; the wrapper creates the App Configuration endpoint's A record. Requires `create_appconfig_private_endpoint`; same subscription as the other zones. | `string` | `null` | no |
 | <a name="input_availability_zones"></a> [availability\_zones](#input\_availability\_zones) | OPTIONAL: Availability zones for deployment, e.g. `["1", "2", "3"]`. Omit for zoneless regions. Zone support is validated dynamically by the provider. | `list(string)` | `null` | no |

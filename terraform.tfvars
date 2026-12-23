@@ -10,6 +10,7 @@
 # vm_type                       - Azure VM size for cluster nodes. Only L-series storage-optimized VMs are supported (e.g. Standard_L8s_v4).
 # azure_subscription_id         - Azure subscription ID. The qumulo provider only falls back to the ARM_SUBSCRIPTION_ID environment variable, not the
 #                                  active Azure CLI context, so `az login` alone is not enough -- set this explicitly.
+# air_gapped                    - (OPTIONAL) Set to true when the subnet cannot reach Qumulo Nexus or MissionQ. The machine that runs Terraform still needs Nexus. See "Restricted networks" in the README.
 # allow_cidrs                   - (OPTIONAL) CIDR blocks allowed to access the cluster (the subnet's address prefixes are used by default). Production clusters should restrict to known client/management networks. ie: 10.0.1.0/24
 # availability_zones            - (OPTIONAL) Availability zones for deployment, e.g. ["1", "2", "3"]. Omit for zoneless regions.
 # azure_environment             - (OPTIONAL) Azure cloud environment for the qumulo provider. "public" or "usgovernment". Default = "public".
@@ -35,6 +36,7 @@ vm_type               = "Standard_L8s_v4"
 azure_subscription_id = "00000000-0000-0000-0000-000000000000"
 
 #------------OPTIONAL------------------
+air_gapped               = null
 allow_cidrs              = null
 availability_zones       = ["1", "2", "3"]
 azure_environment        = "public"

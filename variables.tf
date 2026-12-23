@@ -60,6 +60,12 @@ variable "admin_pwd_or_keyvault_secret_id" {
   }
 }
 
+variable "air_gapped" {
+  description = "OPTIONAL: Set true when the cluster's subnet cannot reach Qumulo Nexus or MissionQ. The cluster is then not registered with Nexus, so Threat Detection is unavailable. The machine that runs Terraform still needs to reach Nexus: the provider copies the Qumulo Core packages from there into a storage account named after deployment_unique_name, and the nodes install from it. Setting this back to false registers the cluster on the next apply. See \"Restricted networks\" in the README."
+  type        = bool
+  default     = null
+}
+
 variable "allow_cidrs" {
   description = "OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided."
   type        = list(string)
