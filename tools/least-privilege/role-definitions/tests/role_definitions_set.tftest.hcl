@@ -14,8 +14,13 @@ run "creates_every_role_with_known_ids" {
   command = plan
 
   assert {
-    condition     = length(azurerm_role_definition.this) == 7
-    error_message = "All seven roles must be created by default."
+    condition     = length(azurerm_role_definition.this) == 8
+    error_message = "All eight roles must be created by default."
+  }
+
+  assert {
+    condition     = azurerm_role_definition.this["operator"].name == "Qumulo CNQ Operator (shared)" && output.permissions["operator"].actions == tolist(["Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action"])
+    error_message = "The Operator role holds only the boot-diagnostics read."
   }
 
   assert {

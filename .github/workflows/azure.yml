@@ -1,7 +1,10 @@
 # .github/workflows/azure.yml
 # Starts the Azure test in Qumulo/cnq-wrapper-ci and reports it as the check "azure / test".
+# azure-topology.yml calls this file for the preset topology, so both use the same code.
 # Never add pull_request_target, workflow_run, issue_comment or any trigger outside the lint's allow-list (the step "lint").
 name: azure
+# Blank, so GitHub's usual title, but for a hand start that names a provider version: azure-watch.sh reads the title.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.provider_version && format('azure {0}', inputs.provider_version) || '' }}
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -14,6 +17,24 @@ on:
         required: false
         default: ""
         description: "X.Y.Z, or empty for the newest provider release"
+  workflow_call: # only from azure-topology.yml; the event stays the caller's
+    inputs:
+      preset:
+        type: string
+        required: true
+      provider_version:
+        type: string
+        required: true
+    secrets:
+      CI_DISPATCH_PRIVATE_KEY:
+        required: true
+    outputs:
+      code:
+        description: "the code of the result, pass or another; empty when there is none"
+        value: ${{ jobs.test.outputs.code }}
+      text:
+        description: "the text of the result, as the public log shows it"
+        value: ${{ jobs.test.outputs.text }}
 permissions: {}
 jobs:
   test:
@@ -27,8 +48,11 @@ jobs:
     permissions:
       contents: read
       actions: write # used only for the job's cancel of its own run, when the check must read cancelled
+    outputs: # of the step that ended the job
+      code: ${{ steps.wait.outputs.code || steps.lint.outputs.code || steps.start.outputs.code }}
+      text: ${{ steps.wait.outputs.text || steps.lint.outputs.text || steps.start.outputs.text }}
     steps:
-      - id: start # the event, the commit, the branch, the fork rule, the helper library
+      - id: start # the event, the commit, the branch, the fork rule, the helper library's first part
         shell: bash --noprofile --norc -euo pipefail {0}
         env:
           EVENT: ${{ github.event_name }}
@@ -40,6 +64,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           IN_PROVIDER_VERSION: ${{ inputs.provider_version }}
+          IN_PRESET: ${{ inputs.preset }}
         run: |
           dir="${RUNNER_TEMP:?}/azure-ci"
           mkdir -p "$dir"
@@ -48,11 +73,17 @@ jobs:
           # START: every deadline of this job is measured from it.
           date -u +%s >"$dir/start"
 
+          # Only a call from azure-topology.yml names a preset; every other start is basic.
+          preset=${IN_PRESET:-basic}
+          check='azure / test'
+          if [[ "$preset" == topology ]]; then check='azure / topology'; fi
+
           # stop <code> <text>: the end of a job that dispatches nothing.
           stop() {
             printf '[0 min] result %s: %s\n' "$1" "$2"
-            printf '::error title=azure / test::%s\n' "$2"
+            printf '::error title=%s::%s\n' "$check" "$2"
             printf '%s\n' "$2" >>"$GITHUB_STEP_SUMMARY"
+            printf 'code=%s\ntext=%s\n' "$1" "$2" >>"$GITHUB_OUTPUT"
             exit 1
           }
 
@@ -94,24 +125,35 @@ jobs:
             || ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]{0,19}$ || ! "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]{0,2}$ ]]; then
             stop refused 'not tested: inputs refused'
           fi
+          # Topology always runs with a named provider version, from a hand start.
+          case $preset in
+            basic) ;;
+            topology)
+              [[ "$EVENT" == workflow_dispatch && -n "$provider_version" ]] || stop refused 'not tested: inputs refused'
+              ;;
+            *) stop refused 'not tested: inputs refused' ;;
+          esac
           # A diff that cannot be taken runs the test.
           if [[ ! "$diff_from" =~ ^(pr|push):[0-9a-f]{40}$ ]]; then diff_from=none; fi
           printf '[0 min] event %s commit %s\n' "$EVENT" "$commit"
 
-          # 4. The helper library, and the tested commit for the step "release".
+          # 4. The tested commit for the step "release", the preset, and the helper library's first
+          # part. The step "library" adds the second and gives the file its name, lib.sh: no step
+          # sources half a library, and without lib.sh the step "release" does nothing.
           printf '%s\n' "$commit" >"$dir/commit"
-          cat >"$dir/lib.sh" <<'AZURE_CI_LIB'
-          # The helper library of the check "azure / test". The step "start" writes
-          # it; the steps "lint", "docs", "wait" and "release" source it. Nothing here
+          printf '%s\n' "$preset" >"$dir/preset"
+          cat >"$dir/lib.part" <<'AZURE_CI_LIB'
+          # The helper library of "azure / test" and "azure / topology". The steps "start" and
+          # "library" write it; the steps "lint", "docs", "wait" and "release" source it. Nothing here
           # prints the body of an API answer, a token, or the key: the log holds only
           # the lines listed under "log" below and HTTP status codes.
           set +x
           umask 077
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # Constants. This job cannot read the private repository, so each value is
           # written out here under the name the CI's constant table gives it.
-          # ---------------------------------------------------------------------------
+          # --------------------
           readonly PUBLIC_JOB_TIMEOUT=355        # PUBLIC_JOB_TIMEOUT, minutes: the job's timeout-minutes
           readonly PUBLIC_END_MARGIN=3           # PUBLIC_END_MARGIN, minutes: the job stops itself this long before its timeout
           readonly REDISPATCH_STOP=310           # REDISPATCH_STOP, minutes: no dispatch with this much or less of the job left
@@ -132,6 +174,7 @@ jobs:
           readonly ROLES_JOB_TIMEOUT=10          # ROLES_JOB_TIMEOUT, minutes: the private roles job's timeout
           readonly LAUNCH_JOB_TIMEOUT=20         # LAUNCH_JOB_TIMEOUT, minutes: the private launch job's timeout
           readonly TEST_JOB_TIMEOUT_BASIC=255    # TEST_JOB_TIMEOUT_BASIC, minutes: the private test job's timeout
+          readonly TEST_JOB_TIMEOUT_TOPOLOGY=215 # TEST_JOB_TIMEOUT_TOPOLOGY, minutes: the same with the preset topology
 
           # Seconds between the tries of one call and of one dispatch: "tries 60
           # seconds apart".
@@ -142,9 +185,9 @@ jobs:
           readonly RUN_ID='^[1-9][0-9]{0,19}$'
           readonly TOKEN_SHAPE='^[A-Za-z0-9._-]{1,4096}$'
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # The job's own files, its start, and its two credentials
-          # ---------------------------------------------------------------------------
+          # --------------------
           AZ_DIR="${RUNNER_TEMP:?}/azure-ci"
           RESPONSE="$AZ_DIR/response"            # the body of the last answer; its headers in "$RESPONSE.headers"
           TOKEN_FILE="$AZ_DIR/token"
@@ -174,6 +217,17 @@ jobs:
 
           # The tested commit: "wait" is given it; "release" reads what "start" kept.
           if [[ -z "${COMMIT-}" && -f "$AZ_DIR/commit" ]]; then COMMIT=$(<"$AZ_DIR/commit"); fi
+
+          # The preset the step "start" accepted, and what goes with it: the name in
+          # the annotations and the private test job's timeout.
+          PRESET=basic
+          CHECK='azure / test'
+          TEST_JOB_TIMEOUT=$TEST_JOB_TIMEOUT_BASIC
+          if [[ -f "$AZ_DIR/preset" && "$(<"$AZ_DIR/preset")" == topology ]]; then
+            PRESET=topology
+            CHECK='azure / topology'
+            TEST_JOB_TIMEOUT=$TEST_JOB_TIMEOUT_TOPOLOGY
+          fi
 
           # The installation token in hand and the time it was minted. The token
           # file holds the same two, for the step "release".
@@ -210,9 +264,9 @@ jobs:
           DECISION='' OUTCOME='' OUTCOME_VALUE='' REPORT_KIND=''
           ASKED_TO_CANCEL=' '
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # The log and the check's text
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # log <line>: one line of the public log, after the minutes since the job
           # started. The lines are: "event", "lint", "docs-only", "dispatch",
@@ -259,8 +313,9 @@ jobs:
           }
 
           # report <code> [<value>] [<private run number>]: writes the check's text as
-          # an annotation and as the first line of the job summary. With a private
-          # run's number the text ends with it. Sets REPORT_KIND to notice (success),
+          # an annotation and as the first line of the job summary, and the code and
+          # the text as the step's outputs. With a private run's number the text ends
+          # with it. Sets REPORT_KIND to notice (success),
           # warning (cancelled), or error (failure).
           report() {
             local code=$1 value=${2-} number=${3-} text kind
@@ -277,16 +332,19 @@ jobs:
               *) kind=error ;;
             esac
             log "result $code: $text"
-            printf '::%s title=azure / test::%s\n' "$kind" "$text"
+            printf '::%s title=%s::%s\n' "$kind" "$CHECK" "$text"
             if [[ -n "${GITHUB_STEP_SUMMARY-}" ]]; then
               printf '%s\n' "$text" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            if [[ -n "${GITHUB_OUTPUT-}" ]]; then
+              printf 'code=%s\ntext=%s\n' "$code" "$text" >>"$GITHUB_OUTPUT"
             fi
             REPORT_KIND=$kind
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # One call, and the rate-limit rule
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # header_value <headers file> <name>: the value of that header in the last
           # answer the file holds. Return 1 when it has none.
@@ -421,9 +479,9 @@ jobs:
             if [[ ! "$HTTP_CODE" =~ ^[0-9]{3}$ ]]; then HTTP_CODE=000; fi
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # The dispatch App's token
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           b64url() {
             base64 -w 0 | tr '+/' '-_' | tr -d '='
@@ -575,9 +633,9 @@ jobs:
             done
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # The state file, and time
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # state_write <seq> <private run id or empty> <dispatching> <final>
           # What "release" reads: written to a temporary file, then renamed.
@@ -605,9 +663,9 @@ jobs:
             date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # Dispatch: payload, lookup by name, retries
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # next_page: prints the path of the "next" page the last answer's Link
           # header names. Return 1 when it names none on this API.
@@ -697,10 +755,10 @@ jobs:
             # other event of this workflow.
             version=${PROVIDER_VERSION-}
             jq -cj -n --arg commit "$COMMIT" --arg branch "$BRANCH" --arg event "$EVENT" \
-              --arg version "$version" --arg run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$1" \
+              --arg version "$version" --arg run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$1" --arg preset "$PRESET" \
               --argjson details "$WITH_DETAILS" '
               {ref: "main",
-               inputs: {commit: $commit, branch: $branch, event: $event, preset: "basic",
+               inputs: {commit: $commit, branch: $branch, event: $event, preset: $preset,
                         provider_version: $version, public_run: $run}}
               + (if $details then {return_run_details: true} else {} end)' >"$AZ_DIR/payload.json"
           }
@@ -814,9 +872,26 @@ jobs:
             return 1
           }
 
-          # ---------------------------------------------------------------------------
+          AZURE_CI_LIB
+
+          {
+            printf 'go=yes\n'
+            printf 'commit=%s\n' "$commit"
+            printf 'branch=%s\n' "$branch"
+            printf 'diff_from=%s\n' "$diff_from"
+            printf 'provider_version=%s\n' "$provider_version"
+          } >>"$GITHUB_OUTPUT"
+      - id: library # the helper library's second part; only now does lib.sh exist
+        if: ${{ steps.start.outputs.go == 'yes' }}
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          # The library is in two steps because actionlint hangs on a script over 64 KiB.
+          dir="${RUNNER_TEMP:?}/azure-ci"
+          umask 077
+          cat >>"$dir/lib.part" <<'AZURE_CI_LIB'
+          # --------------------
           # Reading the private run
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # read_run <run id>: sets RUN_STATUS, RUN_CONCLUSION, RUN_NUMBER, and
           # RUN_CREATED. Return: 0 read; 1 the run is gone (404); 2 unreadable, with
@@ -964,9 +1039,9 @@ jobs:
             done
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # Artifacts: the verdicts, and an approval run's "applied"
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # fetch_artifact <run id> <artifact name> <file in it>
           # The newest artifact of that name that has not expired: refused over
@@ -1038,10 +1113,11 @@ jobs:
               def run_id: type == "string" and test("\\A[1-9][0-9]{0,19}\\z");
               # A step value of the lifecycle test, with "=" and "," turned into "-".
               def step_value:
-                test("\\A(replace|rotate-ssh-key|float-reattach|vm-type-Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type-Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold-[0-9]{1,2}|nodes-[0-9]{1,2}|zones-[1-3](-[1-3]){0,2}|nodes-[0-9]{1,2}-zones-[1-3](-[1-3]){0,2})\\z");
+                test("\\A(replace|rotate-ssh-key|node-tags|float-reattach|vm-type-Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type-Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold-[0-9]{1,2}|nodes-[0-9]{1,2}|zones-[1-3](-[1-3]){0,2}|nodes-[0-9]{1,2}-zones-[1-3](-[1-3]){0,2})\\z");
               def lifecycle_label:
+                IN("network-access", "node-tags-check") or
                 IN("login", "checkout", "lock", "init", "plan", "apply", "floats", "replan", "tag-edit", "rotation",
-                   "resize", "search-vm", "hold", "float-reattach", "destroy", "leftovers", "lifecycle") or step_value;
+                   "resize", "search-vm", "apply-watch", "boot-logs", "provisioner-log", "hold", "float-reattach", "destroy", "leftovers", "lifecycle") or step_value;
               def job_label:
                 IN("prepare", "clone", "source-check", "preset", "rights-wait", "tripwire", "verdict");
               def launch_step:
@@ -1153,9 +1229,9 @@ jobs:
             return 0
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # Following the private run: the decision table and the watchdog
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # final <code> [<value>]
           final() {
@@ -1174,7 +1250,7 @@ jobs:
             [[ "${J_STARTED[test]}" != 1 ]] || return 1
             [[ "$RUN_CONCLUSION" == cancelled || "$ANY_CANCELLED" == 1 ]] || return 1
             if at_timeout roles "$ROLES_JOB_TIMEOUT" || at_timeout launch "$LAUNCH_JOB_TIMEOUT" \
-              || at_timeout test "$TEST_JOB_TIMEOUT_BASIC"; then
+              || at_timeout test "$TEST_JOB_TIMEOUT"; then
               return 1
             fi
             if completed_after_start launch; then
@@ -1457,9 +1533,9 @@ jobs:
             done
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # Waiting, and dispatching again
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # settle_wait <hash> <settle time>: waits until the settle time plus
           # SETTLE_SLACK, or REDISPATCH_INTERVAL from now when the settle time is
@@ -1571,9 +1647,9 @@ jobs:
             done
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # The end of the step "wait"
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # self_cancel: a check that ends cancelled: the job cancels its own run
           # with the job's token and waits FORCE_CANCEL_DELAY for the cancel to
@@ -1628,6 +1704,9 @@ jobs:
               || ! "${GITHUB_RUN_ID-}" =~ $RUN_ID || ! "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]{0,2}$ ]]; then
               conclude refused
             fi
+            if [[ "$PRESET" == topology && ("$EVENT" != workflow_dispatch || -z "${PROVIDER_VERSION-}") ]]; then
+              conclude refused
+            fi
             while :; do
               t=$(date -u +%s)
               if ((SEQ >= 9999)) || ! dispatch_allowed_at "$t"; then
@@ -1676,9 +1755,9 @@ jobs:
             done
           }
 
-          # ---------------------------------------------------------------------------
+          # --------------------
           # The step "release"
-          # ---------------------------------------------------------------------------
+          # --------------------
 
           # release_cancel <run id>
           release_cancel() {
@@ -1737,15 +1816,8 @@ jobs:
             return 0
           }
           AZURE_CI_LIB
-          chmod 0600 "$dir/lib.sh"
-
-          {
-            printf 'go=yes\n'
-            printf 'commit=%s\n' "$commit"
-            printf 'branch=%s\n' "$branch"
-            printf 'diff_from=%s\n' "$diff_from"
-            printf 'provider_version=%s\n' "$provider_version"
-          } >>"$GITHUB_OUTPUT"
+          chmod 0600 "$dir/lib.part"
+          mv "$dir/lib.part" "$dir/lib.sh"
       - if: ${{ steps.start.outputs.go == 'yes' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

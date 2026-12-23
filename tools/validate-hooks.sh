@@ -67,10 +67,11 @@ for i in "${!files[@]}"; do
   bash -n "$f" || { echo "FAIL: $n does not parse alone" >&2; fail=1; }
 done
 
-# Function names defined by more than one file collide when merged.
+# Function names defined by more than one file collide when merged. A hook may define no
+# function at all: grep then finds nothing, which must not end the script (set -e, pipefail).
 dupes=$(for f in "${files[@]}"; do
-  grep -oE '^\s*[A-Za-z_][A-Za-z0-9_]*\(\)' "$f" | tr -d ' ()' | sort -u | sed "s|^|$(basename "$f") |"
-done | awk '{print $2}' | sort | uniq -d)
+  { grep -oE '^\s*[A-Za-z_][A-Za-z0-9_]*\(\)' "$f" || true; } | tr -d ' ()' | sort -u
+done | sort | uniq -d | paste -sd " " -)
 if [ -n "$dupes" ]; then
   echo "FAIL: function name(s) defined by more than one hook: $dupes" >&2
   fail=1

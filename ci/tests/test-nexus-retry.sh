@@ -19,6 +19,9 @@ mkdir -p "$fakebin"
 cat >"$fakebin/az" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
+  "vm list "*) printf 'lpm3f-1-node-1\tid-1\n' ;;
+  "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
+  "monitor log-analytics workspace list "*) echo 11111111-2222-3333-4444-555555555555 ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 exit 0
@@ -34,6 +37,7 @@ EOF
 cat >"$fakebin/terraform" <<'EOF'
 #!/usr/bin/env bash
 echo "$1" >>"$CASE/terraform"
+echo "terraform_data.hook_watch[0] (local-exec): node VMs: 1 created"
 [ "$1" = plan ] || exit 0
 file="$CASE/plan.$(grep -c -x plan "$CASE/terraform")"
 [ -f "$file" ] || exit 0
