@@ -161,6 +161,8 @@ for t in terraform jq; do command -v "$t" >/dev/null || die "$t is not installed
 if command -v sha256sum >/dev/null; then sha256() { sha256sum "$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null; then sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 else die "neither sha256sum nor shasum is installed"; fi
+# The manifests hold the sums of LF files. Git for Windows checks text files out with CRLF.
+sha256_lf() { local t; t=$(mktemp "$tmp/lf.XXXXXX"); tr -d '\r' <"$1" >"$t"; sha256 "$t"; rm -f "$t"; }
 # a.b.c.d >= x.y.z, numerically (no sort -V on every platform)
 ver_ge() { awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y, "."); k = n > m ? n : m
   for (i = 1; i <= k; i++) { if ((x[i] + 0) > (y[i] + 0)) exit 0; if ((x[i] + 0) < (y[i] + 0)) exit 1 } exit 0 }'; }
@@ -363,7 +365,7 @@ write_tfvars() {
 # identify <dir> <prefix>: the release whose manifest matches <dir>/variables.tf, or "unknown".
 identify() {
   local dir=$1 prefix=$2 sum m
-  sum=$(sha256 "$dir/variables.tf")
+  sum=$(sha256_lf "$dir/variables.tf")
   for m in "$releases"/*.sha256; do
     if grep -q -x -F "$sum  ${prefix}variables.tf" "$m"; then basename "$m" .sha256; return; fi
   done
@@ -630,7 +632,7 @@ upgrade_root() {
       # The root pass leaves tools/least-privilege to its own pass.
       [ -z "$prefix" ] && case "$f" in tools/least-privilege/*) continue ;; esac
       [ -f "$odir/$f" ] || continue
-      [ "$(sha256 "$odir/$f")" = "$sum" ] || warn "$label: you edited the release file $f; the new release's version is used. Compare them."
+      [ "$(sha256 "$odir/$f")" = "$sum" ] || [ "$(sha256_lf "$odir/$f")" = "$sum" ] || warn "$label: you edited the release file $f; the new release's version is used. Compare them."
     done <"$releases/$rel.sha256"
     while IFS= read -r f; do
       f=${f#"$odir/"}
@@ -1425,7 +1427,7 @@ else
     for f in "$lp_old"/*.auto.tfvars "$lp_old"/*.auto.tfvars.json; do [ -f "$f" ] && used=1; done
     # A terraform.tfvars that is any release's untouched example (the new one's included) means unused.
     if [ "$used" = 0 ] && [ -f "$lp_old/terraform.tfvars" ] && ! cmp -s "$lp_old/terraform.tfvars" "$lp_new/terraform.tfvars"; then
-      lpsum=$(sha256 "$lp_old/terraform.tfvars")
+      lpsum=$(sha256_lf "$lp_old/terraform.tfvars")
       grep -q -x -F "$lpsum  tools/least-privilege/terraform.tfvars" "$releases"/*.sha256 || used=1
     fi
     if [ "$used" = 1 ]; then

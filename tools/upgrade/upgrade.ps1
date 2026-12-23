@@ -231,6 +231,13 @@ function Move-Aside([string]$Src, [string]$Dst) {
 }
 function Write-Utf8([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $Utf8NoBom) }
 function Get-Sha256([string]$P) { return (Get-FileHash -LiteralPath $P -Algorithm SHA256).Hash.ToLowerInvariant() }
+# The manifests hold the sums of LF files. Git for Windows checks text files out with CRLF.
+function Get-Sha256Lf([string]$P) {
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $bytes = $latin1.GetBytes($latin1.GetString([IO.File]::ReadAllBytes($P)).Replace("`r", ''))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
 function Test-SameFile([string]$A, [string]$B) {
     if (-not ([IO.File]::Exists($A) -and [IO.File]::Exists($B))) { return $false }
     if ([IO.FileInfo]::new($A).Length -ne [IO.FileInfo]::new($B).Length) { return $false }
@@ -858,7 +865,7 @@ function Test-ManifestPath([string]$Manifest, [string]$P) {
 }
 # Get-Release <dir> <prefix>: the release whose manifest matches <dir>/variables.tf, or "unknown".
 function Get-Release([string]$Dir, [string]$Prefix) {
-    $sum = Get-Sha256 (PathJoin $Dir 'variables.tf')
+    $sum = Get-Sha256Lf (PathJoin $Dir 'variables.tf')
     foreach ($m in @(Get-Manifests)) {
         if (Test-ManifestLine $m "$sum  ${Prefix}variables.tf") {
             return [IO.Path]::GetFileNameWithoutExtension($m)
@@ -1221,7 +1228,7 @@ function Invoke-UpgradeRoot([string]$ODir, [string]$NDir, [string]$Label, [strin
             if ($Prefix -ceq '' -and $f.StartsWith('tools/least-privilege/', [StringComparison]::Ordinal)) { continue }
             $of = PathJoin $ODir $f
             if (-not [IO.File]::Exists($of)) { continue }
-            if ((Get-Sha256 $of) -cne $sum) { warn "${Label}: you edited the release file $f; the new release's version is used. Compare them." }
+            if ((Get-Sha256 $of) -cne $sum -and (Get-Sha256Lf $of) -cne $sum) { warn "${Label}: you edited the release file $f; the new release's version is used. Compare them." }
         }
         foreach ($of in @(Get-SortedFiles $ODir)) {
             $f = [IO.Path]::GetFileName($of)
@@ -2793,7 +2800,7 @@ try {
             # A terraform.tfvars that is any release's untouched example (the new one's included) means unused.
             $lpTv = PathJoin $lpOld 'terraform.tfvars'
             if (-not $used -and [IO.File]::Exists($lpTv) -and -not (Test-SameFile $lpTv (PathJoin $lpNew 'terraform.tfvars'))) {
-                $lpLine = "$(Get-Sha256 $lpTv)  tools/least-privilege/terraform.tfvars"
+                $lpLine = "$(Get-Sha256Lf $lpTv)  tools/least-privilege/terraform.tfvars"
                 $known = $false
                 foreach ($m in @(Get-Manifests)) { if (Test-ManifestLine $m $lpLine) { $known = $true; break } }
                 if (-not $known) { $used = $true }

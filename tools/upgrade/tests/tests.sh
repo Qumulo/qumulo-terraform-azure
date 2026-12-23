@@ -13,6 +13,11 @@ cmp -s old/backend.tf n1/backend.tf && [ -f n1/backend.tf.release ] && ok "backe
 [ -f n1/terraform.tfstate ] && [ -f n1/keys/id.pub ] && [ -f n1/hooks/my-pre.sh ] && ok "state + referenced files copied" || bad "copies"
 grep -q 'edited the release file outputs.tf' o1 && grep -q 'my_extra.tf is not part' o1 && ok "edited/added files reported" || bad "reports"
 
+# Git for Windows checks the release out with CRLF line endings.
+rm -rf oldcr; cp -r old oldcr; for f in oldcr/*.tf; do tr -d '\r' <"$f" | sed 's/$/\r/' >"$f.new" && mv "$f.new" "$f"; done
+fresh_new ncr; U ncr --from oldcr >ocr 2>&1
+grep -q 'old release: v1.4.3' ocr && grep -q 'edited the release file outputs.tf' ocr && [ "$(grep -c 'edited the release file' ocr)" = "$(grep -c 'edited the release file' o1)" ] && ok "CRLF checkout: release known, only real edits reported" || bad "CRLF checkout"
+
 fresh_new n2; U n2 --from n1 >o2 2>&1; rc=$?
 [ $rc = 0 ] && diff <(grep -v '^#' n1/terraform.tfvars) <(grep -v '^#' n2/terraform.tfvars) >/dev/null && ok "round trip identical" || bad "round trip rc=$rc"
 
