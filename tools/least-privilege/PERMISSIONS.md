@@ -22,6 +22,7 @@ exactly these grants -- create, scale, node replacement, and destroy.
 | Custom role `Qumulo CNQ Deployer Network` | virtual network | deployer principal |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | Custom role `Qumulo CNQ Subnet Join` | virtual network | node identity |
+| Custom role `Qumulo CNQ Operator` | deployment resource group | operators (step 8) |
 | Built-in role assignments | see step 7 | node + provisioner identities, operators |
 
 The deployer principal is whatever runs `terraform` -- a user, a service
@@ -33,7 +34,8 @@ default; in the Portal, decide up front which principal deploys.)
 by every deployment, instead of once per deployment: see "Sharing one set of
 roles across deployments" in the [README](README.md). In the Portal, that means
 creating each custom role once, with the subscription as its assignable scope,
-and skipping steps 3-6 for later deployments.
+and skipping steps 3-6 (and the custom role in step 8) for later
+deployments.
 
 ## Before you start
 
@@ -116,6 +118,8 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Compute/proximityPlacementGroups/read",
           "Microsoft.Compute/proximityPlacementGroups/delete",
           "Microsoft.Compute/diskEncryptionSets/read",
+          "Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action",
+          "Microsoft.Resources/subscriptions/resourceGroups/resources/read",
           "Microsoft.Network/networkInterfaces/read",
           "Microsoft.Network/networkInterfaces/write",
           "Microsoft.Network/networkInterfaces/delete",
@@ -170,6 +174,8 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.OperationalInsights/workspaces/tables/read",
           "Microsoft.OperationalInsights/workspaces/tables/write",
           "Microsoft.OperationalInsights/workspaces/sharedKeys/action",
+          "Microsoft.OperationalInsights/workspaces/query/read",
+          "Microsoft.OperationalInsights/workspaces/query/*/read",
           "Microsoft.Insights/DataCollectionEndpoints/Read",
           "Microsoft.Insights/DataCollectionEndpoints/Write",
           "Microsoft.Insights/DataCollectionEndpoints/Delete",
@@ -222,6 +228,15 @@ Why each block:
   cluster. Without read, Azure answers 403 before it answers "not found", and
   the provider logs a warning that a placement group "was left in place" even
   though none ever existed. Delete is used only when the group exists.
+- **Boot-diagnostics read.** The wrapper's apply-side hook watch
+  (`tools/hooks/apply-hook-watch.sh` / `.ps1`) runs as the deployer and reads
+  each deployment VM's boot-diagnostics serial log to show hook progress
+  during `terraform apply`. That read is
+  `virtualMachines/retrieveBootDiagnosticsData/action`; without it every read
+  is refused (`AuthorizationFailed`) and the watch streams no hook lines. It
+  also lists the deployment resource group each poll
+  (`subscriptions/resourceGroups/resources/read`) to tell a growing create
+  from a rollback. The deployment still succeeds.
 - **NICs, NSGs, ASGs, public IPs, and their join actions.** The provider
   creates these directly. In Azure, creating a resource that *references*
   another requires a join action on the referenced resource: a NIC that sits
@@ -260,7 +275,12 @@ Why each block:
   `workspaces/sharedKeys/action` looks out of place but is required: Azure
   validates it when a data collection rule is created against the workspace,
   and without it the provider silently skips log streaming and the deployment
-  produces no provisioner log.
+  produces no provisioner log. `workspaces/query/read` and
+  `workspaces/query/*/read` are read-only: they let
+  `tools/get-provisioner-log.sh` / `.ps1`, run as the deployer (for example
+  on the runner), query the provisioner log table `QumuloProvisioner_CL`.
+  Without them that query is refused (`Forbidden`); operators can still read
+  the log with their own grants (step 8).
 - **Data actions (Key Vault data plane).** The provider creates the vault with
   RBAC authorization and immediately uses the data plane as the terraform
   principal: it stores the cluster admin password and per-storage-account SAS
@@ -568,13 +588,46 @@ AND
 
 The deployer principal is deliberately narrow, so the people running a deploy
 cannot watch it with their own accounts unless you grant them read access.
-For each operator, assign at the deployment resource group:
 
-| Role (built-in) | What it gives the operator |
+First create one more custom role. Portal: the deployment resource group →
+**IAM → Add custom role → JSON tab**.
+
+```json
+{
+  "properties": {
+    "roleName": "Qumulo CNQ Operator (<resource-group>)",
+    "description": "Read CNQ deployment VMs' boot-diagnostics serial logs, which the built-in Reader role does not include.",
+    "assignableScopes": [
+      "/subscriptions/<subscription-id>/resourceGroups/<resource-group>"
+    ],
+    "permissions": [
+      {
+        "actions": [
+          "Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action"
+        ],
+        "notActions": [],
+        "dataActions": [],
+        "notDataActions": []
+      }
+    ]
+  }
+}
+```
+
+Why: `tools/hooks/watch-hooks.sh` / `.ps1` follow hook progress by reading
+each deployment VM's boot-diagnostics serial log, and that read is a POST
+action that Reader's `*/read` does not cover. Without it every read is refused
+(`AuthorizationFailed`) and the watch shows no hook lines. The role holds
+nothing else.
+
+Then, for each operator, assign at the deployment resource group:
+
+| Role | What it gives the operator |
 |---|---|
-| Reader | see the deployment's resources |
-| App Configuration Data Reader | the provisioner's status keys, e.g. `az appconfig kv show --endpoint https://<deployment>-deployment.azconfig.io --auth-mode login --key last-run-status` |
-| Log Analytics Reader | the provisioner log, via `tools/get-provisioner-log.sh` |
+| Reader (built-in) | see the deployment's resources |
+| App Configuration Data Reader (built-in) | the provisioner's status keys, e.g. `az appconfig kv show --endpoint https://<deployment>-deployment.azconfig.io --auth-mode login --key last-run-status` |
+| Log Analytics Reader (built-in) | the provisioner log, via `tools/get-provisioner-log.sh` |
+| Qumulo CNQ Operator (custom, above) | the VMs' boot-diagnostics serial logs, via `tools/hooks/watch-hooks.sh` |
 
 Deploy as the locked-down principal; watch and troubleshoot as yourself.
 

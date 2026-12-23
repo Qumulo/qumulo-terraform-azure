@@ -35,10 +35,10 @@ variable "include_soft_delete_purge" {
 variable "roles" {
   description = "OPTIONAL: Which roles to create. Defaults to all of them."
   type        = set(string)
-  default     = ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key"]
+  default     = ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key", "operator"]
 
   validation {
-    condition     = length(setsubtract(var.roles, ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key"])) == 0
-    error_message = "roles may contain only: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation, deployer_encryption, deployer_encryption_key."
+    condition     = length(setsubtract(var.roles, ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key", "operator"])) == 0
+    error_message = "roles may contain only: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation, deployer_encryption, deployer_encryption_key, operator."
   }
 }

@@ -23,6 +23,7 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Deployer Encryption Key` (optional) | vault of the encryption key | deployer principal |
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
+| Custom role `Qumulo CNQ Operator` (when there are operators) | deployment resource group | operators |
 | User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
 | User-assigned identity `<rg>-provisioner` + grants | resource group | provisioner VM |
 | User-assigned identity `<rg>-deployer` (optional) | resource group | terraform runner VM |
@@ -52,6 +53,7 @@ it is never a tfvars value.
 | `Qumulo CNQ Deployer Encryption Key` (only with `key_vault_key_id`) | vault of the encryption key | deployer | -- |
 | `Qumulo CNQ Cluster Node` | deployment resource group | node identity `<rg>-node` | `cluster_node_identity_id` |
 | `Qumulo CNQ Subnet Join` | cluster virtual network | node identity `<rg>-node` | `cluster_node_identity_id` |
+| `Qumulo CNQ Operator` (when there are operators) | deployment resource group | each operator | -- (people, not tfvars) |
 
 The `Deployer` roles (the optional ones only when their setting is used)
 belong together on the one principal that runs `terraform`. None of
@@ -93,8 +95,8 @@ cluster VMs never need the deployer identity.
 
 Humans watching a deploy (`operator_principal_ids`, and the person who ran this
 module) get read-only access at the deployment resource group: Reader, App
-Configuration Data Reader and Log Analytics Reader. They are not attached to any
-VM.
+Configuration Data Reader, Log Analytics Reader and the `Qumulo CNQ Operator`
+custom role (boot-diagnostics serial logs). They are not attached to any VM.
 
 ## Usage
 
@@ -168,6 +170,7 @@ role_definitions = {
   subnet_join           = "<id>"
   cluster_node          = "<id>"
   deployer_storage      = "<id>"   # when persistent_storage_resource_group is set
+  operator              = "<id>"   # when there are operators (the default)
   # deployer_capacity_reservation when capacity_reservation_group_id is set;
   # deployer_encryption and deployer_encryption_key when key_vault_key_id is set
 }
@@ -219,8 +222,10 @@ operator gets, at the deployment resource group: Reader (see the resources),
 App Configuration Data Reader (the provisioner's status keys, e.g.
 `az appconfig kv show --endpoint
 https://<deployment>-deployment.azconfig.io --auth-mode login --key
-last-run-status`), and Log Analytics Reader (the provisioner log via
-`tools/get-provisioner-log.sh`). Deploy as the locked-down principal; watch
+last-run-status`), Log Analytics Reader (the provisioner log via
+`tools/get-provisioner-log.sh`), and the `Qumulo CNQ Operator` custom role
+(the VMs' boot-diagnostics serial logs, which `tools/hooks/watch-hooks.sh`
+reads and Reader does not cover). Deploy as the locked-down principal; watch
 and troubleshoot as yourself. The App Configuration grant matters even for
 administrators: the status keys are a data-plane read, which no management
 role -- Owner included -- carries.
