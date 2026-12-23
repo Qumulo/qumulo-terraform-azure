@@ -381,6 +381,18 @@ variable "key_vault_id" {
   nullable    = true
 }
 
+variable "key_vault_key_id" {
+  description = "OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave it null or set the legacy key without its version. Separate from key_vault_id, the vault that holds the cluster's secrets. See the README."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.key_vault_key_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/keys/[^/]+$", var.key_vault_key_id))
+    error_message = "key_vault_key_id must be a Key Vault key resource ID without a key version: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.KeyVault/vaults/<vault>/keys/<key>."
+  }
+}
+
 variable "keyvault_private_dns_zone_id" {
   description = "OPTIONAL: Full resource ID of the privatelink.vaultcore.azure.net (public cloud) or privatelink.vaultcore.usgovcloudapi.net (US Government) private DNS zone. When set, the wrapper creates an A record for the Key Vault private endpoint in this zone after the cluster deploys. Requires create_keyvault_private_endpoint. Must share a subscription with blob_private_dns_zone_id. Leave null when an external DNS system consumes the private_endpoints output instead."
   type        = string

@@ -172,11 +172,12 @@ locals {
   create_role_definitions = var.role_definitions == null
   role_permissions        = module.permissions.roles
 
-  #The roles this deployment assigns. Storage and capacity reservation only when used.
+  #The roles this deployment assigns. Storage, capacity reservation, and encryption only when used.
   required_role_keys = concat(
     ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
     var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
     var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+    var.key_vault_key_id == null ? [] : ["deployer_encryption", "deployer_encryption_key"],
   )
 
   #Supplied definitions may be given as a GUID or any role-definition resource ID; assignments use
@@ -193,6 +194,8 @@ locals {
     cluster_node                  = azurerm_role_definition.cluster_node[0].role_definition_resource_id
     deployer_storage              = try(azurerm_role_definition.deployer_storage[0].role_definition_resource_id, null)
     deployer_capacity_reservation = try(azurerm_role_definition.deployer_capacity_reservation[0].role_definition_resource_id, null)
+    deployer_encryption           = try(azurerm_role_definition.deployer_encryption[0].role_definition_resource_id, null)
+    deployer_encryption_key       = try(azurerm_role_definition.deployer_encryption_key[0].role_definition_resource_id, null)
     } : {
     for k in keys(module.permissions.roles) : k => (
       contains(keys(local.supplied_role_guids), k)
@@ -573,6 +576,116 @@ resource "azurerm_role_assignment" "deployer_capacity_reservation" {
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+#=======================================================================================
+# Customer-managed encryption key (key_vault_key_id)
+#=======================================================================================
+
+#The provider creates a disk encryption set in the deployment resource group and a storage identity
+#beside the storage accounts, then gives both access to the key with role assignments on its vault.
+locals {
+  #Rebuilt in Azure's own letter case: correcting the case of key_vault_key_id must not replace the
+  #role definition and its assignment.
+  encryption_key_parts   = var.key_vault_key_id == null ? null : regex("(?i)^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\\.KeyVault/vaults/([^/]+)/keys/[^/]+$", var.key_vault_key_id)
+  encryption_vault_rg_id = var.key_vault_key_id == null ? null : "/subscriptions/${lower(local.encryption_key_parts[0])}/resourceGroups/${local.encryption_key_parts[1]}"
+  encryption_vault_id    = var.key_vault_key_id == null ? null : "${local.encryption_vault_rg_id}/providers/Microsoft.KeyVault/vaults/${local.encryption_key_parts[2]}"
+
+  key_vault_crypto_service_encryption_user_role_id = "e147488a-f6f5-4113-8e2d-b22465e65bf6"
+  reader_role_id                                   = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
+
+  #The identities get their object IDs during the wrapper's apply, so the condition can only name the
+  #roles and the principal type.
+  encryption_key_role_assignment_condition = <<-EOT
+    (
+     (
+      !(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})
+     )
+     OR
+     (
+      @Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.key_vault_crypto_service_encryption_user_role_id}, ${local.reader_role_id}}
+      AND
+      @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
+     )
+    )
+    AND
+    (
+     (
+      !(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})
+     )
+     OR
+     (
+      @Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.key_vault_crypto_service_encryption_user_role_id}, ${local.reader_role_id}}
+      AND
+      @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
+     )
+    )
+  EOT
+}
+
+resource "azurerm_role_definition" "deployer_encryption" {
+  count = local.create_role_definitions && var.key_vault_key_id != null ? 1 : 0
+
+  name        = "${local.role_permissions.deployer_encryption.name} (${local.suffix})"
+  scope       = local.resource_group_id
+  description = local.role_permissions.deployer_encryption.description
+
+  assignable_scopes = [local.resource_group_id]
+
+  permissions {
+    actions      = local.role_permissions.deployer_encryption.actions
+    data_actions = local.role_permissions.deployer_encryption.data_actions
+  }
+}
+
+#Defined on the vault's resource group and assigned on the vault; see deployer_capacity_reservation.
+resource "azurerm_role_definition" "deployer_encryption_key" {
+  count = local.create_role_definitions && var.key_vault_key_id != null ? 1 : 0
+
+  name        = "${local.role_permissions.deployer_encryption_key.name} (${local.suffix})"
+  scope       = local.encryption_vault_rg_id
+  description = local.role_permissions.deployer_encryption_key.description
+
+  assignable_scopes = [local.encryption_vault_rg_id]
+
+  permissions {
+    actions      = local.role_permissions.deployer_encryption_key.actions
+    data_actions = local.role_permissions.deployer_encryption_key.data_actions
+  }
+}
+
+resource "azurerm_role_assignment" "deployer_encryption" {
+  count = var.key_vault_key_id == null ? 0 : 1
+
+  scope                            = local.resource_group_id
+  role_definition_id               = local.role_definition_ids.deployer_encryption
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "azurerm_role_assignment" "deployer_encryption_key" {
+  count = var.key_vault_key_id == null ? 0 : 1
+
+  scope                            = local.encryption_vault_id
+  role_definition_id               = local.role_definition_ids.deployer_encryption_key
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Not subject to constrain_deployer_role_assignments: no feature needs other assignments on this vault.
+  condition         = local.encryption_key_role_assignment_condition
+  condition_version = "2.0"
 
   #Create the replacement first; see deployer_resource_group.
   lifecycle {

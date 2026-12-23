@@ -162,6 +162,17 @@ variable "key_vault_id" {
   default     = null
 }
 
+variable "key_vault_key_id" {
+  description = "OPTIONAL: The wrapper's key_vault_key_id, the key that encrypts the cluster's disks and storage accounts. When set, the deployer gets the rights to manage the cluster's disk encryption set and storage identity, and to give those two access to the key on its vault. Set it for a cluster adopted with its own key too, even when the wrapper leaves it null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.key_vault_key_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/keys/[^/]+$", var.key_vault_key_id))
+    error_message = "key_vault_key_id must be a Key Vault key resource ID without a key version: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.KeyVault/vaults/<vault>/keys/<key>."
+  }
+}
+
 variable "ssh_public_key_id" {
   description = "OPTIONAL: Resource ID of the Azure SSH key the wrapper's ssh_public_key_id will name. The deployer gets Reader on it, so the wrapper's plan can read the public key wherever the key lives."
   type        = string
@@ -227,13 +238,13 @@ variable "include_soft_delete_purge" {
 }
 
 variable "role_definitions" {
-  description = "OPTIONAL: Use existing custom role definitions instead of creating a set for this deployment. A map of role key => role definition GUID or resource ID, for example the role_definitions output of the role-definitions submodule. Keys: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set. Each definition must be assignable at the scope it is used and grant at least this deployment's actions; the plan fails otherwise. Null, the default, creates the roles here as before."
+  description = "OPTIONAL: Use existing custom role definitions instead of creating a set for this deployment. A map of role key => role definition GUID or resource ID, for example the role_definitions output of the role-definitions submodule. Keys: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, plus deployer_storage when persistent_storage_resource_group is set, deployer_capacity_reservation when capacity_reservation_group_id is set, and deployer_encryption and deployer_encryption_key when key_vault_key_id is set. Each definition must be assignable at the scope it is used and grant at least this deployment's actions; the plan fails otherwise. Null, the default, creates the roles here as before."
   type        = map(string)
   default     = null
 
   validation {
-    condition     = var.role_definitions == null || alltrue([for k, v in coalesce(var.role_definitions, {}) : contains(["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation"], k) && can(regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", v))])
-    error_message = "role_definitions keys must be role keys (deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation) and each value a role definition GUID or resource ID."
+    condition     = var.role_definitions == null || alltrue([for k, v in coalesce(var.role_definitions, {}) : contains(["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key"], k) && can(regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", v))])
+    error_message = "role_definitions keys must be role keys (deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation, deployer_encryption, deployer_encryption_key) and each value a role definition GUID or resource ID."
   }
 
   validation {
@@ -241,8 +252,9 @@ variable "role_definitions" {
       ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
       var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
       var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+      var.key_vault_key_id == null ? [] : ["deployer_encryption", "deployer_encryption_key"],
     ), keys(coalesce(var.role_definitions, {})))) == 0
-    error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set."
+    error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set, deployer_capacity_reservation when capacity_reservation_group_id is set, and deployer_encryption and deployer_encryption_key when key_vault_key_id is set."
   }
 }
 

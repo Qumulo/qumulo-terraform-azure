@@ -155,6 +155,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   disable_keyvault_public_network_access  = var.disable_keyvault_public_network_access
   floating_ip_count                       = var.floating_ip_count
   key_vault_id                            = var.key_vault_id
+  key_vault_key_id                        = var.key_vault_key_id
   location                                = var.location
   marketplace_image                       = var.marketplace_image
   naming                                  = var.naming

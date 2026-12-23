@@ -30,6 +30,8 @@ output "deployer_role_definition_ids" {
     network              = local.role_definition_ids.deployer_network
     persistent_storage   = var.persistent_storage_resource_group == null ? null : local.role_definition_ids.deployer_storage
     capacity_reservation = var.capacity_reservation_group_id == null ? null : local.role_definition_ids.deployer_capacity_reservation
+    encryption           = var.key_vault_key_id == null ? null : local.role_definition_ids.deployer_encryption
+    encryption_key       = var.key_vault_key_id == null ? null : local.role_definition_ids.deployer_encryption_key
   }
 }
 
@@ -50,6 +52,7 @@ output "wrapper_tfvars" {
       provisioner_identity_id  = azurerm_user_assigned_identity.provisioner.id
     },
     var.key_vault_id == null ? {} : { key_vault_id = var.key_vault_id },
+    var.key_vault_key_id == null ? {} : { key_vault_key_id = var.key_vault_key_id },
     var.ssh_public_key_id == null ? {} : { ssh_public_key_id = var.ssh_public_key_id },
     var.ns_provision && var.ns_resource_group_name != null ? { ns_resource_group_name = var.ns_resource_group_name } : {},
   )

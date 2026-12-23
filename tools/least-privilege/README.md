@@ -19,6 +19,8 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Deployer Network` | cluster virtual network | deployer principal |
 | Custom role `Qumulo CNQ Deployer Storage` (optional) | persistent-storage resource group | deployer principal |
 | Custom role `Qumulo CNQ Deployer Capacity Reservation` (optional) | capacity reservation group | deployer principal |
+| Custom role `Qumulo CNQ Deployer Encryption` (optional) | deployment resource group | deployer principal |
+| Custom role `Qumulo CNQ Deployer Encryption Key` (optional) | vault of the encryption key | deployer principal |
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
@@ -46,11 +48,13 @@ it is never a tfvars value.
 | `Qumulo CNQ Deployer Network` | cluster virtual network | deployer | -- |
 | `Qumulo CNQ Deployer Storage` (only with `persistent_storage_resource_group`) | persistent-storage resource group | deployer | -- |
 | `Qumulo CNQ Deployer Capacity Reservation` (only with `capacity_reservation_group_id`) | capacity reservation group | deployer | -- |
+| `Qumulo CNQ Deployer Encryption` (only with `key_vault_key_id`) | deployment resource group | deployer | -- |
+| `Qumulo CNQ Deployer Encryption Key` (only with `key_vault_key_id`) | vault of the encryption key | deployer | -- |
 | `Qumulo CNQ Cluster Node` | deployment resource group | node identity `<rg>-node` | `cluster_node_identity_id` |
 | `Qumulo CNQ Subnet Join` | cluster virtual network | node identity `<rg>-node` | `cluster_node_identity_id` |
 
-The `Deployer` roles (four of them, or five with a capacity reservation
-group) belong together on the one principal that runs `terraform`. None of
+The `Deployer` roles (the optional ones only when their setting is used)
+belong together on the one principal that runs `terraform`. None of
 them goes on the node or provisioner identity.
 
 Built-in roles complete each identity:
@@ -95,7 +99,7 @@ VM.
 ## Usage
 
 The shared deployment values -- subscription, subnet, resource group, location,
-tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
+tags, `key_vault_id`, `key_vault_key_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
 `persistent_storage_resource_group`, `ns_provision`,
 `ns_resource_group_name`, `custom_image_id`
 (which also supplies the provisioner's image), `ssh_public_key_id`, and the `*_private_dns_zone_id` zones -- are
@@ -164,6 +168,8 @@ role_definitions = {
   subnet_join           = "<id>"
   cluster_node          = "<id>"
   deployer_storage      = "<id>"   # when persistent_storage_resource_group is set
+  # deployer_capacity_reservation when capacity_reservation_group_id is set;
+  # deployer_encryption and deployer_encryption_key when key_vault_key_id is set
 }
 ```
 

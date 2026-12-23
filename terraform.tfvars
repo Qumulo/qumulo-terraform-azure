@@ -18,6 +18,8 @@
 # custom_image_id               - (OPTIONAL) Custom VM image resource ID for cluster nodes. Also supplies the provisioner's image -- there is no
 #                                 separate provisioner_custom_image_id. If omitted, the default Qumulo image (Ubuntu) is used.
 # key_vault_id                  - (OPTIONAL) Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one.
+# key_vault_key_id              - (OPTIONAL) Resource ID, without a key version, of a Key Vault key that encrypts the cluster's disks and storage accounts. Set it before the first apply:
+#                                 it cannot be added or changed later. See "Encrypting with your own key" in the README.
 # provisioner_identity_id       - (OPTIONAL) Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one.
 # provisioner_vm_type           - (OPTIONAL) Azure VM size for the provisioner instance (used during deploy operations). Defaults to the provider's built-in default.
 # ssh_public_key_id             - (REQUIRED unless ssh_public_key_path) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
@@ -43,6 +45,7 @@ azure_environment        = "public"
 cluster_node_identity_id = null
 custom_image_id          = null
 key_vault_id             = null
+key_vault_key_id         = null
 provisioner_identity_id  = null
 provisioner_vm_type      = null
 tags = {

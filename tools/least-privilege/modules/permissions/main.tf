@@ -194,6 +194,10 @@ locals {
       actions = concat(
         [
           "Microsoft.Resources/subscriptions/resourceGroups/read",
+          #Storage accounts encrypted with a customer's key use an identity in this group. Every tag
+          #change looks for it, with or without a key.
+          "Microsoft.ManagedIdentity/userAssignedIdentities/read",
+          "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
           "Microsoft.Storage/storageAccounts/read",
           "Microsoft.Storage/storageAccounts/write",
           "Microsoft.Storage/storageAccounts/delete",
@@ -264,6 +268,36 @@ locals {
       actions = [
         "Microsoft.Compute/capacityReservationGroups/read",
         "Microsoft.Compute/capacityReservationGroups/deploy/action",
+      ]
+      data_actions = []
+    }
+
+    deployer_encryption = {
+      name        = "Qumulo CNQ Deployer Encryption"
+      description = "Manage the disk encryption set and storage identity of a CNQ cluster encrypted with a customer-managed key."
+
+      actions = [
+        "Microsoft.Compute/diskEncryptionSets/read",
+        "Microsoft.Compute/diskEncryptionSets/write",
+        "Microsoft.Compute/diskEncryptionSets/delete",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/read",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/write",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/delete",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
+      ]
+      data_actions = []
+    }
+
+    deployer_encryption_key = {
+      name        = "Qumulo CNQ Deployer Encryption Key"
+      description = "Check the customer-managed key of a CNQ cluster, and give the cluster's encryption identities access to it."
+
+      actions = [
+        "Microsoft.KeyVault/vaults/read",
+        "Microsoft.KeyVault/vaults/keys/read",
+        "Microsoft.Authorization/roleAssignments/read",
+        "Microsoft.Authorization/roleAssignments/write",
+        "Microsoft.Authorization/roleAssignments/delete",
       ]
       data_actions = []
     }

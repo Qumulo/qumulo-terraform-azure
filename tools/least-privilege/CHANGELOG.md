@@ -60,6 +60,30 @@ only when `persistent_storage_resource_group` is set)
   `Microsoft.Compute/capacityReservationGroups/read` and `/deploy/action` on
   the group. Without it, node VM creation fails.
 
+**Added: Qumulo CNQ Deployer Encryption and Qumulo CNQ Deployer Encryption
+Key** (new, optional)
+- Created when `key_vault_key_id` is set (inherited from the wrapper, which
+  added it in this release). The first lets the deployer create, tag, and
+  delete the cluster's disk encryption set and storage identity. The second is
+  assigned on the key's vault: it reads the vault and the key, and manages role
+  assignments there. A condition limits those assignments to Key Vault Crypto
+  Service Encryption User and Reader, for service principals only.
+- The condition applies even with `constrain_deployer_role_assignments = false`.
+- The first role can delete any user-assigned identity in the deployment
+  resource group: the storage identity does not exist yet when the role is
+  assigned.
+- With shared roles (`role_definitions`), the `role-definitions` set gains two
+  roles. A deployment needs them only when it sets `key_vault_key_id`; then
+  re-apply the set first and add both keys.
+
+**Changed: Qumulo CNQ Deployer Storage** (only with
+`persistent_storage_resource_group`)
+- Adds `Microsoft.ManagedIdentity/userAssignedIdentities/read` and
+  `/assign/action`. Without the read, a tag change fails, with or without an
+  encryption key.
+- With shared roles, re-apply the `role-definitions` set before this module.
+- The run described above did not cover these grants.
+
 **Changed: customer Key Vault with access policies**
 - The deployer's secret permissions add `Recover`.
 

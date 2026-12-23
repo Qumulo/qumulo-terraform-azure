@@ -14,8 +14,8 @@ run "creates_every_role_with_known_ids" {
   command = plan
 
   assert {
-    condition     = length(azurerm_role_definition.this) == 7
-    error_message = "All seven roles must be created by default."
+    condition     = length(azurerm_role_definition.this) == 9
+    error_message = "All nine roles must be created by default."
   }
 
   assert {

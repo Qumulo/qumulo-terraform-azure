@@ -627,6 +627,30 @@ executor automatically; in the Portal, add yourself here.)
   `assignableScopes` of the step 3 role, and assign the role to the deployer
   there too, with the same condition as on the deployment resource group. The
   deployer cannot create the group itself.
+- **Encryption with your own key** (wrapper `key_vault_key_id`): the provider
+  creates a disk encryption set in the deployment resource group and an
+  identity for the storage accounts, then gives both access to the key. Two
+  more roles for the deployer:
+  - On the **deployment resource group**: `Microsoft.Compute/diskEncryptionSets`
+    `/read`, `/write`, and `/delete`, and
+    `Microsoft.ManagedIdentity/userAssignedIdentities` `/read`, `/write`,
+    `/delete`, and `/assign/action`. This lets the deployer delete any
+    user-assigned identity in the group, since the storage identity does not
+    exist yet when the role is assigned.
+  - On the **key's vault**: `Microsoft.KeyVault/vaults/read` and
+    `Microsoft.KeyVault/vaults/keys/read`, which the provider uses to check the
+    vault and the key before it creates anything, and
+    `Microsoft.Authorization/roleAssignments` `/read`, `/write`, and `/delete`.
+    Put a condition on this assignment that allows only the roles **Key Vault
+    Crypto Service Encryption User** and **Reader**, and only principals of type
+    service principal (managed identities count as such). The Terraform here sets
+    it. The deployer cannot be limited to the two identities by object ID, since
+    they do not exist yet.
+
+  The vault must use Azure role-based access control. Importing an existing
+  cluster that uses its own key also needs `Microsoft.KeyVault/vaults/read` on
+  the subscription, to find the vault by name. This setup does not grant that;
+  grant it to the deployer for the import.
 - **Capacity reservation group** (wrapper `capacity_reservation_group_id`):
   the provider places every new node VM in the group, which Azure authorizes
   as `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group.
@@ -661,7 +685,7 @@ cluster_node_identity_id = "/subscriptions/<subscription-id>/resourceGroups/<res
 provisioner_identity_id  = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<rg>-provisioner"
 ```
 
-Only the node and provisioner identities appear in tfvars. The three to five
+Only the node and provisioner identities appear in tfvars. The
 `Qumulo CNQ Deployer*` roles stay on the deployer principal, which is whoever
 runs terraform. The provider attaches the node identity to every cluster node
 VM and the provisioner identity to each provisioner VM, so attach neither by

@@ -258,3 +258,151 @@ run "neuralsearch_existing_group_in_another_region_is_refused" {
 
   expect_failures = [data.azurerm_resource_group.search]
 }
+
+run "encryption_off_adds_nothing" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer_encryption) + length(azurerm_role_definition.deployer_encryption_key) + length(azurerm_role_assignment.deployer_encryption) + length(azurerm_role_assignment.deployer_encryption_key) == 0
+    error_message = "Without key_vault_key_id the module must create no encryption roles or assignments."
+  }
+
+  assert {
+    condition     = !contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.Compute/diskEncryptionSets/write") && !contains(keys(output.wrapper_tfvars), "key_vault_key_id")
+    error_message = "The encryption rights must stay out of the Deployer role."
+  }
+}
+
+run "encryption_key_gets_its_own_grants" {
+  command = plan
+
+  variables {
+    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.deployer_encryption_key[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault"
+    error_message = "The key role must be assigned on the vault that holds the key."
+  }
+
+  assert {
+    condition     = tolist(azurerm_role_definition.deployer_encryption_key[0].assignable_scopes) == tolist(["/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg"])
+    error_message = "The key role must be defined on the vault's resource group."
+  }
+
+  assert {
+    condition = alltrue([
+      for s in ["e147488a-f6f5-4113-8e2d-b22465e65bf6", "acdd72a7-3385-48ef-bd42-f606fba81ae7", "roleAssignments/write", "roleAssignments/delete", "{'ServicePrincipal'}"] :
+      strcontains(azurerm_role_assignment.deployer_encryption_key[0].condition, s)
+    ]) && azurerm_role_assignment.deployer_encryption_key[0].condition_version == "2.0"
+    error_message = "The deployer may only make the provider's two kinds of role assignment on the vault."
+  }
+
+  assert {
+    condition     = length(azurerm_role_assignment.deployer_encryption) == 1 && length(azurerm_role_definition.deployer_encryption[0].assignable_scopes) == 1 && output.wrapper_tfvars.key_vault_key_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    error_message = "The encryption role must be assigned on the deployment resource group only."
+  }
+}
+
+run "encryption_with_a_persistent_storage_group" {
+  command = plan
+
+  variables {
+    key_vault_key_id                  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    persistent_storage_resource_group = "cnq-storage-rg"
+  }
+
+  assert {
+    condition = (
+      length(azurerm_role_assignment.deployer_encryption) == 1 && alltrue([
+        for a in ["read", "assign/action"] :
+        contains(azurerm_role_definition.deployer_storage[0].permissions[0].actions, "Microsoft.ManagedIdentity/userAssignedIdentities/${a}")
+      ])
+    )
+    error_message = "On the persistent-storage group the Deployer Storage role must read and assign the storage identity."
+  }
+}
+
+run "encryption_roles_grant_exactly_what_the_provider_uses" {
+  command = plan
+
+  variables {
+    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+  }
+
+  assert {
+    condition = toset(azurerm_role_definition.deployer_encryption[0].permissions[0].actions) == toset([
+      "Microsoft.Compute/diskEncryptionSets/read",
+      "Microsoft.Compute/diskEncryptionSets/write",
+      "Microsoft.Compute/diskEncryptionSets/delete",
+      "Microsoft.ManagedIdentity/userAssignedIdentities/read",
+      "Microsoft.ManagedIdentity/userAssignedIdentities/write",
+      "Microsoft.ManagedIdentity/userAssignedIdentities/delete",
+      "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
+    ])
+    error_message = "The encryption role must hold exactly these actions."
+  }
+
+  assert {
+    condition = toset(azurerm_role_definition.deployer_encryption_key[0].permissions[0].actions) == toset([
+      "Microsoft.KeyVault/vaults/read",
+      "Microsoft.KeyVault/vaults/keys/read",
+      "Microsoft.Authorization/roleAssignments/read",
+      "Microsoft.Authorization/roleAssignments/write",
+      "Microsoft.Authorization/roleAssignments/delete",
+    ])
+    error_message = "The encryption key role must hold exactly these actions."
+  }
+}
+
+run "encryption_key_condition_cannot_be_turned_off" {
+  command = plan
+
+  variables {
+    key_vault_key_id                    = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    constrain_deployer_role_assignments = false
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.deployer_encryption_key[0].condition != null && azurerm_role_assignment.deployer_resource_group.condition == null
+    error_message = "constrain_deployer_role_assignments must not open the key's vault."
+  }
+}
+
+run "encryption_key_letter_case_does_not_reach_the_scopes" {
+  command = plan
+
+  variables {
+    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/my-keys-rg/providers/microsoft.keyvault/vaults/my-vault/keys/my-key"
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.deployer_encryption_key[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault" && endswith(azurerm_role_definition.deployer_encryption_key[0].scope, "/resourceGroups/my-keys-rg")
+    error_message = "The scopes must use Azure's letter case, so that correcting the key ID replaces nothing."
+  }
+}
+
+run "supplied_roles_missing_encryption_refused" {
+  command = plan
+
+  variables {
+    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "aaaaaaaa-0000-0000-0000-000000000005"
+    }
+  }
+
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Shared"
+      permissions = [{ actions = ["*"], not_actions = [], data_actions = ["*"], not_data_actions = [] }]
+    }
+  }
+
+  expect_failures = [var.role_definitions]
+}

@@ -252,6 +252,34 @@ The subnet still needs to reach:
 
 The package storage account accepts requests from any network, and reading a package needs a signed link. NeuralSearch downloads its software from the internet at first boot, so it does not install in such a subnet.
 
+## Encrypting with your own key (optional)
+
+By default Azure encrypts the cluster's disks and storage accounts with Microsoft-managed keys. To use a key of your own, set its resource ID, without a key version:
+
+```hcl
+key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+```
+
+The key encrypts every node disk, the provisioner's disk, and the storage accounts that hold the cluster's data. A NeuralSearch appliance keeps Microsoft-managed keys, and so does the package storage account of an [air-gapped deployment](#restricted-networks-optional), which holds only Qumulo Core packages. This setting is separate from `key_vault_id`, the vault that holds the cluster's secrets; the two may name different vaults.
+
+> ⚠️ **Decide before the first apply.** The plan refuses to add a key to an existing cluster or to change it. Removing the line later does not decrypt anything: the cluster keeps its key. Never delete or disable the key or its vault while the cluster exists: the cluster loses access to its data.
+
+The provider checks these requirements when the apply starts, and creates nothing if one is not met:
+
+- The vault uses Azure role-based access control, not access policies.
+- Soft delete and purge protection are on. Azure does not allow purge protection to be turned off again.
+- The vault is in the cluster's subscription and region.
+- A vault with a firewall allows trusted Microsoft services to bypass it. The cluster's subnet needs no access to this vault.
+- The key is enabled, and is an RSA or RSA-HSM key of 2048, 3072, or 4096 bits.
+
+**Permissions.** The identity that runs Terraform needs to read the vault and the key, and to create and delete role assignments on the vault. The provider uses them to give the cluster's disk encryption set and storage identity access to the key. `tools/least-privilege` grants this when `key_vault_key_id` is set; apply that module before the wrapper.
+
+**Rotation.** Disks and storage accounts follow the newest version of the key. Rotating it in the vault needs no apply.
+
+**Destroy** removes the disk encryption set, the storage identity, and their role assignments. The vault and the key stay. An adopted cluster keeps its legacy storage identity and that identity's role assignment.
+
+**Clusters adopted from azure-terraform-cnq.** The import reads the key from the cluster's disks. Leave `key_vault_key_id` null, or set it to the legacy `customer_managed_key_vault_key_id` with the version removed. The plan refuses any other key. If you deploy with `tools/least-privilege`, set it: with null, that module grants no encryption rights, and tag changes and destroy fail. Setting it only in `tools/least-privilege/terraform.tfvars` is enough.
+
 ## NeuralSearch (optional)
 
 Qumulo NeuralSearch is a single-VM search appliance that indexes the files on this cluster. The wrapper deploys it with the `qumulo_neuralsearch_azure` provider resource (`neuralsearch.tf`), which needs qumulo provider 1.4.26 or later. It is off by default.
@@ -354,6 +382,7 @@ Password login is disabled. There are two ways in.
 | <a name="input_hooks_apply_watch"></a> [hooks\_apply\_watch](#input\_hooks\_apply\_watch) | OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' "[<hook\_name>] ..." lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out. | `bool` | `true` | no |
 | <a name="input_hooks_watch_shell"></a> [hooks\_watch\_shell](#input\_hooks\_watch\_shell) | OPTIONAL: Which shell runs the apply-side hook watch (see hooks\_apply\_watch): `"bash"` on Linux and macOS, `"powershell"` (Windows PowerShell 5.1) or `"pwsh"` (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise. | `string` | `null` | no |
 | <a name="input_key_vault_id"></a> [key\_vault\_id](#input\_key\_vault\_id) | OPTIONAL: Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one. | `string` | `null` | no |
+| <a name="input_key_vault_key_id"></a> [key\_vault\_key\_id](#input\_key\_vault\_key\_id) | OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave it null or set the legacy key without its version. Separate from key\_vault\_id, the vault that holds the cluster's secrets. See the README. | `string` | `null` | no |
 | <a name="input_keyvault_private_dns_zone_id"></a> [keyvault\_private\_dns\_zone\_id](#input\_keyvault\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.vaultcore.azure.net` (public) / `privatelink.vaultcore.usgovcloudapi.net` (US Gov) private DNS zone; the wrapper creates the Key Vault endpoint's A record. Requires `create_keyvault_private_endpoint`; same subscription as the blob zone. Leave null on the external-DNS path. | `string` | `null` | no |
 | <a name="input_location"></a> [location](#input\_location) | Azure region for deployment | `string` | n/a | yes |
 | <a name="input_manage_dns_zone_vnet_links"></a> [manage\_dns\_zone\_vnet\_links](#input\_manage\_dns\_zone\_vnet\_links) | OPTIONAL: Link the supplied privatelink zones to the cluster VNet, after their records exist. Set false when the zones are already linked to this VNet (pre-linked hazard applies). | `bool` | `true` | no |
