@@ -486,6 +486,55 @@ count_floats() {
         if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
       2>>"$log_dir/floats.stderr"
 }
+in_cidrs() { # $1 IPv4 address, rest: CIDR blocks; true when one of them holds the address
+  local ip=$1 c a b len
+  local -a o base
+  shift
+  IFS=. read -ra o <<<"$ip"
+  a=$(( (o[0] << 24) + (o[1] << 16) + (o[2] << 8) + o[3] ))
+  for c in "$@"; do
+    [[ "$c" =~ ^[0-9.]+(/[0-9]+)?$ ]] || continue
+    len=32; [[ "$c" != */* ]] || len=${c#*/}
+    IFS=. read -ra base <<<"${c%/*}"
+    b=$(( (base[0] << 24) + (base[1] << 16) + (base[2] << 8) + base[3] ))
+    [ $(( a >> (32 - len) )) != $(( b >> (32 - len) )) ] || return 0
+  done
+  return 1
+}
+# README, "Limiting which networks can reach the cluster": allow_cidrs doesn't block the virtual
+# network, because Azure's own AllowVnetInBound rule lets it in. The runner VM is in the cluster's
+# virtual network and outside allow_cidrs, so it must be able to connect. If the provider ever adds
+# a deny rule, this check fails: the expected result and the README then change together.
+check_network_access() {
+  local ip self rule log="$log_dir/network-access.txt" try code
+  local -a cidrs
+  [ "$auth" = msi ] || return 0   # a GitHub-hosted runner isn't on the virtual network
+  az_fresh
+  if ! ip=$(timeout 300 az network nic list -g "$rg" -o json 2>>"$log" \
+      | jq -er --arg t "$run_tag" --arg p "$name-" "$owned_nic"'
+          [.[] | select(owned) | .ipConfigurations[] | select(.primary == true) | .privateIPAddress] | first // empty' 2>>"$log") \
+    || ! rule=$(timeout 300 az network nsg list -g "$rg" -o json 2>>"$log" \
+      | jq -er --arg p "$name-" '
+          [.[] | select(.name | startswith($p)) | .securityRules[]
+           | select(.name == "AllowRestAPI" and .access == "Allow") | .sourceAddressPrefixes[], (.sourceAddressPrefix // empty)]
+          | if length == 0 then error("no AllowRestAPI rule") else join(" ") end' 2>>"$log") \
+    || ! self=$(ip -4 route get "$ip" 2>>"$log" | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1) || [ -z "$self" ]; then
+    step network-access "FAILED (could not be read)"; result=1; return
+  fi
+  read -ra cidrs <<<"$rule"
+  echo "runner $self, node $ip, allowed: $rule" >>"$log"
+  if [[ " $rule " == *" * "* || " $rule " == *" VirtualNetwork "* ]] || in_cidrs "$self" "${cidrs[@]}"; then
+    step network-access "FAILED (the runner is inside allow_cidrs)"; result=1; return
+  fi
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 10
+    # Any HTTP answer is a connection. No credentials are sent, so the certificate isn't checked.
+    curl -sk --noproxy '*' -m 10 -o /dev/null "https://$ip:8000/v1/version"; code=$?
+    echo "try $try: curl exit $code" >>"$log"
+    [ "$code" != 0 ] || { step network-access "ok (reachable from outside allow_cidrs, as documented)"; return; }
+  done
+  step network-access "FAILED (no connection)"; result=1
+}
 floats_failed=0
 check_floats() { # $1 step label
   local got tries=0
@@ -630,6 +679,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+check_network_access
 
 tf_plan replan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
 case "$rc" in

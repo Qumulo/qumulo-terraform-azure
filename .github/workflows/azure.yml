@@ -1040,7 +1040,7 @@ jobs:
               def step_value:
                 test("\\A(replace|rotate-ssh-key|float-reattach|vm-type-Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type-Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold-[0-9]{1,2}|nodes-[0-9]{1,2}|zones-[1-3](-[1-3]){0,2}|nodes-[0-9]{1,2}-zones-[1-3](-[1-3]){0,2})\\z");
               def lifecycle_label:
-                IN("login", "checkout", "lock", "init", "plan", "apply", "floats", "replan", "tag-edit", "rotation",
+                IN("login", "checkout", "lock", "init", "plan", "apply", "floats", "network-access", "replan", "tag-edit", "rotation",
                    "resize", "search-vm", "hold", "float-reattach", "destroy", "leftovers", "lifecycle") or step_value;
               def job_label:
                 IN("prepare", "clone", "source-check", "preset", "rights-wait", "tripwire", "verdict");

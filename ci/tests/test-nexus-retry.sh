@@ -19,10 +19,16 @@ mkdir -p "$fakebin"
 cat >"$fakebin/az" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
+  # For the network-access check: one node, which the fake curl always reaches.
+  "network nic list "*) echo '[{"name":"lpm3f-1-node-1-nic","virtualMachine":{"id":"/x/lpm3f-1-node-1"},"ipConfigurations":[{"primary":true,"privateIPAddress":"10.240.0.5"}]}]' ;;
+  "network nsg list "*) echo '[{"name":"lpm3f-1-qumulo-cluster-nsg","securityRules":[{"name":"AllowRestAPI","access":"Allow","sourceAddressPrefixes":["10.240.0.0/24"]}]}]' ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 exit 0
 EOF
+# shellcheck disable=SC2016  # the fake expands this, not this script
+printf '#!/bin/sh\necho "$4 dev eth0 src 10.240.1.4 uid 1000"\n' >"$fakebin/ip"
+printf '#!/bin/sh\nexit 0\n' >"$fakebin/curl"
 cat >"$fakebin/git" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
