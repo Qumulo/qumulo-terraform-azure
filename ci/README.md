@@ -57,9 +57,20 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
   workflows pass instead of free-form steps. A `#` starts a comment. `basic`, which every pull
-  request runs, resizes the NeuralSearch VM; `topology` is the full sequence below and resizes the
-  cluster's nodes at its end; `default` has no steps, so its run ends after the tag edit with the
-  destroy and the leftovers check.
+  request runs, starts with 3 nodes and resizes the NeuralSearch VM; `topology` also starts with 3
+  and is the full sequence below; `default` has no steps, so its cluster has the one node of the
+  inputs and its run ends after the tag edit with the destroy and the leftovers check.
+- **The start of the cluster:** `--step start-nodes=N`, which must come first, is part of the create
+  and no change after it. The cluster is created with N nodes (3-24) in place of the inputs'
+  `node_count`, a made-up `cluster_fqdn` (left out when the inputs ask for no floating IPs), and
+  `node_tags` for the tag `ci_window`. After the create the script checks that each node VM has its own
+  value, and that every NIC, disk and the NeuralSearch VM has the shared one. The count is in the
+  preset, so it belongs to the commit under test: a branch with an older preset starts as it always did.
+- **vCPUs of a preset:** the Azure test keeps a fixed number of node vCPUs free for a run: 24 for
+  `basic` (3 nodes of 8) and 48 for `topology`. A replacement or a new node size builds all new nodes
+  before the old ones go, so both count. `tests/test-presets.sh` adds this up for every step. The
+  Azure test refuses a `basic` that has `start-nodes` with more than 3 nodes, or with a step that adds
+  or replaces nodes.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -72,7 +83,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   destroy short; the scheduled sweep catches that. In a workflow, mark the job and the step that
   runs the script `always()` so a cancel does not signal it, and stop it at a deadline with
   `timeout --preserve-status --signal=INT`: the script then destroys and its exit code comes through.
-- **Optional steps** (`--step`, repeatable, run in order after the tag edit): each applies one
+- **Optional steps** (every other `--step`, repeatable, run in order after the tag edit): each applies one
   change, re-plans (no changes allowed) and recounts the floating IPs.
   - `nodes=N`: change `node_count` in place, a scale up or down.
   - `zones=1,2,3`: change `availability_zones`, which the provider always does as a full
@@ -86,7 +97,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
     NeuralSearch VM, if there is one, is untouched.
   - `ns-vm-type=S`: change `ns_vm_type` to another D-series size; fails unless the NeuralSearch
     appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
-  - `node-tags`: set `node_tags` for the tag `ci_window`, and give the same tag a shared value in
+  - `node-tags`: set `node_tags` for the tag `ci_window` (to other values than `start-nodes` did), and give the same tag a shared value in
     `tags`; fails unless each node VM has its own value, every NIC, disk and the NeuralSearch VM
     has the shared one, and no node VM was replaced. The NeuralSearch OS disk is only listed: the
     provider does not update its tags yet. It fails on fewer than 3 nodes. It needs no rights beyond the tag edit's.
@@ -109,17 +120,27 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   Run this when the module's roles or assignments change, not on every run; the plan check below
   runs every time.
 
-  The full topology sequence (`ci/presets/topology`) covers scale up, scale down, replacement in both
-  directions and a larger node size. Its last step is `--step vm-type=Standard_L16s_v4`, which replaces
-  the one node that is left with one of twice the size. The steps before it:
+  The full topology sequence (`ci/presets/topology`) covers replacement in both directions, scale down,
+  a larger node size and scale up:
 
   ```
-  --step nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 --step nodes=1
+  --step start-nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 \
+    --step nodes=1 --step vm-type=Standard_L16s_v4 --step nodes=3
   ```
 
-  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → one tag value per node → 3 nodes across zones
-  (replacement) → 3 nodes in one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
-  used.
+  | Step | Cluster after it | Most node vCPUs during it |
+  |---|---|---|
+  | `start-nodes=3` | 3 nodes of 8 vCPUs in one zone | 24 |
+  | `rotate-ssh-key` | the same nodes with the new key | 24 |
+  | `node-tags` | the same nodes with new tag values | 24 |
+  | `zones=1,2,3` | 3 new nodes across zones | 48 |
+  | `zones=1` | 3 new nodes in one zone | 48 |
+  | `nodes=1` | 1 node (scale down) | 24 |
+  | `vm-type=Standard_L16s_v4` | 1 new node of 16 vCPUs | 24 |
+  | `nodes=3` | 3 nodes of 16 vCPUs (scale up) | 48 |
+
+  The scale up comes last on purpose: a resize of 3 nodes would need 72 vCPUs. The cross-zone step needs
+  VM capacity in every zone used.
 - **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
   (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
@@ -140,7 +161,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   to 14 columns, one space, the status), except the `RESULT` lines. This is the complete list; a
   public log filter may pass exactly these and withhold anything else, so a change here is a change
   to that filter. `<n>` is a decimal number; `<step>` is a `--step` value with `=` and `,` turned
-  into `-` (for example `nodes-3-zones-1-2-3`); `<hex12>` is the first 12 hex digits of the commit.
+  into `-` (for example `nodes-3-zones-1-2-3`), and `start-nodes=N` prints no such line; `<hex12>` is the first 12 hex digits of the commit.
 
   | label | status |
   |---|---|
@@ -161,7 +182,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `resize` | `ok (<n> node VMs replaced, all <size>)`, `ok (same VM, now <size>)`, `FAILED (see resize-vms.txt)` |
   | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
-  | `node-tags-check` | `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)`, `FAILED (needs at least 3 nodes)`, `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
+  | `node-tags-check` | after the create with `start-nodes=N`, and after the step `node-tags`: `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)` (the step only), `FAILED (needs at least 3 nodes)` (the step only), `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
@@ -252,6 +273,23 @@ Tests the `apply-watch`, `boot-logs`, and `provisioner-log` checks, with fakes o
 
 ```
 ci/tests/test-tool-rights.sh
+```
+
+## `tests/test-node-tags.sh`
+
+Tests the `node-tags` step and `start-nodes`, with fakes of every tool:
+
+```
+ci/tests/test-node-tags.sh
+```
+
+## `tests/test-presets.sh`
+
+Checks that `lifecycle.sh` accepts every line of `ci/presets/`, and that no step of a preset has more node
+vCPUs at once than the Azure test keeps free:
+
+```
+ci/tests/test-presets.sh
 ```
 
 ## `tests/test-leftovers.sh`
