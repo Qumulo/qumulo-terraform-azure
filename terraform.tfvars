@@ -14,14 +14,17 @@
 # availability_zones            - (OPTIONAL) Availability zones for deployment, e.g. ["1", "2", "3"]. Omit for zoneless regions.
 # azure_environment             - (OPTIONAL) Azure cloud environment for the qumulo provider. "public" or "usgovernment". Default = "public".
 # cluster_node_identity_id      - (OPTIONAL) Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one.
-# custom_image_id               - (OPTIONAL) Custom VM image resource ID for cluster nodes. If omitted, the default Qumulo image (Ubuntu) is used.
+# custom_image_id               - (OPTIONAL) Custom VM image resource ID for cluster nodes. Also supplies the provisioner's image -- there is no
+#                                 separate provisioner_custom_image_id. If omitted, the default Qumulo image (Ubuntu) is used.
 # key_vault_id                  - (OPTIONAL) Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one.
-# provisioner_custom_image_id   - (OPTIONAL) Custom VM image resource ID for the provisioner instance. Defaults to the default Qumulo image.
 # provisioner_identity_id       - (OPTIONAL) Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one.
 # provisioner_vm_type           - (OPTIONAL) Azure VM size for the provisioner instance (used during deploy operations). Defaults to the provider's built-in default.
-# ssh_public_key_path           - (OPTIONAL) Path to a local SSH public key file for SSH access to cluster nodes. ie: "~/.ssh/id_rsa.pub"
+# ssh_public_key_id             - (REQUIRED unless ssh_public_key_path) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
+# ssh_public_key_path           - (LEGACY) Path to a local SSH public key file; prefer ssh_public_key_id. ie: "~/.ssh/id_rsa.pub"
 # tags                          - (OPTIONAL) Tags to apply to all Azure resources created for this cluster.
 #subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
+#ssh_public_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.Compute/sshPublicKeys/my-ssh-key"
+# ssh_public_key_path = "~/.ssh/id_rsa.pub"   # legacy alternative to ssh_public_key_id
 
 #-----------REQUIRED-------------------
 deployment_name       = "my-deployment"
@@ -32,16 +35,14 @@ vm_type               = "Standard_L8s_v4"
 azure_subscription_id = "00000000-0000-0000-0000-000000000000"
 
 #------------OPTIONAL------------------
-allow_cidrs                 = null
-availability_zones          = ["1", "2", "3"]
-azure_environment           = "public"
-cluster_node_identity_id    = null
-custom_image_id             = null
-key_vault_id                = null
-provisioner_custom_image_id = null
-provisioner_identity_id     = null
-provisioner_vm_type         = null
-ssh_public_key_path         = null
+allow_cidrs              = null
+availability_zones       = ["1", "2", "3"]
+azure_environment        = "public"
+cluster_node_identity_id = null
+custom_image_id          = null
+key_vault_id             = null
+provisioner_identity_id  = null
+provisioner_vm_type      = null
 tags = {
   owner      = "smith"
   department = "it"
@@ -68,7 +69,6 @@ tags = {
 # cluster_uuid                   - (OPTIONAL) UUID of an existing cluster to import/adopt. Leave null for new deployments.
 # cluster_version                - (OPTIONAL) Qumulo software version. Defaults to latest. Immutable after creation. Upgrade version via cluster UI/API.
 # floating_ip_count              - (OPTIONAL) Number of floating IPs to assign to the cluster. Must be 0, or between 3 and 100. Requires networking_mode "host_managed". Default=3.
-# nexus_registration_key         - (OPTIONAL, Deprecated) Qumulo Nexus registration key for remote support. Obtain from https://nexus.qumulo.com/user/registration-key. Ignored if nexus_api_token is set (see OPTIONAL ADVANCED SETTINGS below).
 # provider_timeout_minutes       - (OPTIONAL) The default timeout, in minutes, applied to any of create/update/delete not overridden individually below. Default is 30 minutes.
 # provider_create_timeout_minutes - (OPTIONAL) Timeout override for cluster creation, in minutes. Defaults to provider_timeout_minutes if unset. Consider raising this for larger node_count deployments.
 # provider_update_timeout_minutes - (OPTIONAL) Timeout override for cluster updates (scaling, vm_type changes), in minutes. Defaults to provider_timeout_minutes if unset.
@@ -78,6 +78,13 @@ tags = {
 # cluster_stall_window           - (OPTIONAL) How long a node addition, removal, or replacement may show no cluster activity (quorum, membership,
 #                                    restriper) before the provisioner gives up, e.g. "20m", "45m", "2h". Null = the provider default of 20m. Bounds silence,
 #                                    not work: an operation that keeps progressing runs as long as it needs. Provider 1.4.14 or later.
+# capacity_reservation_group_id  - (OPTIONAL) Full resource ID of an Azure capacity reservation group. Node VMs created from now on (create, scale-out, replacement)
+#                                    are associated with it; existing nodes are not. The group needs a reservation for vm_type in each zone used, and the
+#                                    deploying identity needs capacityReservationGroups/deploy/action on it. Leave null to not use a reservation group.
+#                                    Provider 1.4.26 or later.
+# node_replacement_when_changed  - (OPTIONAL) Pure change-trigger, not a real setting -- its value is never inspected. Edit it to any new value
+#                                    (with no other change) to force a full cluster replace, node by node, same vm_type and node_count. Use this
+#                                    to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Leave null to do nothing.
 # storage_class                  - (OPTIONAL) HOT cluster default is INTELLIGENT_TIERING, or override to STANDARD.
 # storage_replication_type       - (OPTIONAL) Azure storage replication type (immutable after creation). LRS or ZRS.
 # soft_capacity_limit_tb         - (OPTIONAL) Soft capacity limit in TB (50 to 10000). Default is 500TB. Can be increased to add storage, but cannot be decreased.  It's like a quota, unused capacity is not billed.
@@ -93,13 +100,14 @@ deletion_protection             = true
 cluster_uuid                    = null
 cluster_version                 = null
 floating_ip_count               = 3
-nexus_registration_key          = null
 provider_timeout_minutes        = 30
 provider_create_timeout_minutes = null
 provider_update_timeout_minutes = null
 provider_delete_timeout_minutes = null
 provisioning_timeout_minutes    = null
 cluster_stall_window            = null
+capacity_reservation_group_id   = null
+node_replacement_when_changed   = null
 storage_class                   = null
 storage_replication_type        = null
 soft_capacity_limit_tb          = 100
@@ -111,6 +119,7 @@ soft_capacity_limit_tb          = 100
 #                           The included hooks/wait-for-rhel-entitlement.sh (as pre_run_file) blocks RHEL BYOS node boot until subscription content is available; see hooks/readme.md.
 # provisioner_hooks_files - OPTIONAL: Advanced use only.  Hooks run pre-deploy or post-cluster-formation on the provisioner.  override_file completely replaces the boot script. Executed on every boot cycle.  See the docs.
 # hooks_apply_watch       - OPTIONAL: While hooks are wired, print their "[<hook_name>] ..." serial-console lines into the apply output (needs the az CLI). Default = true.
+# hooks_watch_shell       - OPTIONAL: Shell for that watch: "bash" (Linux, macOS), "powershell" or "pwsh" (Windows). Null = powershell on Windows, bash elsewhere.
 node_hooks_files = {
   pre_run_file  = null
   post_run_file = null
@@ -124,32 +133,35 @@ provisioner_hooks_files = {
 }
 
 hooks_apply_watch = true
+hooks_watch_shell = null
 
 # ****************************** OPTIONAL ADVANCED SETTINGS *****************************
 # disable_appconfig_public_network_access - (OPTIONAL) Disable public network access to the App Configuration instance the provider creates.
 # disable_keyvault_public_network_access  - (OPTIONAL) Disable public network access to the Key Vault the provider creates.
 # networking_mode                         - (OPTIONAL) Network management mode for cluster nodes ("host_managed" default or "qumulo_managed").
 # nsg_allow_ingress_icmp                  - (OPTIONAL) Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics.
-# persistent_storage_resource_group       - (OPTIONAL) Resource group containing persistent storage accounts and Key Vault, if different from resource_group_name.
+# persistent_storage_resource_group       - (OPTIONAL) For clusters adopted from azure-terraform-cnq only: where their storage accounts already live. Leave null for a new cluster.
 # private_link_appconfig_dns_zone_id      - (OPTIONAL) Resource ID of the privatelink.azconfig.io private DNS zone.
 # private_link_keyvault_dns_zone_id       - (OPTIONAL) Resource ID of the privatelink.vaultcore.azure.net private DNS zone.
 # marketplace_image / provisioner_marketplace_image - (OPTIONAL) Azure Marketplace image specs. Defaults to Ubuntu if unset. See examples/azure-rhel.tf for a populated RHEL 8/9 example, e.g.:
 #   marketplace_image = [{ publisher = "RedHat", offer = "RHEL", sku = "9-lvm-gen2", version = "latest" }]
 # naming                                  - (OPTIONAL) Custom naming templates for Azure resources.
-# nexus_api_token                         - (OPTIONAL) Qumulo Nexus API token (provider-level). When set, auto-mints nexus_registration_key and onboards to Nexus Fleet automatically.
-# nexus_account_id                        - (OPTIONAL) Qumulo Nexus organization ID (provider-level). Only relevant when nexus_api_token is set; omit to auto-resolve from the token.
+# nexus_api_token_or_keyvault_secret_id   - (REQUIRED unless QUMULO_NEXUS_API_TOKEN is set) Qumulo Nexus API token (provider-level), as plaintext, a Key Vault
+#                                            secret resource ID, or a Key Vault secret URI -- resolved the same way as admin_pwd_or_keyvault_secret_id. The provider
+#                                            requires a token (1.4.24+); it auto-mints a per-cluster Nexus registration key and onboards to Nexus Fleet.
+# nexus_account_id                        - (OPTIONAL) Qumulo Nexus organization ID (provider-level). Omit to auto-resolve from the token.
 # disable_appconfig_public_network_access = true
 # disable_keyvault_public_network_access  = true
-networking_mode                    = null
-nsg_allow_ingress_icmp             = false
-persistent_storage_resource_group  = null
-private_link_appconfig_dns_zone_id = null
-private_link_keyvault_dns_zone_id  = null
-marketplace_image                  = null
-provisioner_marketplace_image      = null
-naming                             = null
-nexus_api_token                    = null
-nexus_account_id                   = null
+networking_mode                       = null
+nsg_allow_ingress_icmp                = false
+persistent_storage_resource_group     = null
+private_link_appconfig_dns_zone_id    = null
+private_link_keyvault_dns_zone_id     = null
+marketplace_image                     = null
+provisioner_marketplace_image         = null
+naming                                = null
+nexus_api_token_or_keyvault_secret_id = null
+nexus_account_id                      = null
 
 # ***** OPTIONAL Cluster DNS *****
 # cluster_fqdn - For clusters that want Qumulo Core to answer DNS queries directly with floating IPs (no separate DNS forwarder needed, unlike the AWS Route 53 Resolver pattern).
@@ -181,3 +193,26 @@ blob_private_dns_zone_id                  = null
 keyvault_private_dns_zone_id              = null
 appconfig_private_dns_zone_id             = null
 disable_public_network_access_post_deploy = false
+
+# ***** OPTIONAL NEURALSEARCH *****
+# Deploys a single-VM Qumulo NeuralSearch appliance in the cluster's VNet and subnet. It gets its own
+# resource group, <resource_group_name>-search by default, so the cluster resource group stays dedicated.
+# Networking requirements:
+#  - The subnet needs outbound HTTPS (typically through a NAT gateway) to
+#    qumulo-neuralsearch.s3.us-west-2.amazonaws.com, get.docker.com, download.docker.com,
+#    public.ecr.aws, and the Ubuntu package mirrors. Without it the appliance never finishes
+#    bootstrapping and the apply waits until the provider timeout.
+#  - The VM needs normal Azure agent connectivity. The provider checks first boot by running a
+#    command on the VM through Azure Run Command.
+#  - The appliance reaches the cluster on TCP 8000 and NFS. The default cluster allow_cidrs (the
+#    subnet's address prefixes) already covers it because the appliance sits in the same subnet.
+# Deletion protection follows deletion_protection (a CanNotDelete lock on the appliance VM).
+# See README "NeuralSearch (optional)".
+# ns_provision           - (OPTIONAL, default false) Deploy the NeuralSearch appliance.
+# ns_resource_group_name - (OPTIONAL) Resource group for the appliance. Null keeps <resource_group_name>-search. Not the cluster's resource group.
+# ns_allow_cidrs         - (OPTIONAL) CIDR blocks allowed to reach the UI on TCP 443. Null keeps the VirtualNetwork service tag (VNet, peered VNets, VPN and ExpressRoute ranges). Setting it replaces the tag.
+# ns_vm_type             - (OPTIONAL) Azure VM size for the appliance. Null keeps the provider default, Standard_D16as_v5.
+ns_provision           = false
+ns_resource_group_name = null
+ns_allow_cidrs         = null
+ns_vm_type             = null

@@ -18,6 +18,7 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Deployer Subscription` | subscription (reads + soft-delete purge) | deployer principal |
 | Custom role `Qumulo CNQ Deployer Network` | cluster virtual network | deployer principal |
 | Custom role `Qumulo CNQ Deployer Storage` (optional) | persistent-storage resource group | deployer principal |
+| Custom role `Qumulo CNQ Deployer Capacity Reservation` (optional) | capacity reservation group | deployer principal |
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
@@ -30,12 +31,74 @@ the qumulo provider skip all of its own role management: no subscription-scope
 subnet-join custom role, no built-in-role assignments to VM identities, and no
 permission preflight. The `wrapper_tfvars` output lists exactly what to set.
 
+## Who holds what
+
+Three principals take part in a deployment, but the wrapper's `terraform.tfvars`
+names only two of them. The third, the deployer, is whoever runs `terraform`, so
+it is never a tfvars value.
+
+### Roles to principals
+
+| Custom role | Scope | Held by | Appears in wrapper tfvars as |
+|---|---|---|---|
+| `Qumulo CNQ Deployer` | deployment resource group | deployer | -- (it is the principal running terraform) |
+| `Qumulo CNQ Deployer Subscription` | subscription | deployer | -- |
+| `Qumulo CNQ Deployer Network` | cluster virtual network | deployer | -- |
+| `Qumulo CNQ Deployer Storage` (only with `persistent_storage_resource_group`) | persistent-storage resource group | deployer | -- |
+| `Qumulo CNQ Deployer Capacity Reservation` (only with `capacity_reservation_group_id`) | capacity reservation group | deployer | -- |
+| `Qumulo CNQ Cluster Node` | deployment resource group | node identity `<rg>-node` | `cluster_node_identity_id` |
+| `Qumulo CNQ Subnet Join` | cluster virtual network | node identity `<rg>-node` | `cluster_node_identity_id` |
+
+The `Deployer` roles (four of them, or five with a capacity reservation
+group) belong together on the one principal that runs `terraform`. None of
+them goes on the node or provisioner identity.
+
+Built-in roles complete each identity:
+
+| Identity | Built-in roles (deployment resource group unless noted) | Wrapper tfvars |
+|---|---|---|
+| node `<rg>-node` | Key Vault Secrets User (or a Get/List access policy on an access-policy vault); Storage Blob Data Reader (on the persistent-storage resource group when that is set) | `cluster_node_identity_id` |
+| provisioner `<rg>-provisioner` | App Configuration Data Owner; Reader; Key Vault Secrets User (or a Get/List access policy) | `provisioner_identity_id` |
+
+The provisioner has no custom role; it needs only those built-ins.
+
+The `wrapper_tfvars` output prints the two identity IDs. Copy them into the wrapper:
+
+```hcl
+cluster_node_identity_id = "<output cluster_node_identity_id>"   # <rg>-node
+provisioner_identity_id  = "<output provisioner_identity_id>"    # <rg>-provisioner
+```
+
+Set both, or neither. With only one set, the provider still manages roles for
+the other identity, which the narrow deployer cannot do.
+
+### What ends up attached to each VM
+
+| VM | Identity attached | Who attaches it |
+|---|---|---|
+| Terraform runner | deployer `<rg>-deployer` (the `deployer_identity` output), or none if you deploy as a person or service principal through `deployer_principal_id` | you, once, before the first apply. Then pin it: `ARM_CLIENT_ID` + `ARM_USE_MSI=true` for azurerm, `AZURE_CLIENT_ID` for the qumulo provider. See the runner hint in [PERMISSIONS.md](PERMISSIONS.md). |
+| Provisioner VM (transient, one per create, update, scale or replace) | provisioner `<rg>-provisioner` | the provider, from `provisioner_identity_id` |
+| Cluster node VMs | node `<rg>-node` | the provider, from `cluster_node_identity_id`, on create, scale-up and replacement alike |
+
+Do not attach anything by hand to the provisioner or node VMs.
+
+Do not attach the node or provisioner identity to the runner. The deployer
+attaches them to the VMs it builds; the `assign/action` right for that is in the
+`Qumulo CNQ Deployer` role. The runner needs only the deployer identity, and the
+cluster VMs never need the deployer identity.
+
+Humans watching a deploy (`operator_principal_ids`, and the person who ran this
+module) get read-only access at the deployment resource group: Reader, App
+Configuration Data Reader and Log Analytics Reader. They are not attached to any
+VM.
+
 ## Usage
 
 The shared deployment values -- subscription, subnet, resource group, location,
 tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
-`persistent_storage_resource_group`, `custom_image_id`,
-`provisioner_custom_image_id`, and the `*_private_dns_zone_id` zones -- are
+`persistent_storage_resource_group`, `ns_provision`,
+`ns_resource_group_name`, `custom_image_id`
+(which also supplies the provisioner's image), `ssh_public_key_id`, and the `*_private_dns_zone_id` zones -- are
 inherited from the wrapper's
 top-level `terraform.tfvars`: this module declares the same variable names, so
 one file supplies both configurations. Fill in this directory's
@@ -46,6 +109,11 @@ and any extra operators), then run with both files, later file winning:
 terraform init
 terraform apply -var-file=../../terraform.tfvars -var-file=terraform.tfvars
 ```
+
+Azure can take up to about 30 minutes to honour assignments to custom roles it
+has just created. Until then the deployer is refused, so wait before the first
+deployment, and check that a `terraform plan` of the deployment, run as the
+deployer, completes without authorization errors.
 
 Terraform warns about the wrapper file's variables this module does not declare
 ("Value for undeclared variable"); the warnings are expected and harmless. To
@@ -68,6 +136,71 @@ az ad user show --id person@example.com --query id -o tsv        # another user
 az ad sp show --id <appId> --query id -o tsv                     # service principal
 az identity show -g <rg> -n <name> --query principalId -o tsv    # managed identity
 ```
+
+## Sharing one set of roles across deployments
+
+By default each run of this module creates its own copy of the custom roles,
+named with `name_suffix`. With several clusters, or when a separate team owns
+role definitions, create one set with the
+[`role-definitions`](role-definitions/) submodule and point each deployment at
+it:
+
+```
+# Once, by whoever owns role definitions (needs roleDefinitions/write on every
+# assignable scope):
+cd role-definitions
+terraform init
+terraform apply -var azure_subscription_id=<sub> -var name_suffix=shared
+terraform output -json role_definitions
+```
+
+Then, in this directory's `terraform.tfvars`:
+
+```
+role_definitions = {
+  deployer              = "<id from the output>"
+  deployer_subscription = "<id>"
+  deployer_network      = "<id>"
+  subnet_join           = "<id>"
+  cluster_node          = "<id>"
+  deployer_storage      = "<id>"   # when persistent_storage_resource_group is set
+}
+```
+
+This module then creates only the identities and role assignments. The plan
+fails if a role is missing or does not grant an action this deployment needs.
+Create the set with the same `include_soft_delete_purge` setting your
+deployments use.
+
+The submodule's definition IDs are derived from the subscription, role and
+`name_suffix`, so they are known in advance. A platform team can name them in a
+role-assignment condition that lets application teams assign only these roles.
+
+**Changing the roles later:**
+- Re-apply the shared set to change it in place for every deployment at once.
+- Or stage a new version: apply the submodule again with a new `name_suffix`
+  (for example in a second module block), **wait at least 30 minutes**, then
+  point deployments at it one at a time, and remove the old set when nothing
+  uses it. Azure refuses to delete a role that is still assigned. Moving to a
+  set that Azure already honours creates each new assignment before deleting
+  the old one, so running clusters keep their floating-IP rights and the
+  deployer keeps its rights.
+- Moving too soon after a set is created leaves the deployer and the cluster
+  node identity without working rights for up to about 30 minutes: the old
+  assignments are gone and Azure is not yet honouring the new ones. Removing
+  `role_definitions` to go back to this module's own roles always does this,
+  because it creates the roles in the same apply. Do it when no deployment
+  needs Terraform for the next 30 minutes and no node is likely to fail over.
+- The submodule's `fingerprint` output changes exactly when the rights change.
+
+Custom roles that carry data actions cannot be assignable at a management
+group, so `assignable_scopes` takes subscriptions and resource groups only.
+
+## Upgrading
+
+New provider and wrapper releases sometimes need new grants. Before you
+upgrade, check [CHANGELOG.md](CHANGELOG.md) for the release you are moving to,
+then re-apply this module (or edit the roles in the Portal) first.
 
 ## Operators: watching and troubleshooting a deployment
 
@@ -125,23 +258,27 @@ here is configured for that subscription only).
 
 ## Known limits
 
-- Provider releases through 1.4.13 have a defect in the pre-created-identity
-  path ([provider #790](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/790),
-  fix in [#795](https://github.com/Qumulo/terraform-provider-qumulo-cloud/pull/795)):
-  the provisioner logs in with the wrong identity and every operation fails.
-  Until a release carries the fix, pass the SAME identity for both
-  `cluster_node_identity_id` and `provisioner_identity_id` and give it the
-  union of both identities' grants.
-- Destroy on current provider releases fails at its final step trying to
-  delete a role this deployment mode never creates
-  ([provider #791](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/791));
-  all deployment resources are removed first. Do not simply re-run destroy
-  ([provider #792](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/792));
-  verify the resource group is empty, then remove the resource from state.
 - Scale-up, node replacement, and destroy run under the same grants; destroy
   of the resource group itself is not granted (this module owns the group).
-- The optional search appliance and threat-detection features are not covered;
-  they additionally need `Microsoft.Compute/virtualMachines/runCommand/action`
-  and, for threat detection, AAD SSH extension and a dedicated vault.
+- The optional threat-detection feature is not covered; it additionally needs
+  the AAD SSH extension and a dedicated vault.
+- NeuralSearch (`ns_provision`) lives in its own resource group,
+  `ns_resource_group_name` or by default `<resource_group_name>-search`. This
+  module creates that group and gives the deployer the same role there. For a
+  group that already exists set `create_ns_resource_group = false`; left null,
+  it follows `create_resource_group`. Apply this module before the wrapper
+  apply that turns `ns_provision` on. The provider leaves the group in place on
+  destroy.
 - Custom role names are tenant-unique; `name_suffix` (default: the resource
   group name) keeps parallel deployments from colliding.
+- **Node VMs must keep exactly one managed identity**, the node identity this
+  module creates. Qumulo Core asks Azure for tokens without naming an
+  identity, so if anything adds a second one (Azure Policy that installs
+  monitoring agents often does), Core uses the wrong identity or none.
+  Floating IPs stop attaching or moving. A node that reboots, upgrades or is
+  replaced cannot read its storage keys from Key Vault, so the cluster cannot
+  form quorum until the extra identity is removed. Only the node logs show it
+  ([provider issue 1166](https://github.com/Qumulo/terraform-provider-qumulo-cloud/issues/1166),
+  second VM identity breaks BYO node identity). Until that is fixed, exempt
+  the deployment resource group from policies that add identities to VMs, or
+  remove an added identity before any restart or upgrade.
