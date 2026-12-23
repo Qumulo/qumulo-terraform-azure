@@ -14,6 +14,7 @@
 # Inherited from ../../terraform.tfvars: azure_subscription_id, location,
 # resource_group_name, subnet_id, tags, key_vault_id, admin_pwd_or_keyvault_secret_id,
 # deletion_protection, persistent_storage_resource_group, ns_provision, ns_resource_group_name,
+# np_provision, np_resource_group_name,
 # custom_image_id (also supplies the provisioner's image), blob_/keyvault_/appconfig_private_dns_zone_id.
 #
 # This file holds only what the wrapper does not know:
@@ -37,6 +38,8 @@
 #                                    set false to reference one that already exists.
 # create_ns_resource_group        - (OPTIONAL) Create the NeuralSearch appliance's resource group here, when
 #                                    ns_provision is true. Default = null: follows create_resource_group.
+# create_np_resource_group        - (OPTIONAL) Create the NeuralProtect appliance's resource group here, when
+#                                    np_provision is true. Default = null: follows create_resource_group.
 # state_storage_account_id        - (OPTIONAL) Storage account holding Terraform state when the wrapper
 #                                    uses an AzureAD-authenticated azurerm backend; grants the deployer
 #                                    Storage Blob Data Contributor on it.
@@ -59,6 +62,7 @@ operator_principal_ids         = {}
 grant_executor_operator_access = true
 create_resource_group          = true
 create_ns_resource_group       = null
+create_np_resource_group       = null
 state_storage_account_id       = null
 include_soft_delete_purge      = true
 name_suffix                    = null

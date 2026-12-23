@@ -525,6 +525,59 @@ variable "node_replacement_when_changed" {
   nullable    = true
 }
 
+variable "np_deletion_protection" {
+  description = "OPTIONAL: Protects the NeuralProtect appliance VM from deletion with a CanNotDelete management lock. While true, a destroy is refused: set it to false, run terraform apply, then destroy. Separate from deletion_protection, which covers the cluster."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "np_provision" {
+  description = "OPTIONAL: Deploy a Qumulo NeuralProtect appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see np_resource_group_name). The VM gets a public IP. Requires floating IPs (floating_ip_count), and does not work with air_gapped. See \"NeuralProtect\" in the README."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.np_provision || var.floating_ip_count > 0
+    error_message = "np_provision = true needs floating IPs, which NeuralProtect uses as the cluster's stable API address. Set floating_ip_count to 3 or more."
+  }
+
+  validation {
+    condition     = !var.np_provision || !coalesce(var.air_gapped, false)
+    error_message = "np_provision = true does not work with air_gapped = true: NeuralProtect needs a cluster that is registered with Qumulo Nexus."
+  }
+}
+
+variable "np_resource_group_name" {
+  description = "OPTIONAL: Resource group for the NeuralProtect appliance. Null keeps the provider default, <resource_group_name>-td. The provider creates the group if it does not exist; an existing group must be in the cluster's region. It must not be the cluster's resource group or the NeuralSearch one."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.np_resource_group_name == null || (can(regex("^[a-zA-Z0-9._()-]{1,90}$", var.np_resource_group_name)) && !endswith(coalesce(var.np_resource_group_name, "-"), "."))
+    error_message = "np_resource_group_name must be a valid Azure resource group name: 1-90 characters of letters, digits, periods, underscores, hyphens, or parentheses, not ending in a period."
+  }
+
+  validation {
+    condition     = lower(coalesce(var.np_resource_group_name, "-")) != lower(var.resource_group_name)
+    error_message = "np_resource_group_name must not be the cluster's resource_group_name: that group must stay dedicated to the cluster."
+  }
+
+  validation {
+    condition     = !var.ns_provision || lower(coalesce(var.np_resource_group_name, "${var.resource_group_name}-td")) != lower(coalesce(var.ns_resource_group_name, "${var.resource_group_name}-search"))
+    error_message = "np_resource_group_name and ns_resource_group_name must be different resource groups."
+  }
+}
+
+variable "np_vm_type" {
+  description = "OPTIONAL: Azure VM size for the NeuralProtect appliance. Null keeps the provider default, Standard_D4as_v5. A change resizes the VM in place, and scanning stops for about 5 to 10 minutes."
+  type        = string
+  default     = null
+  nullable    = true
+}
+
 variable "ns_allow_cidrs" {
   description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag."
   type        = list(string)

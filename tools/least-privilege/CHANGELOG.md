@@ -44,6 +44,12 @@ capacity-reservation and customer-vault grants were not part of that run.
   it rewrites a soft-deleted secret. Update disables old secret versions;
   delete removes the legacy admin-password secret.
 
+**Added: optional grants for NeuralProtect** (only when `np_provision` is set)
+- The Qumulo CNQ Deployer role on the appliance's resource group, with a
+  condition that lets the deployer assign and remove only Key Vault Secrets
+  User, and only for service principals. The role's actions and the condition on
+  the deployment resource group do not change. Not yet tested on a cluster.
+
 **Added: Qumulo CNQ Deployer Storage** (persistent-storage resource group,
 only when `persistent_storage_resource_group` is set)
 - `Microsoft.Network/networkInterfaces/read`, `privateEndpoints/read`,

@@ -18,6 +18,11 @@ locals {
   create_search_resource_group = coalesce(var.create_ns_resource_group, var.create_resource_group)
   search_resource_group_id     = !var.ns_provision ? null : (local.create_search_resource_group ? azurerm_resource_group.search[0].id : data.azurerm_resource_group.search[0].id)
 
+  #The NeuralProtect appliance's group. The provider's default name is <resource_group_name>-td.
+  protect_resource_group_name   = coalesce(var.np_resource_group_name, "${var.resource_group_name}-td")
+  create_protect_resource_group = coalesce(var.create_np_resource_group, var.create_resource_group)
+  protect_resource_group_id     = !var.np_provision ? null : (local.create_protect_resource_group ? azurerm_resource_group.protect[0].id : data.azurerm_resource_group.protect[0].id)
+
   persistent_storage_scope = var.persistent_storage_resource_group == null ? null : data.azurerm_resource_group.persistent_storage[0].id
 
   key_vault_scope = coalesce(var.key_vault_id, local.resource_group_id)
@@ -112,6 +117,27 @@ data "azurerm_resource_group" "search" {
     postcondition {
       condition     = lower(replace(self.location, " ", "")) == lower(replace(var.location, " ", ""))
       error_message = "The NeuralSearch resource group must be in the cluster's region: the provider creates the appliance in the group's region, and it needs the cluster's virtual network."
+    }
+  }
+}
+
+resource "azurerm_resource_group" "protect" {
+  count = var.np_provision && local.create_protect_resource_group ? 1 : 0
+
+  name     = local.protect_resource_group_name
+  location = var.location
+  tags     = var.tags
+}
+
+data "azurerm_resource_group" "protect" {
+  count = var.np_provision && !local.create_protect_resource_group ? 1 : 0
+
+  name = local.protect_resource_group_name
+
+  lifecycle {
+    postcondition {
+      condition     = lower(replace(self.location, " ", "")) == lower(replace(var.location, " ", ""))
+      error_message = "The NeuralProtect resource group must be in the cluster's region: the provider creates the appliance in the group's region, and it needs the cluster's virtual network."
     }
   }
 }
@@ -265,7 +291,7 @@ resource "azurerm_role_definition" "deployer" {
   scope       = local.resource_group_id
   description = local.role_permissions.deployer.description
 
-  assignable_scopes = compact([local.resource_group_id, local.search_resource_group_id])
+  assignable_scopes = compact([local.resource_group_id, local.search_resource_group_id, local.protect_resource_group_id])
 
   permissions {
     actions      = local.role_permissions.deployer.actions
@@ -403,6 +429,38 @@ locals {
      )
     )
   EOT
+
+  #On the NeuralProtect appliance's group the provider grants Key Vault Secrets User, on two secrets
+  #of the vault it creates there, to the appliance's own identity. That identity does not exist until
+  #then, so the condition names the role and the principal type, not the principal. The deployer
+  #already reads and writes secrets in this group.
+  key_vault_secrets_user_role_id = "4633458b-17de-408a-b874-0445c86b69e6"
+
+  deployer_protect_role_assignment_condition = <<-EOT
+    (
+     (
+      !(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})
+     )
+     OR
+     (
+      @Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.key_vault_secrets_user_role_id}}
+      AND
+      @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
+     )
+    )
+    AND
+    (
+     (
+      !(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})
+     )
+     OR
+     (
+      @Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.key_vault_secrets_user_role_id}}
+      AND
+      @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
+     )
+    )
+  EOT
 }
 
 resource "azurerm_role_assignment" "deployer_resource_group" {
@@ -442,6 +500,24 @@ resource "azurerm_role_assignment" "deployer_search" {
   skip_service_principal_aad_check = local.create_deployer_identity
 
   condition         = var.constrain_deployer_role_assignments ? local.deployer_role_assignment_condition : null
+  condition_version = var.constrain_deployer_role_assignments ? "2.0" : null
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+#The same role on the NeuralProtect appliance's resource group, under that group's own condition.
+resource "azurerm_role_assignment" "deployer_protect" {
+  count = var.np_provision ? 1 : 0
+
+  scope                            = local.protect_resource_group_id
+  role_definition_id               = local.role_definition_ids.deployer
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  condition         = var.constrain_deployer_role_assignments ? local.deployer_protect_role_assignment_condition : null
   condition_version = var.constrain_deployer_role_assignments ? "2.0" : null
 
   lifecycle {

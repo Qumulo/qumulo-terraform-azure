@@ -560,9 +560,8 @@ AND
   Without both identity IDs, the provider assigns several more roles (Virtual
   Machine Contributor, Network Contributor, a subnet-join role, storage roles),
   and the condition would block the deployment.
-- If you also deploy `qumulo_threat_detection_azure`, the provider grants Key
-  Vault Secrets User to the threat-detection appliance's identity. Add that role
-  and that principal to the condition.
+- NeuralProtect needs a different condition, on its own resource group only. See
+  "NeuralProtect" under "Optional grants".
 
 ## Step 8: Operator (human) read-only access
 
@@ -627,6 +626,17 @@ executor automatically; in the Portal, add yourself here.)
   `assignableScopes` of the step 3 role, and assign the role to the deployer
   there too, with the same condition as on the deployment resource group. The
   deployer cannot create the group itself.
+- **NeuralProtect** (wrapper `np_provision`): the appliance lives in a resource
+  group of its own, the wrapper's `np_resource_group_name` or by default
+  `<resource-group>-td`. Create that group if it does not exist, add it to the
+  `assignableScopes` of the step 3 role, and assign the role to the deployer
+  there too. Use the step 7 condition with two changes: replace the role ID with
+  `4633458b-17de-408a-b874-0445c86b69e6` (Key Vault Secrets User), and replace
+  both principal ID lines with `PrincipalType`, because the appliance's identity
+  does not exist yet:
+  `@Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}`,
+  and the same with `@Resource` in the delete part. Leave the condition on the
+  deployment resource group as it is.
 - **Capacity reservation group** (wrapper `capacity_reservation_group_id`):
   the provider places every new node VM in the group, which Azure authorizes
   as `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group.

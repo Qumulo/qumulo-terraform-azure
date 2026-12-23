@@ -76,6 +76,11 @@ output "endpoints" {
   }
 }
 
+output "neuralprotect_private_ip" {
+  description = "Private IP address of the NeuralProtect appliance. Null when np_provision is false."
+  value       = one(qumulo_threat_detection_azure.neuralprotect[*].private_ip)
+}
+
 output "neuralsearch_ui_url" {
   description = "HTTPS URL of the NeuralSearch web UI (private IP, self-signed certificate). Null when ns_provision is false."
   value       = one(qumulo_neuralsearch_azure.search[*].ui_url)

@@ -306,6 +306,36 @@ Password login is disabled. There are two ways in.
 
 `qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_resource_group_name` or `ssh_public_key_path` replaces the appliance. Changing `ns_vm_type` resizes it in place with qumulo provider 1.4.32 or later (search is down for about 5 to 10 minutes) and replaces it with earlier versions.
 
+## NeuralProtect (optional)
+
+Qumulo NeuralProtect is a single-VM appliance that scans the cluster for threats such as ransomware. The wrapper deploys it with the `qumulo_threat_detection_azure` provider resource (`neuralprotect.tf`). It is off by default.
+
+```hcl
+np_provision           = true
+np_deletion_protection = true
+np_resource_group_name = null # null keeps <resource_group_name>-td
+np_vm_type             = null # null keeps the provider default, Standard_D4as_v5
+```
+
+### Requirements
+
+- **A public IP must be allowed.** The provider always gives the appliance a public IP, which it uses for outbound traffic. A subscription with the Azure policy "Network interfaces should not have public IPs" set to deny refuses the appliance.
+- **Floating IPs.** The appliance uses one as the cluster's stable API address, so `floating_ip_count` must not be 0.
+- **Nexus.** The cluster must be registered with Qumulo Nexus, so `air_gapped` does not work with NeuralProtect.
+- **Terraform host to cluster.** The machine that runs Terraform must reach the cluster on TCP 8000 while it creates the appliance.
+- **Outbound from the appliance.** It needs HTTPS to Qumulo Nexus and Azure, and access to the Ubuntu package mirrors.
+- **Least privilege.** A deployer set up with [`tools/least-privilege`](tools/least-privilege/README.md) needs rights on the appliance's resource group: re-apply that module with `np_provision = true` first.
+
+### Access
+
+The dashboard and settings are in Qumulo Nexus: select the cluster, then the Threat Detection tab. The appliance's own admin password is the cluster's admin password at the time the appliance was created; changing `admin_pwd_or_keyvault_secret_id` later does not change it.
+
+Inbound traffic is limited to the `VirtualNetwork` service tag: the cluster VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute. The cluster's `allow_cidrs` is not applied here, because it would open every port of the appliance to those ranges, through its public IP if they are public.
+
+### Removing the appliance
+
+With `np_deletion_protection = true`, a destroy is refused. Set it to `false` and run `terraform apply`, then set `np_provision = false` and apply again, or destroy the deployment.
+
 ## Terraform Documentation
 
 > ℹ️ **Note:** Requirements, Inputs, and Outputs below are hand-maintained (this repository does not yet run `terraform-docs` in CI). Keep them in sync with `variables.tf` / `outputs.tf` when either changes.
@@ -365,6 +395,10 @@ Password login is disabled. There are two ways in.
 | <a name="input_node_count"></a> [node\_count](#input\_node\_count) | Number of nodes in the cluster. Valid values: 1 (single node), or 3-24. 2 is not supported, and 4 requires a single availability zone. | `number` | n/a | yes |
 | <a name="input_node_hooks_files"></a> [node\_hooks\_files](#input\_node\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into each node's boot script at pre\_run\_file / post\_run\_file anchors. Runs only on first boot. `override_file` replaces the entire node boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
 | <a name="input_node_replacement_when_changed"></a> [node\_replacement\_when\_changed](#input\_node\_replacement\_when\_changed) | OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Edit it to any new value (e.g. today's date, a short note) with no other change to force a full cluster replace: every node rebuilt one at a time, same `vm_type` and `node_count`. Use it to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Requires a provider version that ships `node_replacement_when_changed` on `qumulo_filesystem_azure`. | `string` | `null` | no |
+| <a name="input_np_deletion_protection"></a> [np\_deletion\_protection](#input\_np\_deletion\_protection) | OPTIONAL: Protects the NeuralProtect appliance VM from deletion with a CanNotDelete management lock. While true, a destroy is refused: set it to false, run terraform apply, then destroy. Separate from deletion\_protection, which covers the cluster. | `bool` | `true` | no |
+| <a name="input_np_provision"></a> [np\_provision](#input\_np\_provision) | OPTIONAL: Deploy a Qumulo NeuralProtect appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see np\_resource\_group\_name). The VM gets a public IP. Requires floating IPs (floating\_ip\_count), and does not work with air\_gapped. See "NeuralProtect" in the README. | `bool` | `false` | no |
+| <a name="input_np_resource_group_name"></a> [np\_resource\_group\_name](#input\_np\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralProtect appliance. Null keeps the provider default, <resource\_group\_name>-td. The provider creates the group if it does not exist; an existing group must be in the cluster's region. It must not be the cluster's resource group or the NeuralSearch one. | `string` | `null` | no |
+| <a name="input_np_vm_type"></a> [np\_vm\_type](#input\_np\_vm\_type) | OPTIONAL: Azure VM size for the NeuralProtect appliance. Null keeps the provider default, Standard\_D4as\_v5. A change resizes the VM in place, and scanning stops for about 5 to 10 minutes. | `string` | `null` | no |
 | <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag. | `list(string)` | `null` | no |
 | <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns\_resource\_group\_name). Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
 | <a name="input_ns_resource_group_name"></a> [ns\_resource\_group\_name](#input\_ns\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource\_group\_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group. | `string` | `null` | no |
@@ -402,6 +436,7 @@ Password login is disabled. There are two ways in.
 | <a name="output_deployment_unique_name"></a> [deployment\_unique\_name](#output\_deployment\_unique\_name) | Unique deployment identifier |
 | <a name="output_endpoint_ips"></a> [endpoint\_ips](#output\_endpoint\_ips) | Client-facing IPs. Floating IPs if configured, otherwise primary node IPs. |
 | <a name="output_endpoints"></a> [endpoints](#output\_endpoints) | Connection endpoints for various protocols |
+| <a name="output_neuralprotect_private_ip"></a> [neuralprotect\_private\_ip](#output\_neuralprotect\_private\_ip) | Private IP address of the NeuralProtect appliance. Null when np\_provision is false. |
 | <a name="output_neuralsearch_private_ip"></a> [neuralsearch\_private\_ip](#output\_neuralsearch\_private\_ip) | Private IP address of the NeuralSearch appliance. Null when ns_provision is false. |
 | <a name="output_neuralsearch_ui_url"></a> [neuralsearch\_ui\_url](#output\_neuralsearch\_ui\_url) | HTTPS URL of the NeuralSearch web UI (private IP, self-signed certificate). Null when ns_provision is false. |
 | <a name="output_neuralsearch_vm_id"></a> [neuralsearch\_vm\_id](#output\_neuralsearch\_vm\_id) | Azure resource ID of the NeuralSearch appliance VM. Null when ns_provision is false. |

@@ -260,8 +260,12 @@ here is configured for that subscription only).
 
 - Scale-up, node replacement, and destroy run under the same grants; destroy
   of the resource group itself is not granted (this module owns the group).
-- The optional threat-detection feature is not covered; it additionally needs
-  the AAD SSH extension and a dedicated vault.
+- NeuralProtect (`np_provision`) lives in its own resource group,
+  `np_resource_group_name` or by default `<resource_group_name>-td`. It works
+  like NeuralSearch below, with `create_np_resource_group`. The deployer's
+  condition there allows one role, Key Vault Secrets User, because the provider
+  grants it to the appliance's identity. The appliance has not been tested
+  under these grants yet.
 - NeuralSearch (`ns_provision`) lives in its own resource group,
   `ns_resource_group_name` or by default `<resource_group_name>-search`. This
   module creates that group and gives the deployer the same role there. For a
