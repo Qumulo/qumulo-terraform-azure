@@ -23,7 +23,9 @@ chain must therefore be **bash**, and the chain must remain valid when merged:
   diagnostics captures it. A waiting hook logs at least once a minute. While a
   `terraform apply` boots VMs with hooks wired, the wrapper tails those lines
   from every VM's boot-diagnostics serial log into the apply output
-  (hooks-watch.tf, needs the az CLI; `hooks_apply_watch = false` opts out). The
+  (hooks-watch.tf, needs the az CLI, plus curl for the bash edition, and
+  `virtualMachines/retrieveBootDiagnosticsData/action`, which tools/least-privilege
+  grants; `hooks_apply_watch = false` opts out). The
   watch runs under bash on Linux and macOS and under PowerShell on Windows;
   `hooks_watch_shell` overrides the choice. Outside an apply,
   `tools/hooks/watch-hooks.sh [<resource-group>]` or
