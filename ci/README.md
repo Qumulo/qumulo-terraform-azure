@@ -171,6 +171,12 @@ every provider. `.github/workflows/terraform-tests.yml` runs it on every pull re
 on the lowest Terraform version that `versions.tf` allows and on newer ones. `--minimum` prints that
 lowest version, and fails when the modules do not agree on it.
 
+It also runs `tools/upgrade/tests/tests-variables.sh current`, which fails when a variable changed in
+`variables.tf` without an entry in `tools/upgrade/variable-changes.json`, the list that the upgrade
+scripts read. List each change under `"unreleased"`, the last entry; the failure prints the lines to
+add. For a release, rename `"unreleased"` to the release's tag in the commit you tag; the next change
+to a variable adds a new `"unreleased"` entry at the end.
+
 ## `assignment-replacements.sh`
 
 `assignment-replacements.sh PLAN_JSON` fails when a plan replaces a role assignment delete-first.
