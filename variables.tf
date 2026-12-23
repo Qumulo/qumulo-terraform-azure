@@ -569,6 +569,14 @@ variable "nsg_allow_ingress_icmp" {
   default     = false
 }
 
+variable "package_url" {
+  description = "OPTIONAL: URL of the qumulo-core package the nodes install, in place of the one Qumulo Nexus serves for cluster_version. The nodes download it directly, so the cluster's subnet must reach the URL. Requires cluster_version. Setting it also skips the plan-time check that cluster_version is a released version. A presigned URL carries a credential, so the value is sensitive here and reaches the provider's write-only package_url, which never stores it in state."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+}
+
 variable "persistent_storage_resource_group" {
   description = "OPTIONAL: For clusters adopted from azure-terraform-cnq only: the resource group where that cluster's persistent storage accounts already live, when it differs from resource_group_name. It does not place anything: a new cluster's storage accounts and Key Vault are always created in resource_group_name. Leave it null for a new cluster; setting it there makes later updates and destroy look for the accounts in the wrong group and refuse to run."
   type        = string
