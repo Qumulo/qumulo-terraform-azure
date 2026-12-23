@@ -1,0 +1,2 @@
+# hook-line-endings.tftest.hcl needs the Windows line endings.
+crlf-hook.sh -text

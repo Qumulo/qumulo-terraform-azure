@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Tests for the node-tags step of ci/lifecycle.sh.
 #
-# Each case runs the whole script with fakes of az, git, terraform, setsid, sleep and date on PATH, and the
-# one step. The fake `az vm|network nic|disk list -o json` answers from <group>.<vm|nic|disk> in the case
-# directory; the listing of node VM ids answers from ids, or from ids.after once node_tags is applied.
+# Each case runs the whole script with fakes of az, curl, ip, git, terraform, setsid, sleep and date on
+# PATH, and the one step. The fake `az vm|network nic|disk list -o json` answers from
+# <group>.<vm|nic|disk> in the case directory, and the listing of node VM ids from ids. Once node_tags
+# is applied, NICs and node VM ids answer from the same name with .after, where that file exists.
 #
 # Usage: ci/tests/test-node-tags.sh
-# Needs only bash, coreutils, grep, sed, awk, pkill, curl and jq. Exit 0 when every check passes, 1 otherwise.
+# Needs only bash, coreutils, grep, sed, awk, pkill and jq. Exit 0 when every check passes, 1 otherwise.
 set -uo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,7 +24,10 @@ case "$*" in
     f=ids; [ -f "$CASE/vars" ] && grep -q '^node_tags' "$CASE/vars" && [ -f "$CASE/ids.after" ] && f=ids.after
     cat "$CASE/$f" ;;
   "vm list "*) cat "$CASE/$4.vm" ;;
-  "network nic list "*) cat "$CASE/$5.nic" ;;
+  "network nsg list "*) echo '[{"name": "lpm3f-1-nsg", "securityRules": [{"name": "AllowRestAPI", "access": "Allow", "sourceAddressPrefixes": ["10.240.0.0/24"]}]}]' ;;
+  "network nic list "*)
+    f=$5.nic; [ -f "$CASE/vars" ] && grep -q '^node_tags' "$CASE/vars" && [ -f "$CASE/$f.after" ] && f=$f.after
+    cat "$CASE/$f" ;;
   "disk list "*) cat "$CASE/$4.disk" ;;
   "group exists "*) echo true ;;
   "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
@@ -31,6 +35,10 @@ case "$*" in
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 EOF
+# The network-access check runs before the step: a runner outside the allowed range that can connect.
+# shellcheck disable=SC2016  # the fake expands this, not this script
+printf '#!/bin/sh\necho "$4 via 10.240.1.1 dev eth0 src 10.240.1.4 uid 1000"\n' >"$fakebin/ip"
+printf '#!/bin/sh\nexit 0\n' >"$fakebin/curl"
 cat >"$fakebin/git" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
@@ -65,7 +73,8 @@ check() { # $1 what, $2 want, $3 got
 }
 d=lpm3f-1
 vm() { jq -n --arg n "$1" --arg t "$2" '{name: $n, tags: {ci_window: $t}}'; }
-nic() { jq -n --arg n "$1" --arg t "$2" '{name: ($n + "-nic"), virtualMachine: {id: ("/x/virtualMachines/" + $n)}, tags: {ci_window: $t}}'; }
+nic() { jq -n --arg n "$1" --arg t "$2" '{name: ($n + "-nic"), virtualMachine: {id: ("/x/virtualMachines/" + $n)},
+  ipConfigurations: [{primary: true, privateIPAddress: "10.240.0.5"}], tags: {ci_window: $t}}'; }
 disk() { jq -n --arg n "$1" --arg t "$2" '{name: ($n + "-osdisk"), managedBy: ("/x/virtualMachines/" + $n), tags: {ci_window: $t}}'; }
 put() { jq -s . >"$CASE/$1"; }
 new_case() { # a cluster of three nodes and a NeuralSearch VM, tagged as it should be
@@ -147,7 +156,7 @@ run
 check stdout "$(failed 'tags could not be read')" "$out"
 
 new_case nics-not-readable
-echo '[]' >"$CASE/main.nic"
+echo '[]' >"$CASE/main.nic.after"
 run
 check stdout "$(failed 'tags could not be read')" "$out"
 

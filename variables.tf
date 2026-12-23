@@ -67,7 +67,7 @@ variable "air_gapped" {
 }
 
 variable "allow_cidrs" {
-  description = "OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided."
+  description = "OPTIONAL: CIDR blocks allowed to access the cluster, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Defaults to the cluster subnet's address prefixes. Doesn't block other clients on those networks: see \"Limiting which networks can reach the cluster\" in the README."
   type        = list(string)
   default     = null
   nullable    = true
@@ -533,7 +533,7 @@ variable "node_tags" {
 }
 
 variable "ns_allow_cidrs" {
-  description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag."
+  description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Null adds no other ranges."
   type        = list(string)
   default     = null
   nullable    = true
