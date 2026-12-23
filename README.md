@@ -39,20 +39,19 @@ module "cloud_native_qumulo" {
   location              = "eastus2"
   resource_group_name   = "rg-qumulo"
   subnet_id             = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
-  vm_type                = "Standard_L8s_v4"
+  vm_type               = "Standard_L8s_v4"
   azure_subscription_id = "00000000-0000-0000-0000-000000000000"
+  ssh_public_key_id     = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.Compute/sshPublicKeys/my-ssh-key"
 
   #------------OPTIONAL------------------
-  allow_cidrs                 = null
-  availability_zones          = ["1", "2", "3"]
-  azure_environment           = "public"
-  cluster_node_identity_id    = null
-  custom_image_id             = null
-  key_vault_id                = null
-  provisioner_custom_image_id = null
-  provisioner_identity_id     = null
-  provisioner_vm_type         = null
-  ssh_public_key_path         = null
+  allow_cidrs              = null
+  availability_zones       = ["1", "2", "3"]
+  azure_environment        = "public"
+  cluster_node_identity_id = null
+  custom_image_id          = null
+  key_vault_id             = null
+  provisioner_identity_id  = null
+  provisioner_vm_type      = null
   tags = {
     owner        = "owner"
     department   = "department"
@@ -69,13 +68,13 @@ module "cloud_native_qumulo" {
   deletion_protection             = true
 
   #------------OPTIONAL------------------
-  cluster_version          = null
-  floating_ip_count        = 3
-  nexus_registration_key   = null
-  provider_timeout_minutes = 30
-  storage_class            = null
-  storage_replication_type = null
-  soft_capacity_limit_tb   = null
+  cluster_version                       = null
+  floating_ip_count                     = 3
+  nexus_api_token_or_keyvault_secret_id = null
+  provider_timeout_minutes              = 30
+  storage_class                         = null
+  storage_replication_type              = null
+  soft_capacity_limit_tb                = null
 }
 
 output "outputs_cloud_native_qumulo" {
@@ -84,6 +83,69 @@ output "outputs_cloud_native_qumulo" {
 ```
 
 ---
+
+## SSH access to cluster nodes
+
+Every node VM has a `qumulo` login, and the provider installs the SSH public key you supply on it. The key is installed only on nodes the provider creates, so set it before the first apply, or before a node replacement, for the key to land on those nodes.
+
+Supply the public key as an Azure SSH key resource (`Microsoft.Compute/sshPublicKeys`), the public key Azure stores for you, through `ssh_public_key_id`. This is the counterpart of `ec2_key_pair` in the AWS wrapper: the cloud holds the public key, and the private key stays wherever you keep it. Azure never stores the private key. The older `ssh_public_key_path`, a public key file on the host running Terraform, remains for configurations that already use it. One of the two is required: a plan with neither is refused, so no node is ever built without a key.
+
+### Using an Azure SSH key
+
+Generate a new key pair, which saves the private key on your machine:
+
+```sh
+az sshkey create --name <name> --resource-group <rg>
+```
+
+Or register a public key you already have:
+
+```sh
+az sshkey create --name <name> --resource-group <rg> --public-key "@~/.ssh/id_rsa.pub"
+```
+
+The Azure portal offers both under **SSH keys**. Then point the wrapper at the resource:
+
+```hcl
+ssh_public_key_id = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>"
+```
+
+`az sshkey show --name <name> --resource-group <rg> --query id -o tsv` prints the ID. The key must be in `azure_subscription_id`, and the identity running Terraform needs `Microsoft.Compute/sshPublicKeys/read` on it: the Reader role carries it, and `tools/least-privilege` grants the deployer Reader on the key when you pass it the same `ssh_public_key_id`. Terraform reads the key during `plan`, so a missing grant fails the plan before anything is created, with Azure's `AuthorizationFailed` naming the action and the key. If your team keeps private keys in Azure Key Vault, store it there as a secret with `az keyvault secret set --file`; that is also the form Azure Bastion reads for Key Vault logins. Log in with `ssh -i <private key> qumulo@<node-ip>`.
+
+### Changing or rotating the key
+
+The key is written into each node VM's OS profile only when the VM is created. These changes all reach the plan as an in-place update to `qumulo_filesystem_azure`, never a replacement:
+- pointing `ssh_public_key_id` at a different key
+- replacing the public key stored in the same SSH key resource (Terraform re-reads it at every plan)
+- switching between `ssh_public_key_id` and `ssh_public_key_path`
+
+The nodes that already exist keep the old key. Only nodes built afterwards get the new one: scale-out, in-service node replacement, and each provisioner run.
+
+To rotate the key on running nodes, update the configuration and push the new key to each node:
+
+1. Point `ssh_public_key_id` at the new key, or update the public key in the existing SSH key resource, and run `terraform apply`. The apply changes no VMs, but from then on every node built by scale-out or replacement gets the new key.
+   If you deploy with `tools/least-privilege`, first re-apply it with `ssh_public_key_id` set to the new key. The deployer can read only the key the module last granted, so without this the wrapper plan fails. Updating the public key inside the same SSH key resource needs no re-apply.
+2. Push the new public key to each existing node. Either option works:
+   - **Azure CLI.** This uses the VMAccess extension and needs no SSH session:
+     ```sh
+     az vm user update --resource-group <deployment-rg> --name <node-vm> \
+       --username qumulo --ssh-key-value "$(az sshkey show -g <rg> -n <new-key> --query publicKey -o tsv)"
+     ```
+     This appends the key to `/home/qumulo/.ssh/authorized_keys`; the existing key keeps working. It takes about 30 seconds per node VM, with no reboot. The VMAccess extension stays on the VM afterwards, but the provider ignores it: it adds no plan diff and does not block destroy.
+   - **SSH, using the old key.** Append the new public key to `~qumulo/.ssh/authorized_keys` on each node.
+3. Check that the new private key logs in to every node: `ssh -i <new private key> qumulo@<node-ip>`.
+4. Remove the old public key from `authorized_keys` on each node, by editing the file over SSH. Keep the old private key until this step is done.
+
+Both options are changes on the hosts, outside Terraform. Nothing in the plan records them, so keep the configuration pointing at the key the nodes actually carry.
+
+Replacing the nodes is the alternative when you would rather not touch the VMs directly. Change `node_replacement_when_changed` in the same apply as the key:
+
+```hcl
+ssh_public_key_id             = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<new-key>"
+node_replacement_when_changed = "2026-12-15-ssh-key-rotation"
+```
+
+The provider builds a full set of new nodes, moves cluster membership to them in one step, then deletes the old nodes. The cluster stays in service and keeps its data. It is much heavier, though: it takes as long as a fleet roll and changes node IP addresses, so clients should use floating IPs. If you do neither, a later scale-out leaves the cluster with some nodes on each key.
 
 ## Private networking (post-deployment)
 
@@ -157,12 +219,74 @@ The subnet's Microsoft.Storage and Microsoft.KeyVault service endpoints stay req
 mode: a private endpoint changes nothing about traffic until DNS points at it, so deployment and
 scale-up traffic ride the service-endpoint path until the records exist.
 
+When your own platform automation, not this wrapper, adds private endpoints and DNS records to the
+deployment's services after the provider creates them and then disables public access, wire
+`hooks/wait-for-private-endpoints.sh` as the provisioner pre_run hook: it holds cluster create until
+the names of the services you list at its top (storage and Key Vault by default) resolve to private
+addresses. Do not list services
+whose endpoints the `create_*_private_endpoint` flags create -- those endpoints only appear after
+the cluster, so the hook would wait until the create timeout. See `hooks/readme.md`.
+
 Capacity scale-ups on the Azure DNS path extend everything in one apply: the provider adds
 accounts and (last) their endpoints, the wrapper adds their records and, if lockdown is on, locks
 the new accounts down. On the external-DNS path, a scale-up refreshes
 the `private_endpoints` output; publish the new entries to your DNS, then lock the new account
 down from your own tooling -- the new account stays reachable through the subnet's service
 endpoint until you do.
+
+## NeuralSearch (optional)
+
+Qumulo NeuralSearch is a single-VM search appliance that indexes the files on this cluster. The wrapper deploys it with the `qumulo_neuralsearch_azure` provider resource (`neuralsearch.tf`), which needs qumulo provider 1.4.26 or later. It is off by default.
+
+### Enabling
+
+Set these variables in `terraform.tfvars`. See `examples/azure-neuralsearch.tf` for a complete example.
+
+```hcl
+ns_provision           = true
+ns_resource_group_name = null # null keeps <resource_group_name>-search
+ns_allow_cidrs         = null # null keeps the VirtualNetwork service tag
+ns_vm_type             = null # null keeps the provider default, Standard_D16as_v5
+```
+
+`ns_allow_cidrs` sets which CIDR blocks may reach the UI on TCP 443. The default `VirtualNetwork` service tag covers the cluster VNet, peered VNets, and on-premises ranges connected through VPN or ExpressRoute. Setting CIDRs replaces the tag. The appliance has no public IP.
+
+### Networking requirements
+
+- **Outbound HTTPS at first boot.** The appliance downloads and installs everything on first boot. The subnet must allow outbound HTTPS (typically through a NAT gateway) to `qumulo-neuralsearch.s3.us-west-2.amazonaws.com`, `get.docker.com`, `download.docker.com`, `public.ecr.aws`, and the Ubuntu package mirrors. Without it the appliance never finishes bootstrapping and the apply waits until the provider timeout.
+- **Azure agent connectivity.** The provider checks first boot by running a command on the VM through Azure Run Command, so the VM needs its normal Azure agent connectivity.
+- **Appliance to cluster.** The appliance reaches the cluster on TCP 8000 (the Qumulo REST API) and over NFS. The default cluster `allow_cidrs` (the subnet's address prefixes) already covers this because the appliance sits in the same subnet. If you set `allow_cidrs` explicitly, make sure it includes the subnet.
+
+### Resource group
+
+The appliance is created in its own resource group, `<resource_group_name>-search` unless you set `ns_resource_group_name`. The provider creates the group if it does not exist, and never changes or deletes one that does. An existing group must be in the cluster's region, because the appliance is created in the group's region. The cluster resource group must stay dedicated to the cluster (see the floating-IP reconciler note in `main.tf`), so the wrapper refuses it here. A deployer set up with [`tools/least-privilege`](tools/least-privilege/README.md) needs rights on this group too: re-apply that module with `ns_provision = true` first. Deletion protection follows `deletion_protection`. When it is `true`, the appliance VM carries a CanNotDelete lock and `terraform destroy` is refused until you set it to `false` and apply.
+
+### Cost
+
+The appliance has a 1 TiB Premium SSD OS disk. The provider raises it to the P50 performance tier, and Azure bills it at the P50 rate. The default VM size, Standard_D16as_v5, has 16 vCPU and 64 GiB of memory.
+
+### Accessing the appliance
+
+Password login is disabled. There are two ways in.
+
+- **Azure Run Command.** The VM name is the last segment of the `neuralsearch_vm_id` output.
+
+  ```bash
+  az vm run-command invoke --resource-group <cluster_rg>-search --name <vm-name> \
+    --command-id RunShellScript --scripts "systemctl status neuralsearch"
+  ```
+
+- **SSH.** Set `ssh_public_key_path` and connect as `qsadmin` from inside the VNet. Without `ssh_public_key_path` there is no SSH access.
+
+### First-boot setup
+
+1. Open the `neuralsearch_ui_url` output in a browser. The UI presents a self-signed certificate at first, so expect a certificate warning.
+2. In the setup wizard, enter the cluster REST endpoint (`https://<cluster-ip>:8000`), an API key, and the NFS export host. Terraform does not pass cluster credentials to the appliance. The search index is stored on the cluster in the `/.neuralsearch` NFS export.
+3. Sign in with a cluster account (password or SSO) that holds the Administrators or Observers role.
+
+### Limitations
+
+`qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_resource_group_name` or `ssh_public_key_path` replaces the appliance. Changing `ns_vm_type` resizes it in place with qumulo provider 1.4.32 or later (search is down for about 5 to 10 minutes) and replaces it with earlier versions.
 
 ## Terraform Documentation
 
@@ -177,7 +301,7 @@ endpoint until you do.
 | <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | >= 3.0 |
 | <a name="requirement_null"></a> [null](#requirement\_null) | >= 3.1 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 3.1 |
-| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.15 |
+| <a name="requirement_qumulo"></a> [qumulo](#requirement\_qumulo) | >= 1.4.26 |
 
 ## Inputs
 
@@ -191,6 +315,7 @@ endpoint until you do.
 | <a name="input_azure_environment"></a> [azure\_environment](#input\_azure\_environment) | OPTIONAL: Azure cloud environment (`"public"` or `"usgovernment"`) for the qumulo, azurerm, and azapi providers. | `string` | `"public"` | no |
 | <a name="input_azure_subscription_id"></a> [azure\_subscription\_id](#input\_azure\_subscription\_id) | Azure subscription ID. Required -- the qumulo provider only falls back to the `ARM_SUBSCRIPTION_ID` environment variable, not the active Azure CLI context, so `az login` alone is not sufficient. | `string` | n/a | yes |
 | <a name="input_blob_private_dns_zone_id"></a> [blob\_private\_dns\_zone\_id](#input\_blob\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.blob.core.windows.net` (public) / `privatelink.blob.core.usgovcloudapi.net` (US Gov) private DNS zone; the wrapper creates one A record per storage-account private endpoint. Requires `create_storage_private_endpoint`; same subscription as the Key Vault zone. Leave null on the external-DNS (e.g. Infoblox) path. | `string` | `null` | no |
+| <a name="input_capacity_reservation_group_id"></a> [capacity\_reservation\_group\_id](#input\_capacity\_reservation\_group\_id) | OPTIONAL: Full resource ID of an Azure capacity reservation group (`/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/capacityReservationGroups/<name>`, case-insensitive). Every node VM the provider creates after this is set -- cluster create, scale-out, and node replacement -- is associated with the group, and Azure matches each to the group's reservation for its VM size and availability zone. Existing nodes are never re-associated, so adding, changing, or removing this is an in-place change that only affects node VMs created later. The group needs a reservation for the cluster's `vm_type` in each availability zone the cluster uses, and changing `vm_type` needs a reservation for the new size first. The provisioner VM never uses the group. The deploying identity needs `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group. Requires provider 1.4.26 or later. | `string` | `null` | no |
 | <a name="input_cluster_fqdn"></a> [cluster\_fqdn](#input\_cluster\_fqdn) | OPTIONAL: Fully qualified domain name for Qumulo Core authoritative DNS. When set, the cluster answers DNS queries with floating IPs. | `string` | `null` | no |
 | <a name="input_cluster_name"></a> [cluster\_name](#input\_cluster\_name) | Name of the Qumulo cluster as it appears in qfsd and the UI (2-15 characters; case preserved; dash allowed if not first or last character). | `string` | n/a | yes |
 | <a name="input_cluster_node_identity_id"></a> [cluster\_node\_identity\_id](#input\_cluster\_node\_identity\_id) | OPTIONAL: Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one. | `string` | `null` | no |
@@ -201,13 +326,15 @@ endpoint until you do.
 | <a name="input_create_appconfig_private_endpoint"></a> [create\_appconfig\_private\_endpoint](#input\_create\_appconfig\_private\_endpoint) | OPTIONAL: Private endpoint for the App Configuration store; leave false to keep it on its public endpoint -- see [Private networking (post-deployment)](#private-networking-post-deployment). Conflicts with the LEGACY `private_link_*` / `disable_*` variables. | `bool` | `false` | no |
 | <a name="input_create_keyvault_private_endpoint"></a> [create\_keyvault\_private\_endpoint](#input\_create\_keyvault\_private\_endpoint) | OPTIONAL: Private endpoint for the Key Vault -- see [Private networking (post-deployment)](#private-networking-post-deployment). Conflicts with `key_vault_id` and the LEGACY `private_link_*` / `disable_*` variables. | `bool` | `false` | no |
 | <a name="input_create_storage_private_endpoint"></a> [create\_storage\_private\_endpoint](#input\_create\_storage\_private\_endpoint) | OPTIONAL: Private endpoints for the cluster's storage accounts (one per account) -- see [Private networking (post-deployment)](#private-networking-post-deployment). Conflicts with the LEGACY `private_link_*` / `disable_*` variables. | `bool` | `false` | no |
-| <a name="input_custom_image_id"></a> [custom\_image\_id](#input\_custom\_image\_id) | OPTIONAL: Custom VM image resource ID for cluster nodes. If omitted, the default Qumulo image (Ubuntu) is used. | `string` | `null` | no |
+| <a name="input_custom_image_id"></a> [custom\_image\_id](#input\_custom\_image\_id) | OPTIONAL: Custom VM image resource ID for cluster nodes. Also supplies the provisioner's image -- there is no separate provisioner\_custom\_image\_id. If omitted, the default Qumulo image (Ubuntu) is used. | `string` | `null` | no |
 | <a name="input_deletion_protection"></a> [deletion\_protection](#input\_deletion\_protection) | Protects the cluster's VMs and storage accounts from deletion with CanNotDelete management locks. | `bool` | `true` | no |
 | <a name="input_deployment_name"></a> [deployment\_name](#input\_deployment\_name) | Lowercase seed for Azure resource names (2-15 characters: lowercase letters, digits, interior hyphens). | `string` | n/a | yes |
 | <a name="input_disable_appconfig_public_network_access"></a> [disable\_appconfig\_public\_network\_access](#input\_disable\_appconfig\_public\_network\_access) | LEGACY: Disable public network access to the App Configuration instance the provider creates. Requires `private_link_appconfig_dns_zone_id`. Superseded by the `create_*_private_endpoint` variables + `disable_public_network_access_post_deploy`. | `bool` | `null` | no |
 | <a name="input_disable_keyvault_public_network_access"></a> [disable\_keyvault\_public\_network\_access](#input\_disable\_keyvault\_public\_network\_access) | LEGACY: Disable public network access to the Key Vault the provider creates. Requires `private_link_keyvault_dns_zone_id`. Superseded by the `create_*_private_endpoint` variables + `disable_public_network_access_post_deploy`. | `bool` | `null` | no |
 | <a name="input_disable_public_network_access_post_deploy"></a> [disable\_public\_network\_access\_post\_deploy](#input\_disable\_public\_network\_access\_post\_deploy) | OPTIONAL: Disable public access, as the last step of the apply, on each service whose `create_*_private_endpoint` flag is set. Azure DNS path only (each enabled service needs its zone ID); external-DNS callers lock down from their own tooling via the `private_endpoints` output. | `bool` | `false` | no |
 | <a name="input_floating_ip_count"></a> [floating\_ip\_count](#input\_floating\_ip\_count) | OPTIONAL: Number of floating IPs to assign to the cluster. Must be 0 (disabled) or between 3 and 100. Requires networking\_mode "host\_managed". Once a count has been applied, omitting this attribute keeps the previous value -- set it to 0 explicitly to remove floating IPs. | `number` | `3` | no |
+| <a name="input_hooks_apply_watch"></a> [hooks\_apply\_watch](#input\_hooks\_apply\_watch) | OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' "[<hook\_name>] ..." lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out. | `bool` | `true` | no |
+| <a name="input_hooks_watch_shell"></a> [hooks\_watch\_shell](#input\_hooks\_watch\_shell) | OPTIONAL: Which shell runs the apply-side hook watch (see hooks\_apply\_watch): `"bash"` on Linux and macOS, `"powershell"` (Windows PowerShell 5.1) or `"pwsh"` (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise. | `string` | `null` | no |
 | <a name="input_key_vault_id"></a> [key\_vault\_id](#input\_key\_vault\_id) | OPTIONAL: Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one. | `string` | `null` | no |
 | <a name="input_keyvault_private_dns_zone_id"></a> [keyvault\_private\_dns\_zone\_id](#input\_keyvault\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.vaultcore.azure.net` (public) / `privatelink.vaultcore.usgovcloudapi.net` (US Gov) private DNS zone; the wrapper creates the Key Vault endpoint's A record. Requires `create_keyvault_private_endpoint`; same subscription as the blob zone. Leave null on the external-DNS path. | `string` | `null` | no |
 | <a name="input_location"></a> [location](#input\_location) | Azure region for deployment | `string` | n/a | yes |
@@ -215,20 +342,23 @@ endpoint until you do.
 | <a name="input_marketplace_image"></a> [marketplace\_image](#input\_marketplace\_image) | OPTIONAL: Azure Marketplace image specification for cluster nodes. | `list(object({ publisher = string, offer = string, sku = string, version = string }))` | `null` | no |
 | <a name="input_naming"></a> [naming](#input\_naming) | OPTIONAL: Custom naming templates for Azure resources. | `list(object({ storage_account = optional(string), vm_name = optional(string) }))` | `null` | no |
 | <a name="input_networking_mode"></a> [networking\_mode](#input\_networking\_mode) | OPTIONAL: Network management mode for cluster nodes ("host\_managed" default or "qumulo\_managed"). | `string` | `null` | no |
-| <a name="input_nexus_account_id"></a> [nexus\_account\_id](#input\_nexus\_account\_id) | OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Only relevant when nexus\_api\_token is set; omit to let the provider auto-resolve the organization from the token's binding. | `number` | `null` | no |
-| <a name="input_nexus_api_token"></a> [nexus\_api\_token](#input\_nexus\_api\_token) | OPTIONAL: Qumulo Nexus API token. When set, the provider auto-mints nexus\_registration\_key and onboards new clusters to Nexus Fleet automatically; any value supplied to nexus\_registration\_key is ignored. Leave null (with nexus\_registration\_key) to skip Nexus onboarding entirely. | `string` | `null` | no |
-| <a name="input_nexus_registration_key"></a> [nexus\_registration\_key](#input\_nexus\_registration\_key) | OPTIONAL: (Deprecated) Qumulo Nexus registration key for remote support. Ignored when nexus\_api\_token is set on the provider. | `string` | `null` | no |
+| <a name="input_nexus_account_id"></a> [nexus\_account\_id](#input\_nexus\_account\_id) | OPTIONAL: Qumulo Nexus organization ID to onboard newly-created clusters to. Omit to let the provider auto-resolve the organization from the token's binding. | `number` | `null` | no |
+| <a name="input_nexus_api_token_or_keyvault_secret_id"></a> [nexus\_api\_token\_or\_keyvault\_secret\_id](#input\_nexus\_api\_token\_or\_keyvault\_secret\_id) | REQUIRED unless QUMULO\_NEXUS\_API\_TOKEN is set in the environment: the qumulo provider refuses to run without a Nexus API token (since provider 1.4.24). Qumulo Nexus API token, provided as plaintext, an Azure Key Vault secret resource ID, or a Key Vault secret URI -- resolved the same way as `admin_pwd_or_keyvault_secret_id`. The provider auto-mints a per-cluster Nexus registration key and onboards new clusters to Nexus Fleet automatically. Null is accepted only so the token can come from QUMULO\_NEXUS\_API\_TOKEN instead; with neither, plan fails with "Missing Nexus API token". | `string` | `null` | no |
 | <a name="input_node_count"></a> [node\_count](#input\_node\_count) | Number of nodes in the cluster. Valid values: 1 (single node), or 3-24. 2 is not supported, and 4 requires a single availability zone. | `number` | n/a | yes |
 | <a name="input_node_hooks_files"></a> [node\_hooks\_files](#input\_node\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into each node's boot script at pre\_run\_file / post\_run\_file anchors. Runs only on first boot. `override_file` replaces the entire node boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
+| <a name="input_node_replacement_when_changed"></a> [node\_replacement\_when\_changed](#input\_node\_replacement\_when\_changed) | OPTIONAL: A pure change-trigger, not a real setting -- the value itself is never inspected. Edit it to any new value (e.g. today's date, a short note) with no other change to force a full cluster replace: every node rebuilt one at a time, same `vm_type` and `node_count`. Use it to pick up a disk-layout or tunable fix that only applies to newly-built nodes. Requires a provider version that ships `node_replacement_when_changed` on `qumulo_filesystem_azure`. | `string` | `null` | no |
+| <a name="input_ns_allow_cidrs"></a> [ns\_allow\_cidrs](#input\_ns\_allow\_cidrs) | OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag. | `list(string)` | `null` | no |
+| <a name="input_ns_provision"></a> [ns\_provision](#input\_ns\_provision) | OPTIONAL: Deploy a Qumulo NeuralSearch appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see ns\_resource\_group\_name). Requires qumulo provider 1.4.26 or later. | `bool` | `false` | no |
+| <a name="input_ns_resource_group_name"></a> [ns\_resource\_group\_name](#input\_ns\_resource\_group\_name) | OPTIONAL: Resource group for the NeuralSearch appliance. Null keeps the provider default, <resource\_group\_name>-search. The provider creates the group if it does not exist; an existing group must be in the cluster's region. Changing it replaces the appliance. It must not be the cluster's resource group. | `string` | `null` | no |
+| <a name="input_ns_vm_type"></a> [ns\_vm\_type](#input\_ns\_vm\_type) | OPTIONAL: Azure VM size for the NeuralSearch appliance. Null keeps the provider default, Standard_D16as_v5. | `string` | `null` | no |
 | <a name="input_nsg_allow_ingress_icmp"></a> [nsg\_allow\_ingress\_icmp](#input\_nsg\_allow\_ingress\_icmp) | OPTIONAL: Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics. | `bool` | `false` | no |
-| <a name="input_persistent_storage_resource_group"></a> [persistent\_storage\_resource\_group](#input\_persistent\_storage\_resource\_group) | OPTIONAL: Resource group containing persistent storage accounts and Key Vault, if different from resource\_group\_name. | `string` | `null` | no |
+| <a name="input_persistent_storage_resource_group"></a> [persistent\_storage\_resource\_group](#input\_persistent\_storage\_resource\_group) | OPTIONAL: For clusters adopted from azure-terraform-cnq only: the resource group where that cluster's persistent storage accounts already live, when it differs from resource\_group\_name. It does not place anything: a new cluster's storage accounts and Key Vault are always created in resource\_group\_name. Leave it null for a new cluster; setting it there makes later updates and destroy look for the accounts in the wrong group and refuse to run. | `string` | `null` | no |
 | <a name="input_private_link_appconfig_dns_zone_id"></a> [private\_link\_appconfig\_dns\_zone\_id](#input\_private\_link\_appconfig\_dns\_zone\_id) | LEGACY: Resource ID of the privatelink.azconfig.io private DNS zone; the provider creates the App Configuration private endpoint bound to it during deployment. Superseded by the `create_*_private_endpoint` variables. | `string` | `null` | no |
 | <a name="input_private_link_keyvault_dns_zone_id"></a> [private\_link\_keyvault\_dns\_zone\_id](#input\_private\_link\_keyvault\_dns\_zone\_id) | LEGACY: Resource ID of the privatelink.vaultcore.azure.net private DNS zone; the provider creates the Key Vault private endpoint bound to it during deployment. Superseded by the `create_*_private_endpoint` variables. | `string` | `null` | no |
 | <a name="input_provider_create_timeout_minutes"></a> [provider\_create\_timeout\_minutes](#input\_provider\_create\_timeout\_minutes) | OPTIONAL: Timeout override (in minutes) for cluster creation. Defaults to provider\_timeout\_minutes if unset. The provider's own built-in default (used only if the whole timeouts block were omitted) is 90 minutes. | `number` | `null` | no |
 | <a name="input_provider_delete_timeout_minutes"></a> [provider\_delete\_timeout\_minutes](#input\_provider\_delete\_timeout\_minutes) | OPTIONAL: Timeout override (in minutes) for cluster deletion. Defaults to provider\_timeout\_minutes if unset. The provider's own built-in default (used only if the whole timeouts block were omitted) is 30 minutes. | `number` | `null` | no |
 | <a name="input_provider_timeout_minutes"></a> [provider\_timeout\_minutes](#input\_provider\_timeout\_minutes) | The default timeout (in minutes) applied to any of create/update/delete not individually overridden by provider\_create\_timeout\_minutes / provider\_update\_timeout\_minutes / provider\_delete\_timeout\_minutes. | `number` | `30` | no |
 | <a name="input_provider_update_timeout_minutes"></a> [provider\_update\_timeout\_minutes](#input\_provider\_update\_timeout\_minutes) | OPTIONAL: Timeout override (in minutes) for cluster updates (e.g. scaling, vm\_type changes). Defaults to provider\_timeout\_minutes if unset. The provider's own built-in default (used only if the whole timeouts block were omitted) is 60 minutes. | `number` | `null` | no |
-| <a name="input_provisioner_custom_image_id"></a> [provisioner\_custom\_image\_id](#input\_provisioner\_custom\_image\_id) | OPTIONAL: Custom VM image resource ID for the provisioner instance. Defaults to the default Qumulo image. | `string` | `null` | no |
 | <a name="input_provisioner_hooks_files"></a> [provisioner\_hooks\_files](#input\_provisioner\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into the provisioner's boot script at pre\_run\_file / post\_run\_file anchors. `override_file` replaces the entire provisioner boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
 | <a name="input_provisioner_identity_id"></a> [provisioner\_identity\_id](#input\_provisioner\_identity\_id) | OPTIONAL: Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one. | `string` | `null` | no |
 | <a name="input_provisioner_marketplace_image"></a> [provisioner\_marketplace\_image](#input\_provisioner\_marketplace\_image) | OPTIONAL: Azure Marketplace image specification for the provisioner VM. | `list(object({ publisher = string, offer = string, sku = string, version = string }))` | `null` | no |
@@ -236,7 +366,8 @@ endpoint until you do.
 | <a name="input_provisioning_timeout_minutes"></a> [provisioning\_timeout\_minutes](#input\_provisioning\_timeout\_minutes) | OPTIONAL, DEPRECATED: ignored by provider 1.4.15 and later, which bound create, scale, and replacement only by the operation timeouts (provider\_timeout\_minutes and the per-operation provider\_\*\_timeout\_minutes overrides) plus cluster\_stall\_window for cluster-side stalls. Still passed through for configuration compatibility; setting it on 1.4.15+ produces a deprecation warning at every plan, so leave it null. Remove it from configurations and size provider\_timeout\_minutes for the platform's worst case instead. | `number` | `null` | no |
 | <a name="input_resource_group_name"></a> [resource\_group\_name](#input\_resource\_group\_name) | Name of this deployment's Azure resource group, used exactly as given. The provider creates the group if absent; alternatively, pre-create it -- along with resources for the deployment such as the Key Vault (see `key_vault_id`) -- when RBAC grants or policy exemptions must exist before the first apply. Do not share the group with any other VMs. **On Qumulo Core versions below 7.10.1 this is a hard requirement**: the floating-IP reconciler on those versions strips secondary IPs from every NIC in the group it does not recognize (a plan-time warning reports this whenever the version to be installed -- explicit `cluster_version` or auto-selected latest -- is below 7.10.1). Versions 7.10.1 and later touch only addresses the cluster owns. | `string` | n/a | yes |
 | <a name="input_soft_capacity_limit_tb"></a> [soft\_capacity\_limit\_tb](#input\_soft\_capacity\_limit\_tb) | OPTIONAL: Soft capacity limit in TB (50 to 10000). Default is 500TB. Can be increased to add storage, but cannot be decreased. It's like a quota, unused capacity is not billed. | `number` | `500` | no |
-| <a name="input_ssh_public_key_path"></a> [ssh\_public\_key\_path](#input\_ssh\_public\_key\_path) | OPTIONAL: Path to a local SSH public key file for SSH access to cluster nodes, e.g. `"~/.ssh/id_rsa.pub"`. The file's contents are read and passed to the provider; `~` is expanded to the home directory. Do not set this to the key content itself. | `string` | `null` | no |
+| <a name="input_ssh_public_key_id"></a> [ssh\_public\_key\_id](#input\_ssh\_public\_key\_id) | REQUIRED unless the legacy `ssh_public_key_path` is set: Resource ID of the Azure SSH key (`Microsoft.Compute/sshPublicKeys`) whose public key is installed on the cluster nodes, e.g. `/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>`. This is the preferred way to supply the key. Create one with `az sshkey create`, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in `azure_subscription_id`. Exactly one of this and `ssh_public_key_path` must be set. See [SSH access to cluster nodes](#ssh-access-to-cluster-nodes). | `string` | `null` | no |
+| <a name="input_ssh_public_key_path"></a> [ssh\_public\_key\_path](#input\_ssh\_public\_key\_path) | LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. `"~/.ssh/id_rsa.pub"`, kept for configurations written before `ssh_public_key_id` existed. Prefer `ssh_public_key_id`; exactly one of the two must be set. The file's contents are read on the host running Terraform and passed to the provider; `~` is expanded to the home directory. Do not set this to the key content itself. | `string` | `null` | no |
 | <a name="input_storage_class"></a> [storage\_class](#input\_storage\_class) | OPTIONAL: Storage backing the cluster's persistent data. HOT supports STANDARD and INTELLIGENT\_TIERING. Defaults to the provider's built-in default for the chosen cluster\_product\_type. | `string` | `null` | no |
 | <a name="input_storage_replication_type"></a> [storage\_replication\_type](#input\_storage\_replication\_type) | OPTIONAL: Azure storage replication type (immutable after creation). LRS or ZRS. | `string` | `null` | no |
 | <a name="input_subnet_id"></a> [subnet\_id](#input\_subnet\_id) | Full Azure resource ID of the subnet. The cluster's storage accounts are restricted to this subnet. The subnet must have the Microsoft.KeyVault and Microsoft.Storage service endpoints enabled. | `string` | n/a | yes |
@@ -252,6 +383,9 @@ endpoint until you do.
 | <a name="output_deployment_unique_name"></a> [deployment\_unique\_name](#output\_deployment\_unique\_name) | Unique deployment identifier |
 | <a name="output_endpoint_ips"></a> [endpoint\_ips](#output\_endpoint\_ips) | Client-facing IPs. Floating IPs if configured, otherwise primary node IPs. |
 | <a name="output_endpoints"></a> [endpoints](#output\_endpoints) | Connection endpoints for various protocols |
+| <a name="output_neuralsearch_private_ip"></a> [neuralsearch\_private\_ip](#output\_neuralsearch\_private\_ip) | Private IP address of the NeuralSearch appliance. Null when ns_provision is false. |
+| <a name="output_neuralsearch_ui_url"></a> [neuralsearch\_ui\_url](#output\_neuralsearch\_ui\_url) | HTTPS URL of the NeuralSearch web UI (private IP, self-signed certificate). Null when ns_provision is false. |
+| <a name="output_neuralsearch_vm_id"></a> [neuralsearch\_vm\_id](#output\_neuralsearch\_vm\_id) | Azure resource ID of the NeuralSearch appliance VM. Null when ns_provision is false. |
 | <a name="output_private_dns_records"></a> [private\_dns\_records](#output\_private\_dns\_records) | fqdn -> private IP of the Azure Private DNS A records the wrapper created. Empty on the external-DNS path. |
 | <a name="output_private_endpoints"></a> [private\_endpoints](#output\_private\_endpoints) | Descriptors of every private endpoint serving this deployment (storage accounts, Key Vault, App Configuration). The feed for external DNS systems such as Infoblox. |
 | <a name="output_primary_ips"></a> [primary\_ips](#output\_primary\_ips) | Per-node primary IPs. Use these directly when no floating IPs are configured, or for per-node access. |

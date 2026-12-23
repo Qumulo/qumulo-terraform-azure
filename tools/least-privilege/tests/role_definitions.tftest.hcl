@@ -1,0 +1,260 @@
+# Plan-only tests with a mocked azurerm provider: no Azure access needed.
+# Run from tools/least-privilege: terraform init -backend=false && terraform test
+
+mock_provider "azurerm" {
+  # Mocked values are known at plan time, so plan-only runs can check computed attributes.
+  override_during = plan
+
+  mock_resource "azurerm_user_assigned_identity" {
+    defaults = {
+      principal_id = "11111111-2222-3333-4444-555555555555"
+      id           = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cnq-rg-deployer"
+    }
+  }
+  mock_resource "azurerm_resource_group" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg" }
+  }
+  mock_data "azurerm_resource_group" {
+    defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-storage-rg" }
+  }
+}
+
+variables {
+  azure_subscription_id = "00000000-0000-0000-0000-000000000000"
+  location              = "westus2"
+  resource_group_name   = "cnq-rg"
+  subnet_id             = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/cnq"
+}
+
+run "default_creates_its_own_roles" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer) == 1 && length(azurerm_role_definition.cluster_node) == 1
+    error_message = "Without role_definitions the module must create its own roles, as before."
+  }
+
+  assert {
+    condition     = azurerm_role_definition.deployer[0].name == "Qumulo CNQ Deployer (cnq-rg)"
+    error_message = "Role names must not change for existing users."
+  }
+
+  assert {
+    condition     = contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.Compute/proximityPlacementGroups/read")
+    error_message = "The Deployer role must carry the shared permission list."
+  }
+}
+
+run "deployer_assignment_is_conditioned" {
+  command = plan
+
+  assert {
+    condition     = azurerm_role_assignment.deployer_resource_group.condition_version == "2.0" && strcontains(azurerm_role_assignment.deployer_resource_group.condition, "516239f1-63e1-4d78-a4de-a74fb236a071")
+    error_message = "The Deployer assignment must carry the role-assignment condition."
+  }
+}
+
+run "supplied_roles_create_none" {
+  command = plan
+
+  variables {
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/AAAAAAAA-0000-0000-0000-000000000005"
+    }
+  }
+
+  # The mocked data source grants everything, so the rights check passes.
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Shared"
+      permissions = [{ actions = ["*"], not_actions = [], data_actions = ["*"], not_data_actions = [] }]
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer) == 0 && length(azurerm_role_definition.cluster_node) == 0
+    error_message = "With role_definitions the module must create no roles."
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.node_nics.role_definition_id == "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/aaaaaaaa-0000-0000-0000-000000000005"
+    error_message = "A supplied resource ID must be normalised to the subscription-scoped form."
+  }
+}
+
+run "supplied_roles_missing_storage_refused" {
+  command = plan
+
+  variables {
+    persistent_storage_resource_group = "cnq-storage-rg"
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "aaaaaaaa-0000-0000-0000-000000000005"
+    }
+  }
+
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Shared"
+      permissions = [{ actions = ["*"], not_actions = [], data_actions = ["*"], not_data_actions = [] }]
+    }
+  }
+
+  expect_failures = [var.role_definitions]
+}
+
+run "supplied_role_lacking_rights_refused" {
+  command = plan
+
+  variables {
+    role_definitions = {
+      deployer              = "aaaaaaaa-0000-0000-0000-000000000001"
+      deployer_subscription = "aaaaaaaa-0000-0000-0000-000000000002"
+      deployer_network      = "aaaaaaaa-0000-0000-0000-000000000003"
+      subnet_join           = "aaaaaaaa-0000-0000-0000-000000000004"
+      cluster_node          = "aaaaaaaa-0000-0000-0000-000000000005"
+    }
+  }
+
+  # Grants Compute but excludes placement-group reads via NotActions.
+  override_data {
+    target = data.azurerm_role_definition.supplied
+    values = {
+      name        = "Too narrow"
+      permissions = [{ actions = ["Microsoft.Compute/*"], not_actions = ["Microsoft.Compute/proximityPlacementGroups/*"], data_actions = [], not_data_actions = [] }]
+    }
+  }
+
+  expect_failures = [data.azurerm_role_definition.supplied]
+}
+
+run "neuralsearch_off_adds_nothing" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_resource_group.search) == 0 && length(azurerm_role_assignment.deployer_search) == 0 && length(azurerm_role_definition.deployer[0].assignable_scopes) == 1
+    error_message = "Without ns_provision the module must not touch a search resource group."
+  }
+}
+
+run "neuralsearch_grants_the_deployer_its_group" {
+  command = plan
+
+  variables {
+    ns_provision = true
+  }
+
+  override_resource {
+    target          = azurerm_resource_group.search
+    override_during = plan
+    values          = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg-search" }
+  }
+
+  assert {
+    condition     = azurerm_resource_group.search[0].name == "cnq-rg-search"
+    error_message = "The search resource group must have the provider's default name."
+  }
+
+  assert {
+    condition     = endswith(azurerm_role_assignment.deployer_search[0].scope, "/cnq-rg-search") && azurerm_role_assignment.deployer_search[0].condition == azurerm_role_assignment.deployer_resource_group.condition
+    error_message = "The deployer must hold its role on the search group under the same condition."
+  }
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer[0].assignable_scopes) == 2 && contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.Compute/virtualMachines/runCommand/action")
+    error_message = "The Deployer role must be assignable on the search group and allow Run Command."
+  }
+}
+
+run "neuralsearch_named_group_is_created_and_granted" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "search-apps"
+  }
+
+  override_resource {
+    target          = azurerm_resource_group.search
+    override_during = plan
+    values          = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps" }
+  }
+
+  assert {
+    condition     = azurerm_resource_group.search[0].name == "search-apps" && endswith(azurerm_role_assignment.deployer_search[0].scope, "/search-apps")
+    error_message = "The module must create the named search group and grant the deployer there."
+  }
+
+  assert {
+    condition     = output.wrapper_tfvars.ns_resource_group_name == "search-apps"
+    error_message = "The wrapper must be told the same group name."
+  }
+}
+
+run "neuralsearch_existing_group_is_only_granted" {
+  command = plan
+
+  variables {
+    ns_provision             = true
+    ns_resource_group_name   = "search-apps"
+    create_ns_resource_group = false
+  }
+
+  override_data {
+    target = data.azurerm_resource_group.search
+    values = {
+      id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps"
+      location = "westus2"
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_resource_group.deployment) == 1 && length(azurerm_resource_group.search) == 0 && data.azurerm_resource_group.search[0].name == "search-apps"
+    error_message = "With create_ns_resource_group = false the module must read the named group, not create it."
+  }
+
+  assert {
+    condition     = endswith(azurerm_role_assignment.deployer_search[0].scope, "/search-apps") && contains(azurerm_role_definition.deployer[0].assignable_scopes, "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps")
+    error_message = "The deployer must be granted its role on the existing search group."
+  }
+}
+
+run "neuralsearch_in_the_cluster_group_is_refused" {
+  command = plan
+
+  variables {
+    ns_provision           = true
+    ns_resource_group_name = "CNQ-RG"
+  }
+
+  expect_failures = [var.ns_resource_group_name]
+}
+
+run "neuralsearch_existing_group_in_another_region_is_refused" {
+  command = plan
+
+  variables {
+    ns_provision             = true
+    ns_resource_group_name   = "search-apps"
+    create_ns_resource_group = false
+  }
+
+  override_data {
+    target = data.azurerm_resource_group.search
+    values = {
+      id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/search-apps"
+      location = "eastus"
+    }
+  }
+
+  expect_failures = [data.azurerm_resource_group.search]
+}

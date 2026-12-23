@@ -16,6 +16,24 @@ variable "admin_pwd_or_keyvault_secret_id" {
   sensitive   = true
 }
 
+variable "nexus_api_token_or_keyvault_secret_id" {
+  description = "OPTIONAL: The wrapper's nexus_api_token_or_keyvault_secret_id. When it references a Key Vault secret, the deployer is granted read access to it (Key Vault Secrets User on the secret, or a Get access policy) and Reader on its vault. A plaintext token grants nothing and is not used."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "nexus_key_vault_id" {
+  description = "OPTIONAL: Resource ID of the Key Vault holding the Nexus API token, needed only when nexus_api_token_or_keyvault_secret_id is a secret URI, which does not name the vault's resource group."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.nexus_key_vault_id != null || var.nexus_api_token_or_keyvault_secret_id == null || !startswith(coalesce(var.nexus_api_token_or_keyvault_secret_id, "-"), "https://")
+    error_message = "nexus_api_token_or_keyvault_secret_id is a Key Vault secret URI, which does not carry the vault's resource group. Set nexus_key_vault_id to that vault's resource ID."
+  }
+}
+
 variable "azure_subscription_id" {
   description = "Subscription the deployment lands in."
   type        = string
@@ -56,6 +74,17 @@ variable "subnet_id" {
   }
 }
 
+variable "capacity_reservation_group_id" {
+  description = "OPTIONAL: Inherited from the wrapper. When set, the deployer gets read and deploy/action on this capacity reservation group so the provider can place node VMs in it."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.capacity_reservation_group_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/capacityReservationGroups/[^/]+$", var.capacity_reservation_group_id))
+    error_message = "capacity_reservation_group_id must be a full capacity reservation group resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/capacityReservationGroups/<name>."
+  }
+}
+
 variable "deployer_principal_id" {
   description = "OPTIONAL: Object ID of an existing principal to use as the deployer (a user, service principal, or the managed identity of a runner VM). When null, the default, this Terraform creates a user-assigned managed identity named <resource_group_name>-deployer instead -- attach it to the terraform runner VM (see the deployer_identity output)."
   type        = string
@@ -73,10 +102,58 @@ variable "deployer_principal_type" {
   }
 }
 
+variable "constrain_deployer_role_assignments" {
+  description = "Put a condition on the Qumulo CNQ Deployer assignment so the deployer can create and delete only one kind of role assignment: App Configuration Data Reader for itself, the one the provider makes. Leave true. Set false only if something else the deployer runs needs other role assignments in the deployment resource group (for example qumulo_threat_detection_azure, which grants Key Vault Secrets User to its appliance identity); then extend the condition instead if you can, as PERMISSIONS.md describes."
+  type        = bool
+  default     = true
+}
+
+variable "deployer_caller_object_ids" {
+  description = "OPTIONAL: Object IDs of the principals that actually run Terraform as the deployer, which the provider grants App Configuration Data Reader. Defaults to the deployer's own principal, which is right for the created identity, a service principal, or a user. Required when deployer_principal_type is Group: list the members (users or service principals) that run Terraform, since the provider assigns the role to the caller, not the group."
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition     = var.deployer_caller_object_ids == null || alltrue([for id in coalesce(var.deployer_caller_object_ids, []) : can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", id))])
+    error_message = "deployer_caller_object_ids must be object IDs (GUIDs)."
+  }
+}
+
 variable "deletion_protection" {
-  description = "Grant the lock actions the provider needs when the wrapper's deletion_protection is enabled (management locks on VMs and storage accounts)."
+  description = "Kept so the wrapper's terraform.tfvars, which sets it, still applies here. It no longer changes any grant: the lock write and delete actions are always granted, because the wrapper switches deletion_protection in place and that apply needs them."
   type        = bool
   default     = false
+}
+
+variable "ns_provision" {
+  description = "The wrapper's ns_provision. When true, the deployer also gets the Qumulo CNQ Deployer role on the NeuralSearch appliance's resource group (see ns_resource_group_name and create_ns_resource_group)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ns_resource_group_name" {
+  description = "OPTIONAL: The wrapper's ns_resource_group_name, the NeuralSearch appliance's resource group. Null means the provider's default, <resource_group_name>-search. Used only when ns_provision is true."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.ns_resource_group_name == null || (can(regex("^[a-zA-Z0-9._()-]{1,90}$", var.ns_resource_group_name)) && !endswith(coalesce(var.ns_resource_group_name, "-"), "."))
+    error_message = "ns_resource_group_name must be a valid Azure resource group name: 1-90 characters of letters, digits, periods, underscores, hyphens, or parentheses, not ending in a period."
+  }
+
+  validation {
+    condition     = lower(coalesce(var.ns_resource_group_name, "-")) != lower(var.resource_group_name)
+    error_message = "ns_resource_group_name must not be the cluster's resource_group_name: that group must stay dedicated to the cluster."
+  }
+}
+
+variable "create_ns_resource_group" {
+  description = "OPTIONAL: Create the NeuralSearch appliance's resource group here (true) or reference one that already exists (false). Null follows create_resource_group."
+  type        = bool
+  default     = null
+  nullable    = true
 }
 
 variable "key_vault_id" {
@@ -85,14 +162,18 @@ variable "key_vault_id" {
   default     = null
 }
 
-variable "custom_image_id" {
-  description = "OPTIONAL: Custom VM image resource ID for cluster nodes (the wrapper's custom_image_id). The deployer is granted Reader on the image (for a Compute Gallery image, on the whole gallery) so VMs can be created from it and from later images in the same gallery."
+variable "ssh_public_key_id" {
+  description = "OPTIONAL: Resource ID of the Azure SSH key the wrapper's ssh_public_key_id will name. The deployer gets Reader on it, so the wrapper's plan can read the public key wherever the key lives."
   type        = string
   default     = null
+  validation {
+    condition     = var.ssh_public_key_id == null || can(regex("^/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/sshPublicKeys/[^/]+$", var.ssh_public_key_id))
+    error_message = "ssh_public_key_id must be the resource ID of an Azure SSH key: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>."
+  }
 }
 
-variable "provisioner_custom_image_id" {
-  description = "OPTIONAL: Custom VM image resource ID for the provisioner (the wrapper's provisioner_custom_image_id). Same grant as custom_image_id."
+variable "custom_image_id" {
+  description = "OPTIONAL: Custom VM image resource ID for cluster nodes (the wrapper's custom_image_id, which also supplies the provisioner's image -- there is no separate provisioner_custom_image_id). The deployer is granted Reader on the image (for a Compute Gallery image, on the whole gallery) so VMs can be created from it and from later images in the same gallery."
   type        = string
   default     = null
 }
@@ -145,8 +226,28 @@ variable "include_soft_delete_purge" {
   default     = true
 }
 
+variable "role_definitions" {
+  description = "OPTIONAL: Use existing custom role definitions instead of creating a set for this deployment. A map of role key => role definition GUID or resource ID, for example the role_definitions output of the role-definitions submodule. Keys: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set. Each definition must be assignable at the scope it is used and grant at least this deployment's actions; the plan fails otherwise. Null, the default, creates the roles here as before."
+  type        = map(string)
+  default     = null
+
+  validation {
+    condition     = var.role_definitions == null || alltrue([for k, v in coalesce(var.role_definitions, {}) : contains(["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation"], k) && can(regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", v))])
+    error_message = "role_definitions keys must be role keys (deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation) and each value a role definition GUID or resource ID."
+  }
+
+  validation {
+    condition = var.role_definitions == null || length(setsubtract(concat(
+      ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
+      var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
+      var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+    ), keys(coalesce(var.role_definitions, {})))) == 0
+    error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set and deployer_capacity_reservation when capacity_reservation_group_id is set."
+  }
+}
+
 variable "name_suffix" {
-  description = "OPTIONAL: Suffix making custom role names unique in the tenant. Defaults to resource_group_name."
+  description = "OPTIONAL: Suffix making custom role names unique in the tenant when this module creates the roles. Defaults to resource_group_name. Unused with role_definitions."
   type        = string
   default     = null
 }
