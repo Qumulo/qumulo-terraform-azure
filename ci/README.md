@@ -57,8 +57,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
   workflows pass instead of free-form steps. `basic`, which every pull
-  request runs, resizes the cluster's nodes and the NeuralSearch VM; `topology` is the full sequence
-  below.
+  request runs, resizes the NeuralSearch VM; `topology` is the full sequence below and resizes the
+  cluster's nodes at its end.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -85,6 +85,10 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
     NeuralSearch VM, if there is one, is untouched.
   - `ns-vm-type=S`: change `ns_vm_type` to another D-series size; fails unless the NeuralSearch
     appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
+  - `node-tags`: set `node_tags` for the tag `ci_window`, and give the same tag a shared value in
+    `tags`; fails unless each node VM has its own value, every NIC, disk and the NeuralSearch VM
+    has the shared one, and no node VM was replaced. The NeuralSearch OS disk is only listed: the
+    provider does not update its tags yet. It fails on fewer than 3 nodes. It needs no rights beyond the tag edit's.
   - `hold=M`: apply nothing; keep the cluster up for M minutes (1-60), counting the floating IPs
     every 30 s, and fail if any count falls short. An admin changes the grants meanwhile, for
     example moving the deployment onto a shared role set, and the later steps run under the new
@@ -104,14 +108,15 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   Run this when the module's roles or assignments change, not on every run; the plan check below
   runs every time.
 
-  The full topology sequence (`ci/presets/topology`), which covers scale up, scale down and
-  replacement in both directions:
+  The full topology sequence (`ci/presets/topology`) covers scale up, scale down, replacement in both
+  directions and a larger node size. Its last step is `--step vm-type=Standard_L16s_v4`, which replaces
+  the one node that is left with one of twice the size. The steps before it:
 
   ```
-  --step nodes=3 --step rotate-ssh-key --step zones=1,2,3 --step zones=1 --step nodes=1
+  --step nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 --step nodes=1
   ```
 
-  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → 3 nodes across zones
+  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → one tag value per node → 3 nodes across zones
   (replacement) → 3 nodes in one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
   used.
 - **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
@@ -145,12 +150,17 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `plan` | `ok`, `FAILED`, `FAILED (state locked)` |
   | `apply` | `ok`, `FAILED` |
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
+  | `network-access` | only with `--auth msi`: `ok (reachable from outside allow_cidrs, as documented)`, `FAILED (no connection)`, `FAILED (the runner is inside allow_cidrs)`, `FAILED (could not be read)` |
+  | `apply-watch` | `ok`, `FAILED (no VM or provisioner line)` |
+  | `boot-logs` | `ok (<n> node VMs)`, `FAILED (see boot-logs.stderr)` |
+  | `provisioner-log` | `ok`, `ok (after <n> s, try <n>)`, `FAILED (see provisioner-log.stderr)`, after 10 minutes of tries |
   | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
   | `tag-edit` | `ok`, `FAILED` |
   | `<step>` | `ok`, `FAILED`, and for `ns-vm-type=S` also `skipped (NeuralSearch is off)` |
   | `resize` | `ok (<n> node VMs replaced, all <size>)`, `ok (same VM, now <size>)`, `FAILED (see resize-vms.txt)` |
   | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
+  | `node-tags-check` | `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)`, `FAILED (needs at least 3 nodes)`, `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
@@ -159,6 +169,14 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to
   stderr (`lifecycle: ...`), never stdout.
+
+## `terraform-tests.sh`
+
+Runs `terraform init`, `validate` and `test` for the root module and for `tools/least-privilege`,
+with the `terraform` on the PATH. It needs no Azure access and no credentials, because the tests mock
+every provider. `.github/workflows/terraform-tests.yml` runs it on every pull request and on `main`,
+on the lowest Terraform version that `versions.tf` allows and on newer ones. `--minimum` prints that
+lowest version, and fails when the modules do not agree on it.
 
 ## `assignment-replacements.sh`
 
@@ -218,6 +236,23 @@ Tests for the second try of a plan when Nexus did not answer, with fakes of ever
 ci/tests/test-nexus-retry.sh
 ```
 
+## `tests/test-network-access.sh`
+
+Offline tests of the check that runs after the create: the runner, which is on the cluster's virtual
+network and outside `allow_cidrs`, can connect to a node, as the README says.
+
+```sh
+ci/tests/test-network-access.sh
+```
+
+## `tests/test-tool-rights.sh`
+
+Tests the `apply-watch`, `boot-logs`, and `provisioner-log` checks, with fakes of every tool:
+
+```
+ci/tests/test-tool-rights.sh
+```
+
 ## `tests/test-leftovers.sh`
 
 Tests `lifecycle.sh`'s leftovers check with no cloud access: it runs the whole script with fake `az`,
@@ -244,3 +279,56 @@ ci/tests/test-wait-for-private-endpoints.sh
 ```
 
 Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1 on any failure.
+
+## Azure tests: `azure-watch.sh` and the workflows
+
+Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there is one copy of the code.
+
+| Workflow | Starts | Tests | Result |
+|---|---|---|---|
+| `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
+| `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation | the commit status `azure / topology` |
+
+- **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
+  Without a version it takes the newest provider release. The branch must contain the workflow.
+- **One at a time:** a second topology run waits for the first. GitHub keeps one waiting run: starting a
+  third cancels the one that waits.
+- **The status** is `success` only for a full pass. `failure` means that the tested code failed, and `error`
+  that nothing was tested or the run was cancelled. It names the provider version and links the run. A
+  version that cannot be found fails the run and leaves the commit's status as it was.
+- **For a gate that reads the status:** any writer can post a status of this name. Take only those that
+  `github-actions[bot]` created.
+
+`azure-watch.sh newest` finds the provider version, and `azure-watch.sh status` posts the commit status. The
+head of the script describes both. The script needs bash, curl, and jq.
+
+### The schedule: `azure-watch.yml`
+
+Once an hour `azure-watch.sh pass` starts at most one run on `main`, and none while an earlier one is
+unfinished:
+
+1. For a new provider release: `azure.yml` with that version, then `azure-topology.yml`. Each is started once
+   for a release, also when it fails or is cancelled. Only the highest version listed counts as new: one that a
+   higher release overtook before its start, or a later patch of an older line, is not tested. Start it by hand.
+2. Between 22:00 and 03:00 US Pacific time: `azure-topology.yml` with the newest release. It is skipped when a
+   topology run with that release began on `main` that evening, when one began on this commit that day, or
+   when this commit already has a result with it. So a commit that failed is not tested again by itself: start
+   it by hand, for example after an outage. One that ended without a test is tried again the next evening.
+
+After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
+workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.
+
+It also keeps the issue "Azure tests failed on main". Pushes to `main` count for it, and so do runs started
+by hand there:
+
+- When the newest run of either workflow fails, it opens the issue, or adds a comment to the open one.
+- A cancelled run for a named provider version is reported too, when that version has no other result: it is
+  not started again. Re-run it, for example once a role change is approved.
+- It closes the issue when the newest run of both has passed, and not while that run is being run again.
+- A push that changed only documentation does not count, nor does a run with an older provider version than one
+  already tested.
+
+- **To stop it:** disable the workflow `azure-watch` on the Actions page.
+- **To run a pass now:** `gh workflow run azure-watch.yml --ref main`.
+- **After 60 days without activity in the repository** GitHub disables the schedule. Enable it again on the
+  Actions page.

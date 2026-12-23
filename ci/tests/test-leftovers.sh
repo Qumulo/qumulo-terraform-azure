@@ -33,10 +33,19 @@ case "$*" in
       n=$((n - 1))
     done ;;
   "group exists "*) [ -f "$CASE/gone" ] && echo false || echo true ;;
+  # For the network-access check: one node, which the fake curl always reaches.
+  "network nic list "*) echo '[{"name":"lpm3f-1-node-1-nic","virtualMachine":{"id":"/x/lpm3f-1-node-1"},"ipConfigurations":[{"primary":true,"privateIPAddress":"10.240.0.5"}]}]' ;;
+  "network nsg list "*) echo '[{"name":"lpm3f-1-qumulo-cluster-nsg","securityRules":[{"name":"AllowRestAPI","access":"Allow","sourceAddressPrefixes":["10.240.0.0/24"]}]}]' ;;
+  "vm list "*) printf 'lpm3f-1-node-1\tid-1\n' ;;
+  "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
+  "monitor log-analytics workspace list "*) echo 11111111-2222-3333-4444-555555555555 ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 exit 0
 EOF
+# shellcheck disable=SC2016  # the fake expands this, not this script
+printf '#!/bin/sh\necho "$4 dev eth0 src 10.240.1.4 uid 1000"\n' >"$fakebin/ip"
+printf '#!/bin/sh\nexit 0\n' >"$fakebin/curl"
 cat >"$fakebin/git" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
@@ -46,7 +55,7 @@ esac
 exit 0
 EOF
 # shellcheck disable=SC2016  # the fakes expand these, not this script
-printf '#!/bin/sh\necho "$1" >>"$CASE/terraform"\n' >"$fakebin/terraform"
+printf '#!/bin/sh\necho "$1" >>"$CASE/terraform"\necho "terraform_data.hook_watch[0] (local-exec): node VMs: 1 created"\n' >"$fakebin/terraform"
 # shellcheck disable=SC2016  # the fakes expand these, not this script
 # Some installs of setsid reset PATH, which would run the real terraform.
 printf '#!/bin/sh\nshift\nexec "$@"\n' >"$fakebin/setsid"

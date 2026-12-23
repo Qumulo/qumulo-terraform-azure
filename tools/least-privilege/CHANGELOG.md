@@ -50,6 +50,43 @@ capacity-reservation and customer-vault grants were not part of that run.
   User, and only for service principals. The role's actions and the condition on
   the deployment resource group do not change. Not yet tested on a cluster.
 
+**Added: Qumulo CNQ Deployer, for the wrapper's own tools** (deployment
+resource group). These callers are the wrapper's scripts, not the provider;
+the deployment succeeds without them. Verified in a least-privilege deploy
+on provider 1.5.0 (Windows PowerShell 5.1 and bash).
+- `Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action`.
+  The apply-side hook watch (`tools/hooks/apply-hook-watch.sh` / `.ps1`) runs
+  as the deployer and reads each deployment VM's boot-diagnostics serial log.
+  Without it every read is refused (`AuthorizationFailed`) and the watch
+  streams no hook lines.
+- `Microsoft.Resources/subscriptions/resourceGroups/resources/read`
+  (read-only). The same watch lists the deployment resource group's resources
+  each poll to tell a growing create from a rollback.
+- `Microsoft.OperationalInsights/workspaces/query/read` and
+  `workspaces/query/*/read` (read-only). `tools/get-provisioner-log.sh` /
+  `.ps1` query the provisioner log table `QumuloProvisioner_CL`; run as the
+  deployer, for example on the runner, the query was refused (`Forbidden`).
+
+**Added: Qumulo CNQ Operator** (new custom role, deployment resource group,
+assigned to every operator: the identity running this module unless
+`grant_executor_operator_access = false`, plus `operator_principal_ids`)
+- `Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action`, and
+  nothing else. `tools/hooks/watch-hooks.sh` / `.ps1` read each deployment
+  VM's boot-diagnostics serial log; the built-in Reader operators already
+  hold does not include this action, so without it every read is refused
+  (`AuthorizationFailed`) and the watch shows no hook lines.
+- Re-running this module adds the role and one assignment per operator with no
+  new variable: the identity running the module is an operator by default.
+  Portal users create the role from step 8 of PERMISSIONS.md.
+- Created only when there are operators. With `role_definitions`, add an
+  `operator` key (the role-definitions submodule now creates the role); the
+  plan fails without it while there are operators.
+- New output `operator_role_definition_id`.
+
+**Changed: operator access** (deployment resource group)
+- Operators now hold the Qumulo CNQ Operator role next to Reader, App
+  Configuration Data Reader and Log Analytics Reader.
+
 **Added: Qumulo CNQ Deployer Storage** (persistent-storage resource group,
 only when `persistent_storage_resource_group` is set)
 - `Microsoft.Network/networkInterfaces/read`, `privateEndpoints/read`,
@@ -189,8 +226,8 @@ Upgrade: re-apply this module before the wrapper apply that sets
   straight away. Going back to the module's own roles (removing
   `role_definitions`) creates new roles in the same apply, so it always has
   this gap: do it when no deployment needs Terraform for the next 30 minutes.
-- The module, and the submodule, now need Terraform 1.11 or later, the same
-  as the wrapper.
+- The module, and the submodule, now need Terraform 1.12 or later, the same
+  as the wrapper. On 1.11 the plan failed when optional inputs were left empty.
 
 ## v1.4.5
 

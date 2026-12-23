@@ -38,6 +38,9 @@
 #                      a new one of that size and the NeuralSearch VM, if any, is untouched
 #     ns-vm-type=S     ns_vm_type S, a D-series size; fails unless the NeuralSearch VM is the same VM
 #                      in that size and no node VM changed. Skipped, and said so, when the inputs leave ns_provision off
+#     node-tags        give every node VM its own value of one tag (node_tags) and every other resource
+#                      a shared value; fails unless Azure shows exactly that and no node VM was replaced
+#                      (needs at least 3 nodes, so put it after nodes=3)
 #     hold=M           keep the cluster up M minutes (1-60), counting floating IPs every 30 s; fails
 #                      if any count falls short. An admin can change the grants meanwhile (e.g. move
 #                      the deployment onto shared role definitions) and the later steps run under them
@@ -119,8 +122,8 @@ done
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
 for st in "${steps[@]}"; do
-  [[ "$st" =~ ^(replace|rotate-ssh-key|float-reattach|vm-type=Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type=Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
-    || die "--step must be replace, rotate-ssh-key, hold=M, float-reattach, vm-type=S, ns-vm-type=S, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
+  [[ "$st" =~ ^(replace|rotate-ssh-key|node-tags|float-reattach|vm-type=Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type=Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
+    || die "--step must be replace, rotate-ssh-key, node-tags, hold=M, float-reattach, vm-type=S, ns-vm-type=S, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
   if [ "$st" = rotate-ssh-key ]; then
     [[ "${LP_ROTATE_SSH_KEY_ID:-}" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Compute/sshPublicKeys/[A-Za-z0-9._-]+$ ]] \
       || die "--step rotate-ssh-key needs LP_ROTATE_SSH_KEY_ID set to an Azure SSH key resource ID"
@@ -477,6 +480,49 @@ check_resize() { # $1 step, $2 VMs before, $3 VMs after; for ns-vm-type also $4 
   step resize "FAILED (see resize-vms.txt)"; result=1
   printf '%s\nbefore:\n%s\nafter:\n%s\nnodes before:\n%s\nnodes after:\n%s\n' "$1" "$2" "$3" "${4-}" "${5-}" >>"$log_dir/resize-vms.txt"
 }
+tags_by_vm() { # $1 resource group: "<kind> <VM name> <ci_window value>" for this run's VMs and their NICs and disks
+  local kind list
+  for kind in vm nic disk; do
+    case "$kind" in nic) list=(network nic) ;; *) list=("$kind") ;; esac
+    timeout 300 az "${list[@]}" list -g "$1" -o json 2>>"$log_dir/node-tags.stderr" \
+      | jq -r --arg k "$kind" --arg p "$name-" '
+          .[] | (if $k == "vm" then .name elif $k == "nic" then .virtualMachine.id // "" else .managedBy // "" end
+                 | split("/") | last // "") as $vm
+          | select($vm | startswith($p)) | "\($k) \($vm) \(.tags.ci_window // "-")"' 2>>"$log_dir/node-tags.stderr" || return 1
+  done
+}
+check_node_tags() { # $1 and $2: the node VMs before and after, from node_vm_ids
+  local all want got count kind
+  count=$(printf '%s\n' "$2" | grep -c .)
+  if [ "$count" = 0 ] || [ "$1" != "$2" ]; then
+    step node-tags-check "FAILED (node VMs changed or could not be listed)"; result=1
+    printf 'before:\n%s\nafter:\n%s\n' "$1" "$2" >>"$log_dir/node-tags.txt"; return
+  fi
+  # With one node, "one value each" would compare nothing.
+  [ "$count" -ge 3 ] || { step node-tags-check "FAILED (needs at least 3 nodes)"; result=1; return; }
+  if ! all=$(tags_by_vm "$rg") || { [ -n "$search_rg" ] && ! all+=$'\n'$(tags_by_vm "$search_rg"); }; then
+    step node-tags-check "FAILED (tags could not be read)"; result=1; return
+  fi
+  printf '%s\n' "$all" >>"$log_dir/node-tags.txt"
+  want=$(seq -f 'node-%g' 1 "$count" | sort)
+  got=$(awk '$1 == "vm" && $2 ~ /-node-/ { print $3 }' <<<"$all" | sort)
+  [ "$got" = "$want" ] || { step node-tags-check "FAILED (node values, see node-tags.txt)"; result=1; return; }
+  # A listing without read rights comes back empty, so every node must show a NIC and a disk.
+  for kind in nic disk; do
+    [ "$(awk -v k="$kind" '$1 == k && $2 ~ /-node-/ { print $2 }' <<<"$all" | sort -u | grep -c .)" = "$count" ] \
+      || { step node-tags-check "FAILED (tags could not be read)"; result=1; return; }
+  done
+  for kind in ${search_rg:+vm nic disk}; do
+    grep -q "^$kind .*-search " <<<"$all" || { step node-tags-check "FAILED (tags could not be read)"; result=1; return; }
+  done
+  # The provider does not update the tags of the NeuralSearch OS disk yet, so that disk only has to be
+  # listed. Check its value too once the provider updates it.
+  if awk '!($1 == "vm" && $2 ~ /-node-/) && !($1 == "disk" && $2 ~ /-search$/) && NF && $3 != "shared" { bad = 1 }
+          END { exit !bad }' <<<"$all"; then
+    step node-tags-check "FAILED (shared value, see node-tags.txt)"; result=1; return
+  fi
+  step node-tags-check "ok ($count node VMs, one value each)"
+}
 count_floats() {
   # Listing NICs without read rights returns an empty list, not an error, so no node NICs at all
   # is a failed read, not zero floating IPs.
@@ -485,6 +531,113 @@ count_floats() {
         [.[] | select(owned)] |
         if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
       2>>"$log_dir/floats.stderr"
+}
+in_cidrs() { # $1 IPv4 address, rest: CIDR blocks; true when one of them holds the address
+  local ip=$1 c a b len
+  local -a o base
+  shift
+  IFS=. read -ra o <<<"$ip"
+  a=$(( (o[0] << 24) + (o[1] << 16) + (o[2] << 8) + o[3] ))
+  for c in "$@"; do
+    [[ "$c" =~ ^[0-9.]+(/[0-9]+)?$ ]] || continue
+    len=32; [[ "$c" != */* ]] || len=${c#*/}
+    IFS=. read -ra base <<<"${c%/*}"
+    b=$(( (base[0] << 24) + (base[1] << 16) + (base[2] << 8) + base[3] ))
+    [ $(( a >> (32 - len) )) != $(( b >> (32 - len) )) ] || return 0
+  done
+  return 1
+}
+# README, "Limiting which networks can reach the cluster": allow_cidrs doesn't block the virtual
+# network, because Azure's own AllowVnetInBound rule lets it in. The runner VM is in the cluster's
+# virtual network and outside allow_cidrs, so it must be able to connect. If the provider ever adds
+# a deny rule, this check fails: the expected result and the README then change together.
+check_network_access() {
+  local ip self rule log="$log_dir/network-access.txt" try code
+  local -a cidrs
+  [ "$auth" = msi ] || return 0   # a GitHub-hosted runner isn't on the virtual network
+  az_fresh
+  if ! ip=$(timeout 300 az network nic list -g "$rg" -o json 2>>"$log" \
+      | jq -er --arg t "$run_tag" --arg p "$name-" "$owned_nic"'
+          [.[] | select(owned) | .ipConfigurations[] | select(.primary == true) | .privateIPAddress] | first // empty' 2>>"$log") \
+    || ! rule=$(timeout 300 az network nsg list -g "$rg" -o json 2>>"$log" \
+      | jq -er --arg p "$name-" '
+          [.[] | select(.name | startswith($p)) | .securityRules[]
+           | select(.name == "AllowRestAPI" and .access == "Allow") | .sourceAddressPrefixes[], (.sourceAddressPrefix // empty)]
+          | if length == 0 then error("no AllowRestAPI rule") else join(" ") end' 2>>"$log") \
+    || ! self=$(ip -4 route get "$ip" 2>>"$log" | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1) || [ -z "$self" ]; then
+    step network-access "FAILED (could not be read)"; result=1; return
+  fi
+  read -ra cidrs <<<"$rule"
+  echo "runner $self, node $ip, allowed: $rule" >>"$log"
+  if [[ " $rule " == *" * "* || " $rule " == *" VirtualNetwork "* ]] || in_cidrs "$self" "${cidrs[@]}"; then
+    step network-access "FAILED (the runner is inside allow_cidrs)"; result=1; return
+  fi
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 10
+    # Any HTTP answer is a connection. No credentials are sent, so the certificate isn't checked.
+    curl -sk --noproxy '*' -m 10 -o /dev/null "https://$ip:8000/v1/version"; code=$?
+    echo "try $try: curl exit $code" >>"$log"
+    [ "$code" != 0 ] || { step network-access "ok (reachable from outside allow_cidrs, as documented)"; return; }
+  done
+  step network-access "FAILED (no connection)"; result=1
+}
+# The rights that only the wrapper's own tools use, checked as the deployer. The apply's watch never
+# fails an apply that worked and hides refused calls, so a missing right shows only here.
+check_tools() {
+  local vms vm ws n=0 try f found=0 start
+  az_fresh
+  if grep -q -E '\(local-exec\):.*(node VMs: [0-9]+ created|provisioner VM created|provisioner: )' "$log_dir/apply.stdout"; then
+    step apply-watch ok
+  else
+    step apply-watch "FAILED (no VM or provisioner line)"; result=1
+  fi
+
+  # The watch reads boot logs only when a hook is wired, and this run wires none.
+  : >"$work/boot-logs.stderr"
+  vms=$(node_vm_ids | cut -f1)
+  for vm in $vms; do
+    for try in 1 2 3; do
+      [ "$try" = 1 ] || sleep 20
+      [ -n "$(timeout 120 az vm boot-diagnostics get-boot-log-uris -g "$rg" -n "$vm" \
+        --query serialConsoleLogBlobUri -o tsv 2>>"$work/boot-logs.stderr")" ] && { n=$((n + 1)); break; }
+    done
+  done
+  if [ -n "$vms" ] && [ "$n" = "$(printf '%s\n' "$vms" | wc -l)" ]; then
+    step boot-logs "ok ($n node VMs)"
+  else
+    step boot-logs "FAILED (see boot-logs.stderr)"; result=1
+  fi
+
+  # The lookup and the query of tools/get-provisioner-log.sh, without the az extension it installs.
+  # Rows can take minutes to arrive, so no rows passes. The create makes the table, so a missing one fails.
+  # The log service has refused a deployer whose role was assigned 13 minutes earlier, so ask for 10 minutes.
+  : >"$work/provisioner-log.stderr"
+  start=$(date +%s)
+  for try in {1..21}; do
+    [ "$try" = 1 ] || { sleep 30; az_fresh; }
+    ws=$(timeout 120 az monitor log-analytics workspace list -g "$rg" \
+      --query "[?ends_with(name, '-logs')] | [0].customerId" -o tsv 2>>"$work/provisioner-log.stderr") && [ -n "$ws" ] \
+      || { echo "no workspace listed" >>"$work/provisioner-log.stderr"; continue; }
+    timeout 120 az rest --method post --resource https://api.loganalytics.io \
+      --url "https://api.loganalytics.io/v1/workspaces/$ws/query" \
+      --body '{"query": "QumuloProvisioner_CL | sort by TimeGenerated asc | project RawData"}' \
+      >/dev/null 2>>"$work/provisioner-log.stderr" && { found=1; break; }
+  done
+  if [ "$found" = 1 ] && [ "$try" = 1 ]; then
+    step provisioner-log ok
+  elif [ "$found" = 1 ]; then
+    # The run's scan for refused calls reads this file, and these refusals were not a missing right.
+    echo "$((try - 1)) earlier tries failed, then ok" >"$work/provisioner-log.stderr"
+    step provisioner-log "ok (after $(( $(date +%s) - start )) s, try $try)"
+  else
+    step provisioner-log "FAILED (see provisioner-log.stderr)"; result=1
+  fi
+
+  # A boot log's address carries a SAS token in its query string, which an az error could repeat.
+  for f in boot-logs.stderr provisioner-log.stderr; do
+    sed -E 's/\?[^[:space:]]*/?(withheld)/g; s/sig=[^[:space:]]*/sig=(withheld)/g' "$work/$f" >"$log_dir/$f"
+    (cd "$log_dir" && sha256sum "$f") >>"$log_dir/MANIFEST.sha256"
+  done
 }
 floats_failed=0
 check_floats() { # $1 step label
@@ -630,6 +783,8 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+check_network_access
+check_tools
 
 tf_plan replan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
 case "$rc" in
@@ -671,6 +826,13 @@ for st in "${steps[@]}"; do
       vms_before=$(node_vm_ids)
       sed -i '/^ssh_public_key_id *=/d' "$work/step.tfvars"
       echo "ssh_public_key_id = \"$LP_ROTATE_SSH_KEY_ID\"" >>"$work/step.tfvars" ;;
+    node-tags)
+      az_fresh
+      vms_before=$(node_vm_ids)
+      # The list covers the largest cluster, so a later nodes= step needs no longer one.
+      write_vars 'ci_window    = "shared"'
+      sed -i '/^node_tags *=/d' "$work/step.tfvars"
+      echo "node_tags = { ci_window = [$(seq -s ', ' -f '"node-%g"' 1 24)] }" >>"$work/step.tfvars" ;;
     vm-type=*)
       az_fresh
       vms_before=$(vm_sizes "$rg" -node-)
@@ -711,6 +873,7 @@ for st in "${steps[@]}"; do
         fi ;;
       ns-vm-type=*) az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$search_rg" -search)" "$nodes_before" "$(vm_sizes "$rg" -node-)" ;;
     esac
+    [ "$st" != node-tags ] || { az_fresh; check_node_tags "$vms_before" "$(node_vm_ids)"; }
     if [ "$st" = rotate-ssh-key ]; then
       az_fresh
       vms_after=$(node_vm_ids)

@@ -10,8 +10,8 @@
 # Works on failed/partial deployments too: it never reads the
 # deployment_unique_name output (absent when the cluster resource failed) --
 # the resource group comes from the resource_group_unique_name output or,
-# failing that, straight from the Terraform state, and the deployment name is
-# recovered from the workspace itself.
+# failing that, from the argument, and the deployment name is recovered from
+# the workspace itself.
 #
 # Prerequisites: az logged in (az login). Run from the deployment repo root
 # (./tools/get-provisioner-log.sh) or from anywhere: when the working
@@ -48,9 +48,9 @@ fi
 DUN=${WSNAME%-logs}
 OUT="provisioner-log-$DUN.txt"
 
-# cut: the log-analytics extension appends a TableName column to every row.
+# JSON, not tsv: a log line can hold tabs, which tsv cannot tell from its column separator.
 az monitor log-analytics query -w "$WS" \
   --analytics-query "QumuloProvisioner_CL | sort by TimeGenerated asc | project RawData" \
-  -o tsv | cut -f1 > "$OUT"
+  -o json | jq -r '.[].RawData' > "$OUT"
 
 echo "Wrote $(wc -l < "$OUT") log lines to $OUT"
