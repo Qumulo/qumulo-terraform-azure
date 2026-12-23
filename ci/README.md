@@ -174,8 +174,14 @@ lowest version, and fails when the modules do not agree on it.
 It also runs `tools/upgrade/tests/tests-variables.sh current`, which fails when a variable changed in
 `variables.tf` without an entry in `tools/upgrade/variable-changes.json`, the list that the upgrade
 scripts read. List each change under `"unreleased"`, the last entry; the failure prints the lines to
-add. For a release, rename `"unreleased"` to the release's tag in the commit you tag; the next change
-to a variable adds a new `"unreleased"` entry at the end.
+add. For a release, in the last commit before you tag it, rename `"unreleased"` to the release's tag
+and write the checksums of its files, from a clean checkout with LF line endings:
+
+```bash
+git ls-files -z ':!ci' ':!tools/upgrade' | xargs -0 sha256sum >tools/upgrade/releases/<tag>.sha256
+```
+
+The next change to a variable adds a new `"unreleased"` entry at the end.
 
 ## `assignment-replacements.sh`
 

@@ -22,7 +22,7 @@ release yourself (git pull, checkout or merge), keeping your own terraform.tfvar
 the script reads the release's own terraform.tfvars and backend.tf from git (the tag -Ref names,
 else the latest tag behind HEAD, fetching tags once when it is missing), carries the values your
 local files set into them, and writes them back in place. Values equal to the release's default are
-left out, and renamed and removed variables are handled as with -From. If this release changed the
+left out, and renamed and removed variables are handled as with -From. If any release changed the
 default of a variable that you don't set, the script stops and asks for the release you were on before
 (-FromRef). It then reads that release's defaults from git and keeps the old value, with a comment, so
 the upgrade itself changes nothing. Your previous files are kept
@@ -55,7 +55,7 @@ import of the running cluster, which you run yourself. The script writes the wra
 terraform.tfvars for that cluster, taking each value from the legacy state where the state records
 it (names, resource groups, VM size and count, zones, subnet, Key Vault, password secret, floating
 IPs, NSG sources, identities) and from the legacy tfvars otherwise. Every legacy setting is either
-carried, or reported with what happens to it. The script ends with the import steps for that cluster;
+carried, or named in the output. The script ends with the import steps for that cluster;
 they are also in README.md, under "From the legacy azure-terraform-cnq module". The legacy
 backend is never carried: the wrapper needs a state of its own.
 
@@ -207,6 +207,15 @@ function PathJoin([string]$A, [string]$B) {
     if ($seps -contains $A[$A.Length - 1] -or $seps -contains $B[0]) { return $A + $B }
     return $A + [IO.Path]::DirectorySeparatorChar + $B
 }
+# The same directory under another name (a link, a junction). Windows: a variables.tf held open for one
+# name can't be opened by the other.
+function Test-SameDir([string]$A, [string]$B) {
+    if (-not $OnWindows) { & (Get-Command test -CommandType Application | Select-Object -First 1).Source $A -ef $B; return ($LASTEXITCODE -eq 0) }
+    $fa = PathJoin $A 'variables.tf'; $fb = PathJoin $B 'variables.tf'
+    if (-not ([IO.File]::Exists($fa) -and [IO.File]::Exists($fb))) { return $false }
+    $held = [IO.File]::Open($fa, 'Open', 'Read', 'None')
+    try { [IO.File]::Open($fb, 'Open', 'Read', 'None').Dispose(); return $false } catch [IO.IOException] { return $true } finally { $held.Dispose() }
+}
 function Test-Exists([string]$P) { return ([IO.File]::Exists($P) -or [IO.Directory]::Exists($P)) }
 # A regular file, following symbolic links (what [ -f ] and find -L -type f accept).
 function Test-FileFollow([string]$P) {
@@ -330,7 +339,8 @@ function Remove-TempDir {
 # Values are kept as: $null, [bool], [string], [JNum] (a number's JSON text), [JArr], and
 # case-sensitive ordered dictionaries for objects. Windows PowerShell 5.1's ConvertFrom-Json reads
 # the text (it keeps date-like strings as strings and decimals as written, such as 0.10); its result
-# is converted to these types. Objects whose keys differ only in case are refused by ConvertFrom-Json.
+# is converted to these types. PowerShell 7's makes dates of date-like strings, so every string goes
+# through it with a "~" in front. Objects whose keys differ only in case are refused by ConvertFrom-Json.
 class JNum {
     [string]$Raw
     JNum([string]$raw) { $this.Raw = $raw }
@@ -347,10 +357,11 @@ function New-JStrArr([string[]]$Values) {
     return $a
 }
 function ConvertFrom-JValue($V) {
-    if ($null -eq $V -or $V -is [bool] -or $V -is [string]) { return $V }
+    if ($null -eq $V -or $V -is [bool]) { return $V }
+    if ($V -is [string]) { return $V.Substring(1) }
     if ($V -is [System.Management.Automation.PSCustomObject]) {
         $o = New-JObj
-        foreach ($p in $V.PSObject.Properties) { $o[$p.Name] = ConvertFrom-JValue $p.Value }
+        foreach ($p in $V.PSObject.Properties) { $o[$p.Name.Substring(1)] = ConvertFrom-JValue $p.Value }
         return $o
     }
     if ($V -is [object[]]) {
@@ -361,10 +372,10 @@ function ConvertFrom-JValue($V) {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     if ($V -is [double]) { return [JNum]::new($V.ToString('R', $inv)) }
     if ($V -is [decimal] -or $V -is [int] -or $V -is [long]) { return [JNum]::new($V.ToString($null, $inv)) }
-    if ($V -is [datetime]) { throw 'PowerShell 7 read a date-like string as a date; run this script in Windows PowerShell 5.1 (powershell.exe)' }
     throw "internal error: unexpected JSON value type $($V.GetType().FullName)"
 }
 function ConvertFrom-JText([string]$Text) {
+    $Text = [regex]::Replace($Text, '"((?>[^"\\]+|\\.)*)"', '"~$1"')
     # -InputObject keeps a top-level array as one value instead of sending its items down the pipeline.
     return (ConvertFrom-JValue (ConvertFrom-Json -InputObject $Text))
 }
@@ -921,25 +932,23 @@ function Get-VariableChanges {
     }
     return $script:Changes
 }
-# What became of the wrapper's old variables, over all releases and both modules (bash: rules.json):
-# Renamed {old: newest name}, Removed {old: why}, Defaults {module: [variables whose default changed]}.
+# What became of the old variables of $script:Module, over all releases (bash: var_rules): Renamed {old:
+# newest name}, Removed {old: why}, Defaults [variables whose default changed].
+$script:Module = 'root'
 function Get-VariableRules {
-    $renamed = New-JObj; $removed = New-JObj
-    $defaults = @{ 'root' = @(); 'tools/least-privilege' = @() }
+    $renamed = New-JObj; $removed = New-JObj; $defaults = @()
     foreach ($r in (Get-VariableChanges)['wrapper'].Items) {
-        foreach ($m in @('root', 'tools/least-privilege')) {
-            if (-not $r.Contains($m)) { continue }
-            $e = $r[$m]
-            if ($e.Contains('renamed')) {
-                foreach ($k in @(Get-JKeys $e['renamed'])) {
-                    foreach ($o in @(Get-JKeys $renamed)) { if ($renamed[$o] -ceq $k) { $renamed[$o] = $e['renamed'][$k] } }
-                    $renamed[$k] = $e['renamed'][$k]
-                }
+        if (-not $r.Contains($script:Module)) { continue }
+        $e = $r[$script:Module]
+        if ($e.Contains('renamed')) {
+            foreach ($k in @(Get-JKeys $e['renamed'])) {
+                foreach ($o in @(Get-JKeys $renamed)) { if ($renamed[$o] -ceq $k) { $renamed[$o] = $e['renamed'][$k] } }
+                $renamed[$k] = $e['renamed'][$k]
             }
-            if ($e.Contains('removed')) { foreach ($k in @(Get-JKeys $e['removed'])) { $removed[$k] = $e['removed'][$k] } }
-            if ($e.Contains('changed')) {
-                foreach ($k in @(Get-JKeys $e['changed'])) { if ($e['changed'][$k].Contains('default')) { $defaults[$m] += $k } }
-            }
+        }
+        if ($e.Contains('removed')) { foreach ($k in @(Get-JKeys $e['removed'])) { $removed[$k] = $e['removed'][$k] } }
+        if ($e.Contains('changed')) {
+            foreach ($k in @(Get-JKeys $e['changed'])) { if ($e['changed'][$k].Contains('default')) { $defaults += $k } }
         }
     }
     foreach ($o in @(Get-JKeys $renamed)) {
@@ -947,17 +956,20 @@ function Get-VariableRules {
     }
     return @{ Renamed = $renamed; Removed = $removed; Defaults = $defaults }
 }
+function Get-NewName($Rules, [string]$Name) { if ($Rules.Renamed.Contains($Name)) { return $Rules.Renamed[$Name] }; return $Name }
+# The names of the TF_VAR_ environment variables, sorted.
+function Get-EnvNames {
+    $names = [string[]]@(foreach ($n in [Environment]::GetEnvironmentVariables().Keys) {
+            if ($n.StartsWith('TF_VAR_', [StringComparison]::Ordinal)) { $n.Substring(7) }
+        })
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    foreach ($n in $names) { $n }
+}
 
 # TF_VAR_ environment variables keep working in the new checkout, except for renamed or removed ones.
 function Write-EnvRenameWarnings([string]$Label) {
-    $tfVars = [string[]]@(foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
-            $n = [string]$entry.Key
-            if ($n.StartsWith('TF_VAR_', [StringComparison]::Ordinal)) { $n }
-        })
-    [Array]::Sort($tfVars, [StringComparer]::Ordinal)
     $rules = Get-VariableRules
-    foreach ($n in $tfVars) {
-        $v = $n.Substring(7)
+    foreach ($v in @(Get-EnvNames)) {
         if ($rules.Renamed.Contains($v)) {
             warn "${Label}: TF_VAR_$v is set; the variable is now $($rules.Renamed[$v]), so rename it in your environment."
         } elseif ($rules.Removed.Contains($v)) {
@@ -1003,21 +1015,30 @@ function Get-MappedNames($Set, [string]$NewVtf, [string]$Label) {
 # Defaults that changed: a variable you left at the old release's default (Read-Set's Defaults) whose
 # default differs in the new release gets the old value written into <mapped>, with a comment in
 # <comments>, so the upgrade itself changes nothing. The new defaults are read the same way, with
-# the given files.
+# the given files; the new release's required variables have none, so they stay out.
 function Add-ChangedDefaults($Mapped, $Comments, $OldDefs, [string]$NewVtf, [string]$Base, [string[]]$Pre = @()) {
     $Pre = [string[]]@($Pre | Where-Object { $null -ne $_ })
     $reqNew = @(Get-VarRequired $NewVtf)
-    $reqn = New-JObj
-    foreach ($k in @(Get-JKeys $Mapped)) { if ($reqNew -ccontains $k) { $reqn[$k] = $Mapped[$k] } }
-    $reqnFile = New-TmpName 'reqn' '.json'
-    Write-Utf8 $reqnFile (ConvertTo-JText $reqn)
     $novalidNew = PathJoin $script:Tmp 'novalid-new.tf'
     Remove-ValidationBlocks $NewVtf $novalidNew
-    $ndefs = Invoke-Probe -Vtf $novalidNew -Base $Base -VarFiles ([string[]]@(@($reqnFile) + @($Pre))) -Quiet
-    if ($null -eq $ndefs) { return }
+    $skip = $false
+    $optional = foreach ($line in [IO.File]::ReadAllLines($novalidNew)) {
+        if ($line -cmatch '^variable\s+"([^"]+)"') { $skip = $reqNew -ccontains $Matches[1] }
+        if (-not $skip) { $line }
+    }
+    Write-Utf8 $novalidNew ((@($optional) -join "`n") + "`n")
+    $ndefs = Invoke-Probe -Vtf $novalidNew -Base $Base -VarFiles $Pre
+    if ($null -eq $ndefs) { die "Terraform could not evaluate the defaults in $NewVtf (errors above)" }
+    $rules = Get-VariableRules
+    $envSet = @(foreach ($n in @(Get-EnvNames)) { Get-NewName $rules $n })
+    $old = New-JObj
+    foreach ($k in @(Get-JKeys $OldDefs)) { $old[(Get-NewName $rules $k)] = $OldDefs[$k] }
+    $OldDefs = $old
     $changed = @(foreach ($k in @(Get-JKeys $OldDefs)) {
             if ((-not $Mapped.Contains($k)) -and -not ($script:EnvOnly -ccontains $k) -and $ndefs.Contains($k) -and
-                (-not (Test-JEqual ($ndefs[$k]) ($OldDefs[$k])))) { $k }
+                (-not (Test-JEqual ($ndefs[$k]) ($OldDefs[$k])))) {
+                if ($envSet -ccontains $k) { say "  keep  $k from your environment (its default changed, but a TF_VAR_ sets it)" } else { $k }
+            }
         })
     foreach ($k in $changed) {
         $Mapped[$k] = $OldDefs[$k]
@@ -1087,6 +1108,7 @@ function Convert-DotDotPaths($V, [string]$Dir) {
 # Sets $script:Rc to 2 when the new release rejects a value.
 function Invoke-UpgradeRoot([string]$ODir, [string]$NDir, [string]$Label, [string]$Prefix, [string]$Rules, [string[]]$Pre = @()) {
     $Pre = [string[]]@($Pre | Where-Object { $null -ne $_ })
+    if ($Prefix -ceq '') { $script:Module = 'root' } else { $script:Module = 'tools/least-privilege' }
     $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'", [Globalization.CultureInfo]::InvariantCulture)
     say ''
     say "== $Label"
@@ -1177,18 +1199,18 @@ function Invoke-UpgradeRoot([string]$ODir, [string]$NDir, [string]$Label, [strin
 
     # Backend. backend.tf always comes over, even with its block commented out (local state), so the
     # new release's placeholder backend never takes over. Other files with a backend or cloud block
-    # come over when you added them; a backend you put into a release file is reported instead, since
-    # copying the file would undo the release's changes to it.
+    # come over when you added them; a backend you put into a release file (of either release) is
+    # reported instead, since copying the file would undo the release's changes to it.
     foreach ($f in @(Get-TfFiles $ODir)) {
         $b = [IO.Path]::GetFileName($f)
+        $nb = PathJoin $NDir $b
         if ($b -cne 'backend.tf') {
             if (-not (Test-BackendBlock $f)) { continue }
-            if (Test-InRelease $rel "$Prefix$b") {
+            if ((Test-InRelease $rel "$Prefix$b") -or ((Test-Exists $nb) -and -not (Test-SameFile $f $nb))) {
                 warn "${Label}: you added a backend to the release file $b; move that block into backend.tf in the new checkout (the new $b is the release's)."
                 continue
             }
         }
-        $nb = PathJoin $NDir $b
         if ([IO.File]::Exists($nb) -and (Test-SameFile $f $nb)) { continue }
         say "  copy  $b (backend settings)"
         if (-not $script:Dry) {
@@ -2013,6 +2035,15 @@ function Invoke-Legacy {
         }
     } catch { Resolve-JqError $_ 1 'internal error: the legacy warnings could not be worked out' }
     foreach ($wl in $wall) { if ($wl -cne '') { warn "legacy: $wl" } }
+    $left = @(foreach ($m in @('root', 'persistent-storage')) {
+            $list = $legacyTo[$m]
+            if ($m -ceq 'root') { $set = $cr.Set; $lead = '' } else { $set = $pr.Set; $lead = 'persistent-storage/' }
+            foreach ($k in @(Get-JKeys $list)) {
+                if (-not $list[$k].Contains('dropped') -or $list[$k].Contains('warn') -or -not $set.Contains($k)) { continue }
+                if ($m -ceq 'root' -or -not (Test-JEqual ($set[$k]) ($cr.Set[$k]))) { $lead + $k }
+            }
+        })
+    if ($left.Count -gt 0) { say "  not carried: $($left -join ', ') (tools/upgrade/variable-changes.json says why)" }
 
     # The new release's own checks on these values, run where Terraform will run.
     $check = New-TmpName 'check' '.json'
@@ -2513,15 +2544,31 @@ function Get-UndeclaredKeys([string]$Dir, [string]$Vtf) {
     }
 }
 
+# terraform.tfvars is missing or the release's own, and no other var file sets anything (bash:
+# nothing_to_carry).
+function Test-NothingToCarry([string]$Dir, [string]$Prefix) {
+    $lt = PathJoin $Dir 'terraform.tfvars'
+    if (@(Get-VarFiles $Dir | Where-Object { $_ -cne $lt }).Count -gt 0) { return $false }
+    if ($Dir -ceq $script:CheckoutDir -and $script:ExtraFiles.Count -gt 0) { return $false }
+    $rt = New-TmpName 'rt'
+    return (-not [IO.File]::Exists($lt) -or ((Save-RelFile "${Prefix}terraform.tfvars" $rt) -and (Test-SameText $lt $rt)))
+}
+
 # Invoke-InPlaceRoot <dir> <path prefix> <label> <rules> [files]: the files are read before the
 # directory's own, as in Invoke-UpgradeRoot. Sets $script:Rc to 2 when the release rejects a value.
 function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [string]$Rules, [string[]]$Pre = @()) {
     $Pre = [string[]]@($Pre | Where-Object { $null -ne $_ })
+    if ($Prefix -ceq '') { $script:Module = 'root' } else { $script:Module = 'tools/least-privilege' }
     $relRef = $script:RefName
     $lt = PathJoin $Dir 'terraform.tfvars'
     $vtf = PathJoin $Dir 'variables.tf'
     say ''
     say "== $Label"
+    if (Test-NothingToCarry $Dir $Prefix) {
+        say "  keep  terraform.tfvars: it is missing, or the release's own at $relRef; nothing to carry"
+        Invoke-InPlaceBackend $Dir $Prefix $Label
+        return
+    }
     # The old release's variables.tf, the definitions your values were written against. Without -FromRef
     # they are read against this release's: Assert-FromRef found no changed default that matters to you.
     $ovtf = New-TmpName 'oldvars' '.tf'
@@ -2534,11 +2581,9 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
     $rt = New-TmpName 'reltfvars'
     if (-not (Save-RelFile "${Prefix}terraform.tfvars" $rt)) {
         say "  skip  terraform.tfvars ($relRef has none)"
-    } elseif (-not [IO.File]::Exists($lt)) {
-        say "  skip  terraform.tfvars (none in $Dir; nothing to carry)"
-    } elseif (Test-SameText $lt $rt) {
-        say "  keep  terraform.tfvars: it is the release's own at $relRef; nothing to carry"
     } else {
+        # Without a terraform.tfvars, only your other var files are read.
+        $hasLt = [IO.File]::Exists($lt)
         Write-EnvRenameWarnings $Label
         # Read against the old release's variables (validations off: the new release's checks run
         # below), as -From reads an old checkout, so the baseline holds the old defaults. Names only
@@ -2604,7 +2649,7 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
         Write-Tfvars $mapped $vtf $gen $header $comments
         # Already carried over: written by this script for the same refs, with the same values. Line
         # endings aside: a CRLF checkout (core.autocrlf, an editor) is the same file.
-        $ltText = [IO.File]::ReadAllText($lt)
+        if ($hasLt) { $ltText = [IO.File]::ReadAllText($lt) } else { $ltText = '' }
         $ltLines = $ltText.Replace("`r", '').Split([char]10)
         $first = $ltLines[0]
         if ($ltLines.Count -gt 1) { $second = $ltLines[1] } else { $second = '' }
@@ -2617,13 +2662,15 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
                 if (-not $script:Dry) { [IO.File]::WriteAllBytes($relCopy, [IO.File]::ReadAllBytes($rt)) }
             }
         } else {
-            say "  writing $($mapped.PSBase.Count) variables to terraform.tfvars (yours kept as $([IO.Path]::GetFileName($savedName)); the release's as terraform.tfvars.release)"
+            say "  writing $($mapped.PSBase.Count) variables to terraform.tfvars ($(if ($hasLt) { "yours kept as $([IO.Path]::GetFileName($savedName)); " })the release's as terraform.tfvars.release)"
             if ($dropped) { say "  note  the dropped values aren't lost: your previous terraform.tfvars is kept as $([IO.Path]::GetFileName($savedName)), and other var files are left as they are" }
             if (-not $script:Dry) {
-                [IO.File]::WriteAllBytes($savedName, [byte[]]@())
-                Set-PrivateMode $savedName
-                [IO.File]::WriteAllBytes($savedName, [IO.File]::ReadAllBytes($lt))
-                try { [IO.File]::SetLastWriteTimeUtc($savedName, [IO.File]::GetLastWriteTimeUtc($lt)) } catch { }
+                if ($hasLt) {
+                    [IO.File]::WriteAllBytes($savedName, [byte[]]@())
+                    Set-PrivateMode $savedName
+                    [IO.File]::WriteAllBytes($savedName, [IO.File]::ReadAllBytes($lt))
+                    try { [IO.File]::SetLastWriteTimeUtc($savedName, [IO.File]::GetLastWriteTimeUtc($lt)) } catch { }
+                }
                 [IO.File]::WriteAllBytes((PathJoin $Dir 'terraform.tfvars.release'), [IO.File]::ReadAllBytes($rt))
                 [IO.File]::WriteAllBytes($lt, [IO.File]::ReadAllBytes($gen))
                 Set-PrivateMode $lt
@@ -2633,11 +2680,10 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
     Invoke-InPlaceBackend $Dir $Prefix $Label
 }
 
-# Without -FromRef, stops when the release changed the default of a variable that none of your var files
-# set: only the old release tells the value you have now (bash: need_from_ref).
+# Without -FromRef, stops when a release changed the default of a variable that neither your var files
+# nor your environment set: only the old release tells the value you have now (bash: need_from_ref).
 function Assert-FromRef {
     $co = $script:CheckoutDir
-    $rules = Get-VariableRules
     $files = [System.Collections.Generic.List[string]]::new()
     foreach ($f in $script:ExtraFiles) { $files.Add($f) }
     $names = ''
@@ -2645,14 +2691,13 @@ function Assert-FromRef {
     foreach ($m in @('root', 'tools/least-privilege')) {
         if ($m -ceq 'root') { $prefix = ''; $dir = $co } else { $prefix = "$m/"; $dir = PathJoin $co $m }
         $vtf = PathJoin $dir 'variables.tf'
-        $tv = PathJoin $dir 'terraform.tfvars'
         if (-not [IO.File]::Exists($vtf)) { continue }
         foreach ($f in @(Get-VarFiles $dir)) { $files.Add($f) }
-        # Nothing is carried when terraform.tfvars is missing or the release's own.
-        $rt = New-TmpName 'rt'
-        if (-not [IO.File]::Exists($tv) -or -not (Save-RelFile "${prefix}terraform.tfvars" $rt) -or (Test-SameText $tv $rt)) { continue }
-        $set = @(foreach ($f in $files) { foreach ($k in @(Get-TfvarsKeys $f)) { if ($rules.Renamed.Contains($k)) { $rules.Renamed[$k] } else { $k } } })
-        $changed = [string[]]@(foreach ($k in $rules.Defaults[$m]) { if ($rules.Renamed.Contains($k)) { $rules.Renamed[$k] } else { $k } })
+        if (Test-NothingToCarry $dir $prefix) { continue }
+        $script:Module = $m
+        $rules = Get-VariableRules
+        $set = @(foreach ($k in @(@(Get-EnvNames) + @(foreach ($f in $files) { Get-TfvarsKeys $f }))) { Get-NewName $rules $k })
+        $changed = [string[]]@(foreach ($k in $rules.Defaults) { Get-NewName $rules $k })
         [Array]::Sort($changed, [StringComparer]::Ordinal)
         $new = @(Get-VarNames $vtf)
         $last = ''
@@ -2669,7 +2714,7 @@ function Assert-FromRef {
         $hint = "Likely: -FromRef $($prev.Out.Trim()) (where the checkout was before its last move); check it."
     }
     [Console]::Error.WriteLine("${me}: -InPlace needs -FromRef <git ref> here: the release (its tag) this checkout was on before")
-    [Console]::Error.WriteLine("your git update. This release changed the default of variables that you don't set:$names.")
+    [Console]::Error.WriteLine("your git update. A release changed the default of variables that you don't set:$names.")
     [Console]::Error.WriteLine('Their old value is kept only when the old release is known, so that the upgrade itself changes nothing.')
     [Console]::Error.WriteLine($hint)
     [Console]::Error.WriteLine('Nothing was written.')
@@ -2718,6 +2763,14 @@ function Invoke-InPlace {
     foreach ($f in $script:ExtraFiles) {
         if (Test-ConflictMarkers $f) { die "$f still has git conflict markers; resolve them and rerun; nothing was written." }
     }
+    foreach ($d in @($co, $lpDir)) {
+        foreach ($n in @('terraform.tfvars', 'backend.tf')) {
+            $f = PathJoin $d $n
+            if ([IO.File]::Exists($f) -and (Get-Item -LiteralPath $f -Force).LinkType -ceq 'SymbolicLink') {
+                die "$f is a link, and this script would write through it. Replace it with a copy and rerun; nothing was written."
+            }
+        }
+    }
     if ($script:FromRefName -ceq '') { Assert-FromRef }
     # least-privilege reads the wrapper's var files first, as they are before this run rewrites them.
     $lpPre = [System.Collections.Generic.List[string]]::new()
@@ -2735,17 +2788,9 @@ function Invoke-InPlace {
 
     Invoke-InPlaceRoot $co '' 'Wrapper' 'root'
     if ([IO.File]::Exists((PathJoin $lpDir 'variables.tf'))) {
-        $lrt = New-TmpName 'lprel'
-        $lpTv = PathJoin $lpDir 'terraform.tfvars'
-        if ([IO.File]::Exists($lpTv) -and (Save-RelFile 'tools/least-privilege/terraform.tfvars' $lrt) -and -not (Test-SameText $lpTv $lrt)) {
-            $script:EnvOnly.Clear()
-            $script:EnvPass.Clear()
-            Invoke-InPlaceRoot $lpDir 'tools/least-privilege/' 'tools/least-privilege' 'least-privilege' $lpPre.ToArray()
-        } else {
-            say ''
-            say "== tools/least-privilege: terraform.tfvars is the release's own (or absent); nothing to carry."
-            if ([IO.File]::Exists((PathJoin $lpDir 'backend.tf'))) { Invoke-InPlaceBackend $lpDir 'tools/least-privilege/' 'tools/least-privilege' }
-        }
+        $script:EnvOnly.Clear()
+        $script:EnvPass.Clear()
+        Invoke-InPlaceRoot $lpDir 'tools/least-privilege/' 'tools/least-privilege' 'least-privilege' $lpPre.ToArray()
     }
 
     say ''
@@ -2816,8 +2861,7 @@ try {
         $oldDir = Get-FullDir $From
         if (-not [IO.Directory]::Exists($oldDir)) { die "-From: no such directory: $From" }
         if (-not [IO.Directory]::Exists($newDir)) { die "-To: no such directory: $(if ($To -ceq '') { $newDir } else { $To })" }
-        $cmp = if ($OnWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-        if ([string]::Equals($oldDir, $newDir, $cmp)) { die '-From and -To are the same directory' }
+        if (Test-SameDir $oldDir $newDir) { die '-From and -To are the same directory' }
     }
     $tfCmd = Get-Command terraform -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $tfCmd) { die 'terraform is not installed' }

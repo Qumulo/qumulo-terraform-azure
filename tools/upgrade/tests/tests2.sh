@@ -61,6 +61,48 @@ mkold a13; printf 'variable "a_very_long_variable_name_for_wrapping_terraform_me
 fresh_new b13; TF_VAR_a_very_long_variable_name_for_wrapping_terraform_messages_xyz=v U b13 --from a13 >r13 2>&1; grep -q 'keep  a_very_long_variable_name_for_wrapping_terraform_messages_xyz in your environment' r13 && ok "long TF_VAR-only name detected" || bad "long name"
 # unloaded prod.tfvars warned once
 [ "$(grep -c 'prod.tfvars' r3 | head -1)" -le 2 ] && ! grep -q 'prod.tfvars is not part of the release' r3 && ok "prod.tfvars warned once" || bad "double warn"
+# an unknown old release with a backend in a file the new release has too
+mkold a14; echo '# mine' >>a14/variables.tf; printf '# OLD\nterraform {\n  backend "azurerm" {}\n}\n' >>a14/provider.tf
+fresh_new b14; U b14 --from a14 >r14 2>&1; grep -q 'matches no release' r14 && grep -q 'added a backend to the release file provider.tf' r14 && cmp -s b14/provider.tf <(release_file provider.tf) \
+  && ok "unknown old release: the new release's provider.tf is kept" || bad "unknown release, backend in provider.tf"
+# --from is the new checkout under another name
+fresh_new b15; cp old/terraform.tfvars b15/; ln -sfn b15 a15
+if [ -L a15 ]; then
+  U b15 --from a15 >r15 2>&1; rc=$?; [ $rc = 1 ] && grep -q 'are the same directory' r15 && cmp -s old/terraform.tfvars b15/terraform.tfvars && ok "--from through a link to the new checkout: refused" || bad "link to itself rc=$rc"
+else echo "SKIP --from through a link: no symbolic links here"; fi
+# a tag value that looks like a date
+mkold a16; echo 'tags = { expires = "2026-01-02T03:04:05Z", "/Date(1)/" = "2026-01-02" }' >a16/tags.auto.tfvars
+fresh_new b16; U b16 --from a16 >r16 2>&1; rc=$?; [ $rc = 0 ] && grep -q -F 'expires = "2026-01-02T03:04:05Z"' b16/terraform.tfvars && grep -q -F '"/Date(1)/" = "2026-01-02"' b16/terraform.tfvars && ok "date-like tag values kept as written" || bad "date-like tag rc=$rc"
+
+# --- releases that change defaults, names and requirements (none has yet) ---
+# newrel <dir> <jq object, the release's entry>; setdef <dir> <variable> <default>
+newrel() { fresh_new "$1"; jq ".wrapper += [{version: \"v9.9.9\"} + $2]" "$1/tools/upgrade/variable-changes.json" >vc.tmp && mv vc.tmp "$1/tools/upgrade/variable-changes.json"; }
+setdef() { sed -i "/^variable \"$2\"/,/^}/ s/^\( *default *= *\).*/\1$3/" "$1/variables.tf"; }
+to45='changed: {provider_timeout_minutes: {default: "45"}}'
+newrel b20 "{root: {$to45, added: {must_have: {type: \"string\"}}}}"; setdef b20 provider_timeout_minutes 45; printf 'variable "must_have" {\n  type = string\n}\n' >>b20/variables.tf
+U b20 --from old >r20 2>&1; rc=$?; [ $rc = 2 ] && grep -q 'must_have' r20 && grep -q -x 'provider_timeout_minutes *= 30' b20/terraform.tfvars && ok "a new required variable doesn't hide a changed default" || bad "required + changed default rc=$rc"
+newrel b21 "{root: {$to45}}"; setdef b21 provider_timeout_minutes 45
+TF_VAR_provider_timeout_minutes=90 U b21 --from old >r21 2>&1; rc=$?; [ $rc = 0 ] && grep -q 'keep  provider_timeout_minutes from your environment' r21 && ! grep -q '^provider_timeout_minutes' b21/terraform.tfvars && ok "changed default that a TF_VAR_ sets: not written" || bad "changed default and TF_VAR rc=$rc"
+newrel b22 '{root: {renamed: {provider_timeout_minutes: "provider_timeout_min"}, changed: {provider_timeout_min: {default: "45"}}}}'
+sed -i 's/^variable "provider_timeout_minutes"/variable "provider_timeout_min"/' b22/variables.tf; setdef b22 provider_timeout_min 45
+sed -i 's/var\.provider_timeout_minutes/var.provider_timeout_min/' b22/*.tf
+U b22 --from old >r22 2>&1; rc=$?; [ $rc = 0 ] && grep -q -x 'provider_timeout_min *= 30' b22/terraform.tfvars && ok "renamed variable whose default changed: old default kept" || bad "rename + changed default rc=$rc"
+newrel b23 '{"tools/least-privilege": {removed: {nexus_api_token_or_keyvault_secret_id: "no grant needs it"}}}'
+U b23 --from old >r23 2>&1; rc=$?; [ $rc = 0 ] && grep -q 'rename nexus_api_token -> nexus_api_token_or_keyvault_secret_id' r23 && grep -q '^nexus_api_token_or_keyvault_secret_id' b23/terraform.tfvars && ok "a removal in least-privilege leaves the wrapper's rename alone" || bad "rules per module rc=$rc"
+
+# --- tests-variables.sh itself, on edited copies of this tree ---
+# vars_fail <description> <jq program for variable-changes.json> <expected text>
+vars_fail() {
+  rm -rf vt; mkdir -p vt/tools/least-privilege vt/tools/upgrade/tests; cp "$Q"/*.tf vt/; cp "$Q"/tools/least-privilege/*.tf vt/tools/least-privilege/
+  cp -r "$UPG/releases" vt/tools/upgrade/; cp "$T/tests-variables.sh" vt/tools/upgrade/tests/; jq "$2" "$UPG/variable-changes.json" >vt/tools/upgrade/variable-changes.json
+  bash vt/tools/upgrade/tests/tests-variables.sh current >rvt 2>&1; rc=$?
+  [ $rc = 1 ] && grep -q -F -- "$3" rvt && ok "tests-variables.sh fails: $1" || { bad "tests-variables.sh: $1 (rc=$rc)"; sed 's/^/    /' rvt; }
+}
+vars_fail "a list in place of an object" '.wrapper[-1].root.added = ["brand_new"]' 'jq could not process the file'
+vars_fail "a legacy variable with a list" '.legacy_to_wrapper.root.az_tags = []' 'jq could not process the file'
+vars_fail "a removed name used again" '.wrapper += [{version: "unreleased", root: {added: {nexus_registration_key: {type: "string"}}}}]' 'uses the name nexus_registration_key again'
+vars_fail "a release without its checksums" '.wrapper[-1].version = "v9.9.9"' 'no tools/upgrade/releases/<tag>.sha256 for v9.9.9'
+
 # legacy persistent-storage replication: reported in the header, never written (provider docs)
 . "$T/legacy-lib.sh"
 mkleg leg2 v1.3.3; gen_state leg2/terraform.tfstate; gen_ps_state leg2/persistent-storage/terraform.tfstate '{"repl":"LRS"}'

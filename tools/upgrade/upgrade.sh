@@ -35,7 +35,7 @@
 # the script reads the release's own terraform.tfvars and backend.tf from git (the tag --ref names,
 # else the latest tag behind HEAD, fetching tags once when it is missing), carries the values your
 # local files set into them, and writes them back in place. Values equal to the release's default are
-# left out, and renamed and removed variables are handled as with --from. If this release changed the
+# left out, and renamed and removed variables are handled as with --from. If any release changed the
 # default of a variable that you don't set, the script stops and asks for the release you were on before
 # (--from-ref). It then reads that release's defaults from git and keeps the old value, with a comment, so
 # the upgrade itself changes nothing. Your previous files are kept
@@ -72,7 +72,7 @@
 # terraform.tfvars for that cluster, taking each value from the legacy state where the state records
 # it (names, resource groups, VM size and count, zones, subnet, Key Vault, password secret, floating
 # IPs, NSG sources, identities) and from the legacy tfvars otherwise. Every legacy setting is either
-# carried, or reported with what happens to it. The script ends with the import steps for that cluster;
+# carried, or named in the output. The script ends with the import steps for that cluster;
 # they are also in README.md, under "From the legacy azure-terraform-cnq module". The legacy
 # backend is never carried: the wrapper needs a state of its own.
 #
@@ -141,7 +141,7 @@ else
   [ -d "$old" ] || die "--from: no such directory: $old"
   [ -d "$new" ] || die "--to: no such directory: $new"
   old=$(cd "$old" && pwd); new=$(cd "$new" && pwd)
-  [ "$old" != "$new" ] || die "--from and --to are the same directory"
+  [ ! "$old" -ef "$new" ] || die "--from and --to are the same directory"
 fi
 for t in terraform jq; do command -v "$t" >/dev/null || die "$t is not installed"; done
 if command -v sha256sum >/dev/null; then sha256() { sha256sum "$1" | cut -d' ' -f1; }
@@ -160,21 +160,25 @@ umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cnq-upgrade.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-# rules.json: what became of the wrapper's old variables, over all releases and both modules: renamed
-# {old: newest name}, removed {old: why}, and defaults {module: [variables whose default changed]}.
-var_rules="$tmp/rules.json"
-jq '
-  [.wrapper[] as $r | ("root", "tools/least-privilege") as $m | {m: $m} + ($r[$m] // {})] as $entries
-  | (reduce ($entries[].renamed // {} | to_entries[]) as $n ({}; # jq 1.7 and older need these parentheses
-      map_values(if . == $n.key then $n.value else . end) + {($n.key): $n.value})) as $renamed
-  | ([$entries[].removed // {}] | add) as $removed
-  | {
-      renamed: ($renamed | with_entries(select($removed[.value] == null))),
-      removed: ($removed + ($renamed | with_entries(select($removed[.value] != null) | .value = $removed[.value]))),
-      defaults: (reduce $entries[] as $e ({}; .[$e.m] += [$e.changed // {} | to_entries[] | select(.value | has("default")) | .key]))
-    }' "$changes" >"$var_rules" || die "$(jq --version) could not process $changes; its message is above"
+# rules-<module>.json: what became of the wrapper's old variables, over all releases: renamed
+# {old: newest name}, removed {old: why}, and defaults [variables whose default changed].
+# var_rules is the file of the module at hand.
+for m in root least-privilege; do
+  var_rules="$tmp/rules-$m.json"
+  jq --arg m "$m" '
+    [.wrapper[][if $m == "root" then $m else "tools/" + $m end] // {}] as $entries
+    | (reduce ($entries[].renamed // {} | to_entries[]) as $n ({}; # jq 1.7 and older need these parentheses
+        map_values(if . == $n.key then $n.value else . end) + {($n.key): $n.value})) as $renamed
+    | ([$entries[].removed // {}] | add) as $removed
+    | {
+        renamed: ($renamed | with_entries(select($removed[.value] == null))),
+        removed: ($removed + ($renamed | with_entries(select($removed[.value] != null) | .value = $removed[.value]))),
+        defaults: [$entries[].changed // {} | to_entries[] | select(.value | has("default")) | .key]
+      }' "$changes" >"$var_rules" || die "$(jq --version) could not process $changes; its message is above"
+done
 # old_names: the variables a later release renamed or removed.
 old_names() { jq -r '.renamed + .removed | keys[]' "$var_rules"; }
+env_names() { compgen -e | sed -n 's/^TF_VAR_//p'; }
 
 # --- Terraform as the parser -------------------------------------------------------------------
 # A probe is a throwaway root module holding only a variables.tf and one output that returns every
@@ -398,18 +402,17 @@ copy_referenced() {
 warn_env_renames() {
   local label=$1 v to
   while IFS= read -r v; do
-    v=${v#TF_VAR_}
     to=$(jq -r --arg v "$v" '.renamed[$v] // empty' "$var_rules")
     if [ -n "$to" ]; then
       warn "$label: TF_VAR_$v is set; the variable is now $to, so rename it in your environment."
     elif jq -e --arg v "$v" '.removed | has($v)' "$var_rules" >/dev/null; then
       warn "$label: TF_VAR_$v is set; the new release has no such variable."
     fi
-  done < <(compgen -e | grep -E '^TF_VAR_' || true)
+  done < <(env_names)
 }
 
 # map_names <set.json> <mapped.json> <new variables.tf> <label>: applies the renames and removals
-# (rules.json), reported; <mapped.json> holds only the new release's variables.
+# (var_rules), reported; <mapped.json> holds only the new release's variables.
 map_names() {
   local set=$1 mapped=$2 nvtf=$3 label=$4 k to why newnames
   newnames=$(var_names "$nvtf" | jq -R . | jq -s .)
@@ -441,18 +444,22 @@ map_names() {
 # keep_changed_defaults <set.json> <mapped.json> <comments.json> <new variables.tf> <base dir> [file...]
 # Defaults that changed: a variable you left at the old release's default (<set.json>.defaults, from
 # read_set) whose default differs in the new release gets the old value written, with a comment, so
-# the upgrade itself changes nothing. The new defaults are read the same way, with the given files.
+# the upgrade itself changes nothing. The new defaults are read the same way, with the given files; the
+# new release's required variables have none, so they stay out.
 keep_changed_defaults() {
-  local set=$1 mapped=$2 comments=$3 nvtf=$4 base=$5 ndefs reqn k
+  local set=$1 mapped=$2 comments=$3 nvtf=$4 base=$5 ndefs env k
   shift 5
-  ndefs=$(mktemp "$tmp/ndefs.XXXXXX"); reqn=$(mktemp_sfx "$tmp/reqn.XXXXXX" ".json")
-  jq --argjson req "$(var_required "$nvtf" | jq -R . | jq -s .)" \
-    'with_entries(select(.key as $k | $req | index($k)))' "$mapped" >"$reqn"
+  ndefs=$(mktemp "$tmp/ndefs.XXXXXX")
   strip_validations "$nvtf" "$tmp/novalid-new.tf"
-  probe "$tmp/novalid-new.tf" "$base" "$ndefs" "$reqn" "$@" 2>/dev/null || return 0
+  awk -v req=" $(var_required "$nvtf" | tr '\n' ' ')" '
+    /^variable[[:space:]]/ { n = $2; gsub(/"/, "", n); skip = index(req, " " n " ") } !skip' "$tmp/novalid-new.tf" >"$tmp/optional-new.tf"
+  probe "$tmp/optional-new.tf" "$base" "$ndefs" "$@" || die "Terraform could not evaluate the defaults in $nvtf (errors above)"
+  jq --slurpfile r "$var_rules" 'with_entries(.key |= ($r[0].renamed[.] // .))' "$set.defaults" >"$set.d" && mv "$set.d" "$set.defaults"
+  env=" $(env_names | jq -R -r --slurpfile r "$var_rules" '$r[0].renamed[.] // .' | tr '\n' ' ')"
   for k in $(jq -r --slurpfile n "$ndefs" --slurpfile m "$mapped" --arg envonly "$env_only" \
       '($envonly | split(" ")) as $eo | to_entries[] | select(.key as $k | ($m[0] | has($k) | not) and ($eo | index($k) | not) and ($n[0] | has($k)) and ($n[0][$k] != .value)) | .key' \
       "$set.defaults"); do
+    case "$env" in *" $k "*) say "  keep  $k from your environment (its default changed, but a TF_VAR_ sets it)"; continue ;; esac
     jq --arg k "$k" --slurpfile o "$set.defaults" '. + {($k): $o[0][$k]}' "$mapped" >"$mapped.n" && mv "$mapped.n" "$mapped"
     jq --arg k "$k" --arg was "$(jq -c --arg k "$k" '.[$k]' "$set.defaults")" --arg now "$(jq -c --arg k "$k" '.[$k]' "$ndefs")" \
       '. + {($k): ["The default changed from \($was) to \($now) in this release; the old value is kept so nothing changes. Delete this line to take the new default."]}' \
@@ -472,6 +479,7 @@ in_release() { [ "$1" != unknown ] && awk -v p="$2" '$2 == p { found = 1 } END {
 upgrade_root() {
   local odir=$1 ndir=$2 label=$3 prefix=$4 rules=$5
   shift 5
+  var_rules="$tmp/rules-$rules.json"
   local rel set mapped comments check probed f b skip_vars=0 has_backend=0 stamp
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   say ""
@@ -561,14 +569,14 @@ upgrade_root() {
 
   # Backend. backend.tf always comes over, even with its block commented out (local state), so the
   # new release's placeholder backend never takes over. Other files with a backend or cloud block
-  # come over when you added them; a backend you put into a release file is reported instead, since
-  # copying the file would undo the release's changes to it.
+  # come over when you added them; a backend you put into a release file (of either release) is reported
+  # instead, since copying the file would undo the release's changes to it.
   for f in "$odir"/*.tf; do
     [ -f "$f" ] || continue
     b=$(basename "$f")
     if [ "$b" != backend.tf ]; then
       has_backend_block "$f" || continue
-      if in_release "$rel" "${prefix}$b"; then
+      if in_release "$rel" "${prefix}$b" || { [ -e "$ndir/$b" ] && ! cmp -s "$f" "$ndir/$b"; }; then
         warn "$label: you added a backend to the release file $b; move that block into backend.tf in the new checkout (the new $b is the release's)."
         continue
       fi
@@ -889,6 +897,11 @@ legacy() {
         | .value | select(.warn) | .dropped] | reduce .[] as $m ([]; if index([$m]) then . else . + [$m] end) | .[])
     ' "$facts") || die "internal error: the legacy warnings could not be worked out"
   while IFS= read -r w; do [ -n "$w" ] && warn "legacy: $w"; done <<<"$wall"
+  w=$(jq -r --slurpfile c "$c" --slurpfile p "$p" '
+    def dropped: to_entries[] | select(.value.dropped and (.value.warn | not)) | .key;
+    [.legacy_to_wrapper | (.root | dropped | select(in($c[0]))),
+      (."persistent-storage" | dropped | select(in($p[0]) and $p[0][.] != $c[0][.]) | "persistent-storage/" + .)] | join(", ")' "$changes")
+  [ -z "$w" ] || say "  not carried: $w (tools/upgrade/variable-changes.json says why)"
 
   # The new release's own checks on these values, run where Terraform will run.
   local check probed
@@ -1242,14 +1255,29 @@ undeclared_keys() {
     | grep -v -x -F -f <(var_names "$vtf"; old_names) || true
 }
 
+# nothing_to_carry <dir> <path prefix>: terraform.tfvars is missing or the release's own, and no other
+# var file sets anything.
+nothing_to_carry() {
+  local rt; rt=$(mktemp "$tmp/rt.XXXXXX")
+  [ -z "$(var_files "$1" | grep -v -x -F "$1/terraform.tfvars")" ] || return 1
+  [ "$1" != "$checkout" ] || [ "${#extra_files[@]}" = 0 ] || return 1
+  [ ! -f "$1/terraform.tfvars" ] || { rel_show "$2terraform.tfvars" "$rt" && same_text "$1/terraform.tfvars" "$rt"; }
+}
+
 # inplace_root <dir> <path prefix> <label> <rules> [file...]: the files are read before the
 # directory's own, as in upgrade_root. Sets the global rc to 2 when the release rejects a value.
 inplace_root() {
   local dir=$1 prefix=$2 label=$3 rules=$4
   shift 4
+  var_rules="$tmp/rules-$rules.json"
   local lt="$dir/terraform.tfvars" rt set mapped aug probed gen pre n ovtf oldnames comments
   say ""
   say "== $label"
+  if nothing_to_carry "$dir" "$prefix"; then
+    say "  keep  terraform.tfvars: it is missing, or the release's own at $ref; nothing to carry"
+    inplace_backend "$dir" "$prefix" "$label"
+    return 0
+  fi
   # The old release's variables.tf, the definitions your values were written against. Without --from-ref
   # they are read against this release's: need_from_ref found no changed default that matters to you.
   ovtf=$(mktemp_sfx "$tmp/oldvars.XXXXXX" ".tf")
@@ -1262,11 +1290,9 @@ inplace_root() {
   rt=$(mktemp "$tmp/reltfvars.XXXXXX")
   if ! rel_show "${prefix}terraform.tfvars" "$rt"; then
     say "  skip  terraform.tfvars ($ref has none)"
-  elif [ ! -f "$lt" ]; then
-    say "  skip  terraform.tfvars (none in $dir; nothing to carry)"
-  elif same_text "$lt" "$rt"; then
-    say "  keep  terraform.tfvars: it is the release's own at $ref; nothing to carry"
   else
+    # Without a terraform.tfvars, only your other var files are read.
+    [ -f "$lt" ] || lt=/dev/null
     warn_env_renames "$label"
     # Read against the old release's variables (validations off: the new release's checks run below),
     # as --from reads an old checkout, so the baseline holds the old defaults. Names only this release
@@ -1315,7 +1341,7 @@ inplace_root() {
       rc=2
     fi
     gen=$(mktemp "$tmp/inplace-gen.XXXXXX")
-    pre=$(pre_upgrade_name "$lt")
+    pre=$(pre_upgrade_name "$dir/terraform.tfvars")
     local hdr="# Carried over in place ${from_ref:+from $from_ref }into the release's at $ref on "
     write_tfvars "$mapped" "$dir/variables.tf" "$gen" \
       "$hdr$(date -u +%Y-%m-%d).
@@ -1333,14 +1359,13 @@ inplace_root() {
         [ "$dry" = 1 ] || cp "$rt" "$dir/terraform.tfvars.release"
       fi
     else
-      say "  writing $(jq 'length' "$mapped") variables to terraform.tfvars (yours kept as $(basename "$pre"); the release's as terraform.tfvars.release)"
+      say "  writing $(jq 'length' "$mapped") variables to terraform.tfvars ($([ "$lt" = /dev/null ] || printf 'yours kept as %s; ' "$(basename "$pre")")the release's as terraform.tfvars.release)"
       [ "$dropped" = 0 ] || say "  note  the dropped values aren't lost: your previous terraform.tfvars is kept as $(basename "$pre"), and other var files are left as they are"
       if [ "$dry" = 0 ]; then
-        cp -p "$lt" "$pre"
-        chmod 600 "$pre"
+        if [ "$lt" != /dev/null ]; then cp -p "$lt" "$pre"; chmod 600 "$pre"; fi
         cp "$rt" "$dir/terraform.tfvars.release"
-        cp "$gen" "$lt"
-        chmod 600 "$lt"
+        cp "$gen" "$dir/terraform.tfvars"
+        chmod 600 "$dir/terraform.tfvars"
       fi
     fi
   fi
@@ -1348,29 +1373,28 @@ inplace_root() {
   return 0
 }
 
-# need_from_ref: without --from-ref, stops when the release changed the default of a variable that none of
-# your var files set: only the old release tells the value you have now.
+# need_from_ref: without --from-ref, stops when a release changed the default of a variable that neither
+# your var files nor your environment set: only the old release tells the value you have now.
 need_from_ref() {
-  local m prefix dir f keys rt new names="" prev
-  keys=$(mktemp "$tmp/keys.XXXXXX"); rt=$(mktemp "$tmp/rt.XXXXXX")
-  for f in ${extra_files[@]+"${extra_files[@]}"}; do tfvars_keys "$f"; done >"$keys"
+  local m prefix dir f keys new names="" prev
+  keys=$(mktemp "$tmp/keys.XXXXXX"); env_names >"$keys"
+  for f in ${extra_files[@]+"${extra_files[@]}"}; do tfvars_keys "$f"; done >>"$keys"
   # least-privilege reads the wrapper's var files too, so the names add up.
-  for m in root tools/least-privilege; do
-    prefix=""; [ "$m" = root ] || prefix="$m/"
-    dir="$checkout${prefix:+/$m}"
+  for m in root least-privilege; do
+    prefix=""; [ "$m" = root ] || prefix="tools/$m/"
+    dir="$checkout${prefix:+/tools/$m}"
     [ -f "$dir/variables.tf" ] || continue
     while IFS= read -r f; do tfvars_keys "$f"; done < <(var_files "$dir") >>"$keys"
-    # Nothing is carried when terraform.tfvars is missing or the release's own.
-    if [ ! -f "$dir/terraform.tfvars" ] || ! rel_show "${prefix}terraform.tfvars" "$rt" || same_text "$dir/terraform.tfvars" "$rt"; then continue; fi
+    nothing_to_carry "$dir" "$prefix" && continue
     new=$(var_names "$dir/variables.tf" | jq -R . | jq -s .)
-    names="$names$(jq -R . "$keys" | jq -s -r --arg m "$m" --argjson new "$new" --slurpfile r "$var_rules" '
+    names="$names$(jq -R . "$keys" | jq -s -r --argjson new "$new" --slurpfile r "$tmp/rules-$m.json" '
       $r[0].renamed as $to | map($to[.] // .) as $set
-      | [$r[0].defaults[$m][] | $to[.] // .] | unique[] | select(. as $k | ($new | index($k)) and ($set | index($k) | not)) | " " + .' | tr -d '\r\n')"
+      | [$r[0].defaults[] | $to[.] // .] | unique[] | select(. as $k | ($new | index($k)) and ($set | index($k) | not)) | " " + .' | tr -d '\r\n')"
   done
   [ -n "$names" ] || return 0
   {
     echo "$me: --in-place needs --from-ref <git ref> here: the release (its tag) this checkout was on before"
-    echo "your git update. This release changed the default of variables that you don't set:$names."
+    echo "your git update. A release changed the default of variables that you don't set:$names."
     echo "Their old value is kept only when the old release is known, so that the upgrade itself changes nothing."
     # A hint only, never used by itself: HEAD@{1} is wherever HEAD was before its last move.
     prev=$(git -C "$checkout" describe --tags --abbrev=0 'HEAD@{1}' 2>/dev/null || true)
@@ -1400,6 +1424,11 @@ inplace_main() {
   for f in ${extra_files[@]+"${extra_files[@]}"}; do
     has_conflict_markers "$f" && die "$f still has git conflict markers; resolve them and rerun; nothing was written."
   done
+  for f in "$checkout" "$lp"; do
+    for w in terraform.tfvars backend.tf; do
+      [ ! -L "$f/$w" ] || die "$f/$w is a link, and this script would write through it. Replace it with a copy and rerun; nothing was written."
+    done
+  done
   [ -n "$from_ref" ] || need_from_ref
   # least-privilege reads the wrapper's var files first, as they are before this run rewrites them.
   local -a lp_pre=()
@@ -1411,14 +1440,8 @@ inplace_main() {
 
   inplace_root "$checkout" "" "Wrapper" root
   if [ -f "$lp/variables.tf" ]; then
-    local lrt; lrt=$(mktemp "$tmp/lprel.XXXXXX")
-    if [ -f "$lp/terraform.tfvars" ] && rel_show tools/least-privilege/terraform.tfvars "$lrt" && ! same_text "$lp/terraform.tfvars" "$lrt"; then
-      env_only=" " env_pass=" "
-      inplace_root "$lp" tools/least-privilege/ "tools/least-privilege" least-privilege ${lp_pre[@]+"${lp_pre[@]}"}
-    else
-      say ""; say "== tools/least-privilege: terraform.tfvars is the release's own (or absent); nothing to carry."
-      [ -f "$lp/backend.tf" ] && inplace_backend "$lp" tools/least-privilege/ "tools/least-privilege"
-    fi
+    env_only=" " env_pass=" "
+    inplace_root "$lp" tools/least-privilege/ "tools/least-privilege" least-privilege ${lp_pre[@]+"${lp_pre[@]}"}
   fi
 
   say ""

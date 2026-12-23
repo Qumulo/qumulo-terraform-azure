@@ -254,6 +254,28 @@ UI c17 --in-place --from-ref v8.8.8 >o17c 2>&1; rc=$?
 UI c4 --from-ref v9.0.0 >o17d 2>&1; rc=$?
 [ $rc = 1 ] && grep -q -F -- "$(flag from-ref) applies only to $(flag in-place)" o17d && ok "$(flag from-ref) without $(flag in-place): refused" || bad "from-ref without in-place rc=$rc"
 
+# 18. Settings only in other var files, with terraform.tfvars the release's own or missing.
+clone_at c18 next4; cp "$F/terraform.tfvars" c18/prod.auto.tfvars; sed -i '/^provider_timeout_minutes/d' c18/terraform.tfvars; git -C c18 commit -q -am "no timeout" ; git -C c18 tag v9.5.0
+UI c18 --in-place >o18 2>&1; rc=$?
+[ $rc = 1 ] && grep -q -F "A release changed the default of variables that you don't set: provider_timeout_minutes." o18 && ok "settings in prod.auto.tfvars: a changed default is noticed" || bad "auto.tfvars, changed default rc=$rc"
+UI c18 --in-place --from-ref v9.0.0 >o18b 2>&1; rc=$?
+[ $rc = 0 ] && grep -q -x 'provider_timeout_minutes *= 30' c18/terraform.tfvars && grep -q '^nexus_api_token_or_keyvault_secret_id' c18/terraform.tfvars && ok "settings in prod.auto.tfvars: carried" || bad "auto.tfvars carried rc=$rc"
+clone c18c; mv c18c/terraform.tfvars c18c.rel; cp "$F/terraform.tfvars" c18c/prod.tfvars
+UI c18c --in-place --var-file "$(native "$WORK/c18c/prod.tfvars")" >o18c 2>&1; rc=$?
+[ $rc = 0 ] && grep -q '^nexus_api_token_or_keyvault_secret_id' c18c/terraform.tfvars && cmp -s c18c.rel c18c/terraform.tfvars.release && [ "$(pre_files c18c terraform.tfvars)" = 0 ] && ok "settings only in a $(flag var-file) file, no terraform.tfvars: carried" || bad "var-file only rc=$rc"
+clone c18d; echo 'deployer_principal_id = "99999999-8888-7777-6666-555555555555"' >c18d/tools/least-privilege/me.auto.tfvars; UI c18d --in-place >o18d 2>&1; rc=$?
+[ $rc = 0 ] && grep -q '99999999' c18d/tools/least-privilege/terraform.tfvars && ok "least-privilege settings in an auto.tfvars: carried" || bad "least-privilege auto.tfvars rc=$rc"
+clone_at c18e next4; edit_tfvars c18e; TF_VAR_provider_timeout_minutes=90 UI c18e --in-place >o18e 2>&1; rc=$?
+[ $rc = 0 ] && ok "changed default that a TF_VAR_ sets, no $(flag from-ref): accepted" || bad "TF_VAR and changed default rc=$rc"
+
+# 19. A linked terraform.tfvars or backend.tf is refused: writing would change the file it points to.
+for x in terraform.tfvars backend.tf tools/least-privilege/terraform.tfvars; do
+  clone c19; edit_tfvars c19; cp "c19/$x" c19.target; rm "c19/$x"; ln -s "$WORK/c19.target" "c19/$x"; cp c19.target c19.orig
+  [ -L "c19/$x" ] || { echo "SKIP linked $x: no symbolic links here"; continue; }
+  UI c19 --in-place >o19 2>&1; rc=$?
+  [ $rc = 1 ] && grep -q -F "$x is a link" o19 && cmp -s c19.orig c19.target && [ -L "c19/$x" ] && ok "linked $x: refused" || bad "linked $x rc=$rc"
+done
+
 # 15. The repository's .gitignore keeps the copies out of commits; .gitattributes keeps *.sh LF.
 grep -q -F 'ignored by git' o1 && grep -q -F 'secrets included' o1 && ok "summary says the copies are ignored by git and hold old values" || bad "summary gitignore note"
 rm -rf gi; mkdir gi; git -C gi init -q; cp "$Q/.gitignore" "$Q/.gitattributes" gi/

@@ -235,6 +235,11 @@ mk 91 v1.3.3 '{"kv":"none","rs":{"persistent_storage_resource_group":"legacytest
 chk "Key Vault built from remote-state keyvault_name" eval 'rc_is $rc 0 && has $F "resourceGroups/legacytest-psrg/providers/Microsoft.KeyVault/vaults/legacytestkv01"'
 mk 92 v1.3.3 '{"kv":"none","rs":{"persistent_storage_resource_group":"legacytest-psrg"}}' none; go 92
 chk "Key Vault nowhere: refused" eval 'rc_is $rc 1 && has o92 "Key Vault isn'"'"'t in" && [ ! -f N92/terraform.tfvars.release ]'
+mk 94 v1.3.3; tfv L94 q_boot_drive_size 512; tfv L94 az_lock_rg true
+jq '.resources += [{mode: "data", type: "azurerm_storage_account_sas", name: "storage", provider: "p", instances: [{index_key: 0, schema_version: 0, attributes: {start: "2026-01-02T03:04:05Z", expiry: "2026-01-02T04:04:05Z"}}]}]' L94/persistent-storage/terraform.tfstate >st94.json; cp st94.json L94/persistent-storage/terraform.tfstate
+go 94
+chk "timestamps in the storage state: read" eval 'rc_is $rc 0 && has $F "key_vault_id"'
+chk "dropped settings without a warning: listed" eval 'grep -E "^  not carried: .*az_lock_rg.*q_boot_drive_size" o94 >/dev/null && hasnt o94 "persistent-storage/deployment_name"'
 if [ "$IMPL" = sh ]; then
   mkdir -p shim; printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/shim/argv.log"\nexec %s "$@"\n' "$PWD" "$(command -v jq)" >shim/jq; chmod +x shim/jq; rm -f shim/argv.log
   mk 93 v1.3.3; PATH="$PWD/shim:$PATH" go 93
