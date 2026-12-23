@@ -56,9 +56,10 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `ci-lock`), and no `listKeys` on the account: an account key would give full control of every
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
-  workflows pass instead of free-form steps. `basic`, which every pull
+  workflows pass instead of free-form steps. A `#` starts a comment. `basic`, which every pull
   request runs, resizes the NeuralSearch VM; `topology` is the full sequence below and resizes the
-  cluster's nodes at its end.
+  cluster's nodes at its end; `default` has no steps, so its run ends after the tag edit with the
+  destroy and the leftovers check.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -287,15 +288,23 @@ Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there 
 | Workflow | Starts | Tests | Result |
 |---|---|---|---|
 | `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
-| `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation | the commit status `azure / topology` |
+| `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation; beside it, a deployment of one node without NeuralSearch and without optional steps | the commit status `azure / topology` |
 
 - **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
   Without a version it takes the newest provider release. The branch must contain the workflow.
 - **One at a time:** a second topology run waits for the first. GitHub keeps one waiting run: starting a
   third cancels the one that waits.
-- **The status** is `success` only for a full pass. `failure` means that the tested code failed, and `error`
-  that nothing was tested or the run was cancelled. It names the provider version and links the run. A
-  version that cannot be found fails the run and leaves the commit's status as it was.
+- **Two parts side by side:** the jobs `topology` and `default_deploy` call `azure.yml` with the presets
+  `topology` and `default`. Each starts a private run of its own, waits for a place by itself, and cleans up
+  after itself. When one part ends early, the other goes on: a part that a newer push replaced, or whose role
+  change waits for approval, fails and does not cancel the run, as `azure / test` does. "Re-run failed jobs"
+  repeats the part that failed.
+- **The status** is one for both parts. It is `success` only when both passed. `failure` means that the tested
+  code failed in one of them, and `error` that none failed and at least one was not tested or was cancelled.
+  The text names the part that decided and says in a word how the other ended, for example
+  `default deploy: failure: apply FAILED (private run 12); topology passed; provider 1.5.1`. It links the
+  run, whose jobs show both results in full. A version that cannot be found fails the run and leaves the
+  commit's status as it was.
 - **For a gate that reads the status:** any writer can post a status of this name. Take only those that
   `github-actions[bot]` created.
 
@@ -314,6 +323,10 @@ unfinished:
    topology run with that release began on `main` that evening, when one began on this commit that day, or
    when this commit already has a result with it. So a commit that failed is not tested again by itself: start
    it by hand, for example after an outage. One that ended without a test is tried again the next evening.
+   A `failure` counts as a result even when the other part was not tested, which its text then says: "Re-run
+   failed jobs" runs both again. A topology run that ended during the day because a role change waited for
+   approval counts as begun on this commit that day: re-run it once the change is approved, or it is tried
+   again a day later.
 
 After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
 workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.
@@ -323,7 +336,8 @@ by hand there:
 
 - When the newest run of either workflow fails, it opens the issue, or adds a comment to the open one.
 - A cancelled run for a named provider version is reported too, when that version has no other result: it is
-  not started again. Re-run it, for example once a role change is approved.
+  not started again. Re-run it, for example once a role change is approved. (A topology run that waits for
+  that approval fails, and is reported as a failed one.)
 - It closes the issue when the newest run of both has passed, and not while that run is being run again.
 - A push that changed only documentation does not count, nor does a run with an older provider version than one
   already tested.
