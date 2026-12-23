@@ -1117,7 +1117,7 @@ jobs:
               def lifecycle_label:
                 IN("network-access", "node-tags-check") or
                 IN("login", "checkout", "lock", "init", "plan", "apply", "floats", "replan", "tag-edit", "rotation",
-                   "resize", "search-vm", "apply-watch", "boot-logs", "provisioner-log", "hold", "float-reattach", "destroy", "leftovers", "lifecycle") or step_value;
+                   "resize", "search-vm", "apply-watch", "boot-logs", "provisioner-log", "encryption-key", "key-grants", "hold", "float-reattach", "destroy", "leftovers", "lifecycle") or step_value;
               def job_label:
                 IN("prepare", "clone", "source-check", "preset", "rights-wait", "tripwire", "verdict");
               def launch_step:

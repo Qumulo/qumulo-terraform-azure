@@ -164,6 +164,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   networking_mode                         = var.networking_mode
   node_count                              = var.node_count
   node_replacement_when_changed           = var.node_replacement_when_changed
+  node_tags                               = var.node_tags
   nsg_allow_ingress_icmp                  = var.nsg_allow_ingress_icmp
   package_url                             = var.package_url
   persistent_storage_resource_group       = var.persistent_storage_resource_group
