@@ -41,6 +41,8 @@ cat >steps2 <<STEPS
   2. Set the Nexus API token, which every command below needs: nexus_api_token_or_keyvault_secret_id in
      terraform.tfvars, or QUMULO_NEXUS_API_TOKEN in the environment.
   3. terraform init
+     If you deploy with tools/least-privilege, apply it now (see "Using identities you already have" in its
+     README). The nodes' identity can't change after the import, nor provisioner_identity_id once it is set.
   4. terraform import qumulo_filesystem_azure.cluster "$SUB/legacytest-q1w2e3/legacytest-q1w2e3"
   5. Check the cluster's capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp) and set
      soft_capacity_limit_tb to it, in TB (decimal; the cluster may report slightly less than the round

@@ -83,6 +83,13 @@ deployer possible.
 - The **provisioner identity** belongs to the short-lived VM that configures
   the cluster and reports progress.
 
+Identities you already have work too, wherever they live, and one identity can
+serve as both. Give it every node and provisioner role in step 7, each once. If
+it is outside the deployment resource group, also assign **Managed Identity
+Operator** (built-in) on the identity to the deployer: attaching it to a VM needs
+`Microsoft.ManagedIdentity/userAssignedIdentities/assign/action` there, and the
+Deployer role reaches only the deployment resource group.
+
 ## Step 3: Custom role "Qumulo CNQ Deployer" (resource group)
 
 Portal: the resource group → **Access control (IAM) → Add → Add custom role →

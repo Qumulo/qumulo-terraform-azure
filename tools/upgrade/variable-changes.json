@@ -374,6 +374,8 @@
           "ns_resource_group_name": { "type": "string", "default": "null" },
           "create_ns_resource_group": { "type": "bool", "default": "null" },
           "ssh_public_key_id": { "type": "string", "default": "null" },
+          "cluster_node_identity_id": { "type": "string", "default": "null" },
+          "provisioner_identity_id": { "type": "string", "default": "null" },
           "role_definitions": { "type": "map(string)", "default": "null" }
         }
       }

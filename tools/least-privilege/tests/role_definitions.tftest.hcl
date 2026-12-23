@@ -19,6 +19,14 @@ mock_provider "azurerm" {
   }
 }
 
+mock_provider "azurerm" {
+  alias = "node_identity"
+}
+
+mock_provider "azurerm" {
+  alias = "provisioner_identity"
+}
+
 variables {
   azure_subscription_id = "00000000-0000-0000-0000-000000000000"
   location              = "westus2"
