@@ -1,4 +1,5 @@
 start-nodes=3
+deletion-protection
 rotate-ssh-key
 node-tags
 zones=1,2,3

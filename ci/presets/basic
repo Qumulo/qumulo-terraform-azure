@@ -1,2 +1,3 @@
 start-nodes=3
+deletion-protection
 ns-vm-type=Standard_D32as_v5

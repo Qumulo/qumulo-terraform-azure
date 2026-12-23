@@ -41,14 +41,16 @@ list() { sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' "$presets
 # An empty pattern would match every line.
 check "the grammar was found" "^(replace|" "${grammar:0:10}"
 for preset in basic topology default; do
-  # start-nodes is not in the grammar of the steps: it comes first, and only there.
+  # start-nodes and deletion-protection are not in the grammar of the steps: they come first, in this order.
   while IFS= read -r st; do
     check "$preset: $st" 1 "$(grep -cE -- "$grammar" <<<"$st")"
-  done < <(list "$preset" | sed -E '1{/^start-nodes=([3-9]|1[0-9]|2[0-4])$/d}')
+  done < <(list "$preset" | sed -E '1{/^start-nodes=([3-9]|1[0-9]|2[0-4])$/d}' | sed '1{/^deletion-protection$/d}')
 done
 
 check "basic starts with 3 nodes" start-nodes=3 "$(list basic | head -n 1)"
 check "topology starts with 3 nodes" start-nodes=3 "$(list topology | head -n 1)"
+check "basic turns deletion protection on" deletion-protection "$(list basic | sed -n 2p)"
+check "topology turns deletion protection on" deletion-protection "$(list topology | sed -n 2p)"
 check "default has no step" "" "$(list default)"
 check "basic: at most 24 node vCPUs" "24 start-nodes=3" "$(list basic | peak)"
 check "topology: at most 48 node vCPUs" "48 zones=1,2,3" "$(list topology | peak)"

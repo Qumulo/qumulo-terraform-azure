@@ -57,8 +57,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
   workflows pass instead of free-form steps. A `#` starts a comment. `basic`, which every pull
-  request runs, starts with 3 nodes and resizes the NeuralSearch VM; `topology` also starts with 3
-  and is the full sequence below; `default` has no steps, so its cluster has the one node of the
+  request runs, starts with 3 nodes and deletion protection and resizes the NeuralSearch VM; `topology` starts the same
+  way and is the full sequence below; `default` has no steps, so its cluster has the one node of the
   inputs and its run ends after the tag edit with the destroy and the leftovers check.
 - **The start of the cluster:** `--step start-nodes=N`, which must come first, is part of the create
   and no change after it. The cluster is created with N nodes (3-24) in place of the inputs'
@@ -66,6 +66,22 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `node_tags` for the tag `ci_window`. After the create the script checks that each node VM has its own
   value, and that every NIC, disk and the NeuralSearch VM has the shared one. The count is in the
   preset, so it belongs to the commit under test: a branch with an older preset starts as it always did.
+- **Deletion protection:** `--step deletion-protection`, first or right after `start-nodes=N`, creates the
+  cluster with `deletion_protection = true`, whatever the inputs say. `basic` and `topology` have it,
+  `default` does not. The provider then puts a `CanNotDelete` lock on each node VM, each storage account
+  and the NeuralSearch VM. The script checks after the create and after every step that exactly these have
+  one, so a node that a step adds must be locked too. As its last change it applies
+  `deletion_protection = false` and checks that no lock is left. The switch and the way back are in the
+  same script on purpose: leave `deletion_protection` false in the inputs, because a commit with an older
+  script would not turn it off.
+- **When a run ends with protection on:** the provider refuses a destroy while the state says
+  `deletion_protection = true`. After a failure, a signal or a time limit the script makes no apply,
+  because on a half-made cluster that would first go on with the change that failed. It deletes the locks
+  on this run's own VMs and storage accounts, with 3 minutes of tries, and the destroy's refresh then
+  finds protection off. When that refresh can't read the locks, it keeps the old value and the destroy is
+  refused. The script then writes `false` into the state itself and destroys without a refresh. The
+  provider removes each lock before it deletes the resource, so this works with locks still there.
+  `locks.stderr` and `locks.txt` in the log directory have the details.
 - **vCPUs of a preset:** the Azure test keeps a fixed number of node vCPUs free for a run: 24 for
   `basic` (3 nodes of 8) and 48 for `topology`. A replacement or a new node size builds all new nodes
   before the old ones go, so both count. `tests/test-presets.sh` adds this up for every step. The
@@ -124,7 +140,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   a larger node size and scale up:
 
   ```
-  --step start-nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 \
+  --step start-nodes=3 --step deletion-protection --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 \
     --step nodes=1 --step vm-type=Standard_L16s_v4 --step nodes=3
   ```
 
@@ -161,7 +177,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   to 14 columns, one space, the status), except the `RESULT` lines. This is the complete list; a
   public log filter may pass exactly these and withhold anything else, so a change here is a change
   to that filter. `<n>` is a decimal number; `<step>` is a `--step` value with `=` and `,` turned
-  into `-` (for example `nodes-3-zones-1-2-3`), and `start-nodes=N` prints no such line; `<hex12>` is the first 12 hex digits of the commit.
+  into `-` (for example `nodes-3-zones-1-2-3`), and `start-nodes=N` and `deletion-protection` print no such line; `<hex12>` is the first 12 hex digits of the commit.
 
   | label | status |
   |---|---|
@@ -183,6 +199,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
   | `node-tags-check` | after the create with `start-nodes=N`, and after the step `node-tags`: `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)` (the step only), `FAILED (needs at least 3 nodes)` (the step only), `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
+  | `protection` | with `deletion-protection`: `ok (<n> node VMs, <n> storage accounts, <n> NeuralSearch VMs locked after create)`, `FAILED after create (see locks.txt)`, the same two with `<step>` for `create`; after protection was turned off `ok (no locks left)`, `FAILED (locks left or not readable, see locks.txt)` |
+  | `protection-off` | with `deletion-protection`: `ok`, `FAILED` for the apply that turns it off; `ok (no locks left before the destroy)`, `not complete (see locks.stderr)` when the script deleted the locks itself |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
@@ -281,6 +299,16 @@ Tests the `node-tags` step and `start-nodes`, with fakes of every tool:
 
 ```
 ci/tests/test-node-tags.sh
+```
+
+## `tests/test-protection.sh`
+
+Tests `deletion-protection`, with fakes of every tool that act as the provider's source says: a run that
+passes, and runs that fail or are interrupted at each apply. Every case must end with the cluster and its
+locks gone:
+
+```
+ci/tests/test-protection.sh
 ```
 
 ## `tests/test-presets.sh`
