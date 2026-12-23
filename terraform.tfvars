@@ -23,6 +23,7 @@
 # ssh_public_key_id             - (REQUIRED unless ssh_public_key_path) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
 # ssh_public_key_path           - (LEGACY) Path to a local SSH public key file; prefer ssh_public_key_id. ie: "~/.ssh/id_rsa.pub"
 # tags                          - (OPTIONAL) Tags to apply to all Azure resources created for this cluster.
+# node_tags                     - (OPTIONAL) Tag values that differ per node, to stagger patch windows. Each list needs at least node_count values, and the key should be in tags too. See "Staggering node maintenance windows" in the README. Example: { maintenanceWindow = ["sun-0200", "sun-0300", "sun-0400"] }
 #subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
 #ssh_public_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.Compute/sshPublicKeys/my-ssh-key"
 # ssh_public_key_path = "~/.ssh/id_rsa.pub"   # legacy alternative to ssh_public_key_id
@@ -50,6 +51,7 @@ tags = {
   department = "it"
   purpose    = "prod"
 }
+node_tags = null
 
 # ***** Qumulo Cluster Variables ******
 # admin_pwd_or_keyvault_secret_id - The password may be provided as text OR pulled from Azure Key Vault by referencing the secret's resource ID
