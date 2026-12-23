@@ -2971,7 +2971,10 @@ try {
         say '  7. terraform apply'
         say ''
         say 'Import turns on local authentication (access keys) in the cluster''s App Configuration store if it was off.'
-        say 'The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn''t registered yet.'
+        say 'The first apply registers the cluster with Nexus if it isn''t registered yet, and can start a provisioner VM.'
+        say 'If it does, it first deletes the legacy module''s provisioner VM with its disk and network interface, and it'
+        say 'creates a Log Analytics workspace, a data collection endpoint, and a data collection rule for the provisioner''s'
+        say 'log. The plan shows neither, and still says 0 to destroy.'
         say 'Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster''s resources.'
     } else {
         say "Done. Next, in ${newDir}: terraform init, then terraform plan. Read the plan before applying: a"

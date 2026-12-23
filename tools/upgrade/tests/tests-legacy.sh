@@ -58,7 +58,10 @@ cat >steps2 <<STEPS
   7. terraform apply
 
 Import turns on local authentication (access keys) in the cluster's App Configuration store if it was off.
-The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn't registered yet.
+The first apply registers the cluster with Nexus if it isn't registered yet, and can start a provisioner VM.
+If it does, it first deletes the legacy module's provisioner VM with its disk and network interface, and it
+creates a Log Analytics workspace, a data collection endpoint, and a data collection rule for the provisioner's
+log. The plan shows neither, and still says 0 to destroy.
 Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources.
 STEPS
 chk "import steps end the run" diff steps2 <(tr -d '\r' <o2 | tail -n "$(wc -l <steps2)")

@@ -115,7 +115,7 @@ It writes `terraform.tfvars`, then prints these steps with your cluster's import
 6. `terraform plan`. A normal first plan updates the cluster in place, destroys nothing, and may add `terraform_data` resources for the hook watch. Many settings go from unset to a value. IP addresses show as "known after apply", which by itself does not mean that they change. Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes `vm_type`, `node_count`, `availability_zones`, or the image: that rebuilds or removes nodes, even though the plan calls it an in-place update.
 7. `terraform apply`
 
-Import turns on local authentication (access keys) in the cluster's App Configuration store if it was off. The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn't registered yet. Never run `terraform destroy` in the legacy checkout afterwards: its state still lists this cluster's resources.
+Import turns on local authentication (access keys) in the cluster's App Configuration store if it was off. The first apply registers the cluster with Nexus if it isn't registered yet, and can start a provisioner VM. If it does, it first deletes the legacy module's provisioner VM with its disk and network interface, and it creates a Log Analytics workspace, a data collection endpoint, and a data collection rule for the provisioner's log. The plan shows neither, and still says 0 to destroy. Never run `terraform destroy` in the legacy checkout afterwards: its state still lists this cluster's resources.
 
 ## Following a deployment
 
