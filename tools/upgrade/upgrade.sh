@@ -12,7 +12,7 @@
 #                            [--dry-run] [--force]
 #   tools/upgrade/upgrade.sh --from <legacy azure-terraform-cnq checkout> --core-version <x.y.z>
 #                            [--legacy-state <file>] [--legacy-storage-state <file>] [--dry-run] [--force]
-#   tools/upgrade/upgrade.sh --in-place [<checkout>] --from-ref <git ref> [--ref <git ref>]
+#   tools/upgrade/upgrade.sh --in-place [<checkout>] [--from-ref <git ref>] [--ref <git ref>]
 #                            [--var-file <file>]... [--dry-run]
 #
 #   --from          the checkout you deploy from today (the directory holding its terraform.tfvars)
@@ -34,19 +34,19 @@
 # release yourself (git pull, checkout or merge), keeping your own terraform.tfvars and backend.tf:
 # the script reads the release's own terraform.tfvars and backend.tf from git (the tag --ref names,
 # else the latest tag behind HEAD, fetching tags once when it is missing), carries the values your
-# local files set into them, and writes them back in place. Your values are read against the
-# variables.tf of the release you were on before (--from-ref, also read from git), exactly as --from
-# reads an old checkout: values equal to that release's default are left out, renamed and removed
-# variables are handled the same way, and a default that changed between the two releases keeps
-# its old value, with a comment, so the upgrade itself changes nothing. Your previous files are kept
+# local files set into them, and writes them back in place. Values equal to the release's default are
+# left out, and renamed and removed variables are handled as with --from. If this release changed the
+# default of a variable that you don't set, the script stops and asks for the release you were on before
+# (--from-ref). It then reads that release's defaults from git and keeps the old value, with a comment, so
+# the upgrade itself changes nothing. Your previous files are kept
 # as *.pre-upgrade-<time> and the release's as terraform.tfvars.release; tools/least-privilege is
 # handled the same way when its terraform.tfvars differs from the release's. A backend block of the
 # release's type gets your attribute values; any other backend.tf is left as it is, with a warning.
 # It refuses a file that still has git conflict markers, never runs a git command that changes
 # HEAD, the index, branches or stashes, and touches no state, hooks or keys. Rerunning it is safe.
 #   <checkout>      the git work tree to update; defaults to the checkout this script belongs to
-#   --from-ref      required: the release's tag (or any commit) the checkout was on before your git
-#                   update, e.g. v1.4.5; 'git reflog' shows where it was
+#   --from-ref      the release's tag (or any commit) the checkout was on before your git update, e.g.
+#                   v1.4.5; needed only when the script asks. 'git reflog' shows where it was
 #   --ref           the release's tag (or any commit) to take the release's files from
 #
 # What it carries, for releases v1.4.3 to v1.4.6 of this wrapper:
@@ -86,6 +86,8 @@ me=$(basename "$0")
 mktemp_sfx() { local f; f=$(mktemp "$1") && mv "$f" "$f$2" && echo "$f$2"; }
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 releases="$here/releases"
+# What each release added, removed, renamed or changed in its variables, from the first legacy release on.
+changes="$here/variable-changes.json"
 marker="# Written by tools/upgrade/upgrade.sh"
 
 die() { echo "$me: $*" >&2; exit 1; }
@@ -130,23 +132,6 @@ if [ "$inplace" = 1 ]; then
   [ "$(git -C "$checkout" rev-parse --is-inside-work-tree 2>/dev/null || true)" = true ] \
     || die "--in-place: $checkout is not a git work tree; use --from <old checkout> for a release you unpacked from an archive"
   [ -f "$checkout/variables.tf" ] || die "--in-place: no variables.tf in $checkout"
-  if [ -z "$from_ref" ]; then
-    {
-      echo "$me: --in-place needs --from-ref <git ref>: the release (its tag) this checkout was on before"
-      echo "your git update. Your values are compared with that release's defaults, so a default that"
-      echo "changed in the new release keeps its old value and the upgrade itself changes nothing."
-      # A hint only, never used by itself: HEAD@{1} is wherever HEAD was before its last move.
-      prev=$(git -C "$checkout" describe --tags --abbrev=0 'HEAD@{1}' 2>/dev/null || true)
-      cur=$ref; [ -n "$cur" ] || cur=$(git -C "$checkout" describe --tags --abbrev=0 2>/dev/null || true)
-      if [ -n "$prev" ] && [ "$prev" != "$cur" ]; then
-        echo "Likely: --from-ref $prev (where the checkout was before its last move); check it."
-      else
-        echo "'git reflog' in $checkout shows where it was."
-      fi
-      echo "Nothing was written."
-    } >&2
-    exit 1
-  fi
   old=$checkout new=$checkout
 else
   [ -z "$ref" ] || die "--ref applies only to --in-place"
@@ -174,6 +159,22 @@ ver_ge() { awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y
 umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cnq-upgrade.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+
+# rules.json: what became of the wrapper's old variables, over all releases and both modules: renamed
+# {old: newest name}, removed {old: why}, and defaults {module: [variables whose default changed]}.
+var_rules="$tmp/rules.json"
+jq '
+  [.wrapper[] as $r | ("root", "tools/least-privilege") as $m | {m: $m} + ($r[$m] // {})] as $entries
+  | reduce ($entries[].renamed // {} | to_entries[]) as $n ({};
+      map_values(if . == $n.key then $n.value else . end) + {($n.key): $n.value}) as $renamed
+  | ([$entries[].removed // {}] | add) as $removed
+  | {
+      renamed: ($renamed | with_entries(select($removed[.value] == null))),
+      removed: ($removed + ($renamed | with_entries(select($removed[.value] != null) | .value = $removed[.value]))),
+      defaults: (reduce $entries[] as $e ({}; .[$e.m] += [$e.changed // {} | to_entries[] | select(.value | has("default")) | .key]))
+    }' "$changes" >"$var_rules" || die "could not read $changes"
+# old_names: the variables a later release renamed or removed.
+old_names() { jq -r '.renamed + .removed | keys[]' "$var_rules"; }
 
 # --- Terraform as the parser -------------------------------------------------------------------
 # A probe is a throwaway root module holding only a variables.tf and one output that returns every
@@ -395,42 +396,45 @@ copy_referenced() {
 
 # TF_VAR_ environment variables keep working in the new checkout, except for renamed or removed ones.
 warn_env_renames() {
-  local label=$1 v
+  local label=$1 v to
   while IFS= read -r v; do
     v=${v#TF_VAR_}
-    case "$v" in
-      nexus_api_token) warn "$label: TF_VAR_nexus_api_token is set; the variable is now nexus_api_token_or_keyvault_secret_id, so rename it in your environment." ;;
-      nexus_registration_key|provisioner_custom_image_id) warn "$label: TF_VAR_$v is set; the new release has no such variable." ;;
-    esac
+    to=$(jq -r --arg v "$v" '.renamed[$v] // empty' "$var_rules")
+    if [ -n "$to" ]; then
+      warn "$label: TF_VAR_$v is set; the variable is now $to, so rename it in your environment."
+    elif jq -e --arg v "$v" '.removed | has($v)' "$var_rules" >/dev/null; then
+      warn "$label: TF_VAR_$v is set; the new release has no such variable."
+    fi
   done < <(compgen -e | grep -E '^TF_VAR_' || true)
 }
 
-# map_names <set.json> <mapped.json> <new variables.tf> <label>: renames and removals between
-# v1.4.3 and this release, reported; <mapped.json> holds only the new release's variables.
+# map_names <set.json> <mapped.json> <new variables.tf> <label>: applies the renames and removals
+# (rules.json), reported; <mapped.json> holds only the new release's variables.
 map_names() {
-  local set=$1 mapped=$2 nvtf=$3 label=$4 k
-  # Renames and removals between v1.4.3 and this release.
-  local newnames
+  local set=$1 mapped=$2 nvtf=$3 label=$4 k to why newnames
   newnames=$(var_names "$nvtf" | jq -R . | jq -s .)
-  jq --argjson new "$newnames" '
+  jq --argjson new "$newnames" --slurpfile r "$var_rules" '
     . as $s
-    | (if $s | has("nexus_api_token") and ($s | has("nexus_api_token_or_keyvault_secret_id") | not)
-       then . + {nexus_api_token_or_keyvault_secret_id: $s.nexus_api_token} else . end)
-    | del(.nexus_api_token)
+    | reduce ($r[0].renamed | to_entries[]) as $n (.;
+        if ($s | has($n.key)) and ($s | has($n.value) | not) then .[$n.value] = $s[$n.key] else . end)
     | with_entries(select(.key as $k | $new | index($k)))' "$set" >"$mapped"
   for k in $(jq -r --argjson new "$newnames" 'keys[] | select(. as $k | $new | index($k) | not)' "$set"); do
-    case "$k" in
-      nexus_api_token) say "  rename nexus_api_token -> nexus_api_token_or_keyvault_secret_id" ;;
-      nexus_registration_key)
-        warn "$label: nexus_registration_key is gone; the provider now needs a Nexus API token (nexus_api_token_or_keyvault_secret_id, or QUMULO_NEXUS_API_TOKEN in the environment). Dropped." ;;
-      provisioner_custom_image_id)
-        if [ "$(jq -r '.provisioner_custom_image_id == .custom_image_id' "$set")" = true ]; then
-          say "  drop  provisioner_custom_image_id (same as custom_image_id, which now covers the provisioner)"
-        else
-          warn "$label: provisioner_custom_image_id is gone: the provisioner now uses custom_image_id. Yours differed ($(jq -r '.custom_image_id // "default image"' "$set") for the nodes); dropped."
-        fi ;;
-      *) warn "$label: $k isn't a variable in the new release; dropped." ;;
-    esac
+    to=$(jq -r --arg k "$k" '.renamed[$k] // empty' "$var_rules")
+    why=$(jq -r --arg k "$k" '.removed[$k] // empty' "$var_rules")
+    if [ -n "$to" ]; then
+      say "  rename $k -> $to"
+    elif [ "$k" = provisioner_custom_image_id ]; then
+      # custom_image_id took over its job, so the two values are compared.
+      if [ "$(jq -r '.provisioner_custom_image_id == .custom_image_id' "$set")" = true ]; then
+        say "  drop  $k (same as custom_image_id, which now covers the provisioner)"
+      else
+        warn "$label: $k is gone: $why. Yours differed ($(jq -r '.custom_image_id // "default image"' "$set") for the nodes); dropped."
+      fi
+    elif [ -n "$why" ]; then
+      warn "$label: $k is gone; $why. Dropped."
+    else
+      warn "$label: $k isn't a variable in the new release; dropped."
+    fi
   done
 }
 
@@ -653,6 +657,8 @@ upgrade_root() {
 }
 
 # --- Legacy azure-terraform-cnq ------------------------------------------------------------------
+# A setting that is in use, that is, not null, false or empty.
+jq_is_set='def is_set: . != null and . != false and . != "" and . != [] and . != {}; '
 legacy() {
   local ps="$old/persistent-storage" c p cs st pst facts vals comments notes out k f
   say "== Legacy azure-terraform-cnq checkout: $old"
@@ -771,29 +777,27 @@ legacy() {
           else 1 end) | add // 0' "$facts.fl")
 
   vals=$(mktemp_sfx "$tmp/lv.XXXXXX" ".json"); comments=$(mktemp "$tmp/lcm.XXXXXX")
-  jq -n --slurpfile s "$cs" --slurpfile f "$facts" --arg core "$core" --argjson nfloat "$nfloat" --arg old "$old" '
+  # variable-changes.json lists the settings that carry over as they are; the computed ones are worked out here.
+  jq -n --slurpfile s "$cs" --slurpfile f "$facts" --slurpfile ch "$changes" --arg core "$core" --argjson nfloat "$nfloat" --arg old "$old" "$jq_is_set"'
     ($s[0].c) as $a | ($s[0].p) as $q | ($f[0]) as $f
     | ($a.deployment_name | ascii_downcase | gsub("^-+"; "") | .[0:15] | gsub("-+$"; "")) as $dn
-    | {}
+    | reduce ($ch[0].legacy_to_wrapper.root | to_entries[] | select(.value.to and (.value.computed | not))) as $e
+        ({azure_environment: "public", cluster_product_type: "HOT"}; if $a[$e.key] | is_set then .[$e.value.to] = $a[$e.key] else . end)
     | .deployment_name = $dn
     | .azure_subscription_id = ($f.subscription // $a.az_subscription_id)
-    | .azure_environment = ($a.az_environment // "public")
     | .location = ($f.location // ($a.az_location | ascii_downcase | gsub("\\s"; "")))
     | .resource_group_name = ($f.rg // $f.dun)
     | .subnet_id = $f.subnet_id
     | (if ($f.zones | map(select(. != "")) | length) > 0 then .availability_zones = ($f.zones | map(select(. != ""))) else . end)
     | .vm_type = $f.sizes[0]
     | .node_count = $f.nodes
-    | .cluster_name = $a.q_cluster_name
     | .cluster_version = $core
-    | .cluster_product_type = ($a.q_cluster_product_type // "HOT")
     | .admin_pwd_or_keyvault_secret_id = ($f.password_ref // $a.q_cluster_admin_password)
     | .networking_mode = "qumulo_managed"
     | .floating_ip_count = (if $nfloat >= 3 then $nfloat else 0 end)
     | (if $nfloat >= 3 and ($a.q_cluster_fqdn // "") != "" then .cluster_fqdn = $a.q_cluster_fqdn else . end)
     | .allow_cidrs = (if ($f.ssh_cidrs // []) != [] then $f.ssh_cidrs else ($a.q_cluster_allow_cidrs // ["10.0.0.0/16"]) end)
     | .nsg_allow_ingress_icmp = $f.icmp
-    | (($a.az_tags // $a.tags) as $t | if $t != null and $t != {} then .tags = $t else . end)
     | .key_vault_id = $f.key_vault_id
     | (if $f.ps_rg != null and (($f.ps_rg | ascii_downcase) != (($f.rg // $f.dun) | ascii_downcase)) then .persistent_storage_resource_group = $f.ps_rg else . end)
     | .soft_capacity_limit_tb = ($f.soft // $q.q_cluster_soft_capacity_limit // 500)
@@ -859,7 +863,7 @@ legacy() {
 
   # Warnings: what the move leaves behind or changes.
   local w wall
-  wall=$(jq -r --slurpfile s "$cs" --slurpfile cd "$c.defaults" --argjson nfloat "$nfloat" --arg fsrc "$fsrc" --arg rg "$rg" --arg dn "$(jq -r '.deployment_name' "$vals")" '
+  wall=$(jq -r --slurpfile s "$cs" --slurpfile ch "$changes" --slurpfile cd "$c.defaults" --argjson nfloat "$nfloat" --arg fsrc "$fsrc" --arg rg "$rg" --arg dn "$(jq -r '.deployment_name' "$vals")" "$jq_is_set"'
     ($s[0].c) as $a | ($s[0].p) as $q
     | (if $a.deployment_name != $dn then "deployment_name \($a.deployment_name) becomes \($dn) (the wrapper takes 2-15 lowercase letters, digits and interior hyphens). The cluster keeps its legacy names; never change deployment_name after the first apply, or the provider plans a new cluster." else empty end),
       (if $nfloat == 1 or $nfloat == 2 then "the cluster has \($nfloat) floating IP(s); the wrapper accepts 0 or 3-100, so floating_ip_count is 0 and cluster_fqdn is left out. Qumulo Core keeps the addresses." else empty end),
@@ -870,26 +874,19 @@ legacy() {
       (if (.node_identity // "" | test("UserAssigned")) and .prov_identity == null then "the nodes use a user-assigned identity but the legacy provisioner had none. The provider then gives its provisioner VM an identity of its own and grants it access to the App Configuration store and a Key Vault secret, which needs the right to create role assignments. To avoid that, set provisioner_identity_id to an identity with the provisioner'"'"'s rights before the first apply." else empty end),
       (if (.node_identity // "" | test("UserAssigned") | not) and .prov_identity != null then "the legacy provisioner had a user-assigned identity but the nodes don'"'"'t; provisioner_identity_id is left out, since with it set the provider grants new nodes no access to the storage accounts and Key Vault." else empty end),
       (if $a.skip_rbac_role_creation == true and (.node_identity == null) then "skip_rbac_role_creation was set and the nodes have no identity; the provider will create a node identity and role assignments, which needs rights the legacy deployment avoided." else empty end),
-      (if ($a.q_custom_source_image_id // "") != "" or ($a.q_custom_marketplace_image // null) != null then "a custom node image was set. It is left out: setting an image right after the import rebuilds every node. Nodes the wrapper builds later use the provider'"'"'s default image." else empty end),
       (if ($a.package_format // "deb") == "rpm" then "the nodes run RHEL. Nodes the wrapper builds later use the provider'"'"'s default (Ubuntu) image unless you set one, and setting one rebuilds every node." else empty end),
       (if (.disk_types | length) > 1 then "the nodes'"'"' data disks mix types (\(.disk_types | join(", "))). The provider then refuses to add nodes until every node is replaced." else empty end),
-      (if ($a.q_write_cache_iops // null) != null or ($a.q_write_cache_tput // null) != null then "custom write-cache IOPS or throughput stay on the existing disks; nodes the wrapper builds use the provider'"'"'s values." else empty end),
-      (if ($a.customer_managed_key_vault_key_id // $q.customer_managed_key_vault_key_id // null) != null then "customer-managed keys stay in use; the import reads the key from the disk encryption set. Don'"'"'t add a different key." else empty end),
       (if $q.az_lock_rg == true and ((.ps_rg // "") | ascii_downcase) == ($rg | ascii_downcase) then "the persistent-storage delete lock is on the cluster resource group, so it blocks removing the provisioner VM, node replacement, scale-down and destroy. Lift it before the first apply." elif .ps_lock then "the legacy delete lock on the persistent-storage resource group stays; the wrapper doesn'"'"'t manage it." else empty end),
-      (if ($a.privatelink_appconfig_dns_zone_resource_group_name // $q.privatelink_blob_dns_zone_resource_group_name // $q.privatelink_keyvault_dns_zone_resource_group_name // null) != null then "the legacy private endpoints (cnq-storage-endpoint-N, cnq-storage-vault-endpoint, cnq-appconfig-endpoint) and their DNS records stay but aren'"'"'t managed by the wrapper. Leave the wrapper'"'"'s private-endpoint settings off: they would create second endpoints." else empty end),
-      (if $a.disable_public_network_access == true or $q.disable_public_network_access == true or $q.disable_keyvault_public_network_access == true then "public network access on the legacy App Configuration, storage accounts or Key Vault stays as it is; Terraform must run where it can reach them." else empty end),
-      (if ($q.allowed_public_ips // []) != [] then "the storage firewall'"'"'s allowed public IPs stay on the existing accounts; storage accounts the provider adds later won'"'"'t have them." else empty end),
-      (if ($q.provisioning_subnet_name // null) != null then "the provisioning subnet stays in the legacy storage and Key Vault firewalls; storage accounts the provider adds later allow only subnet_id." else empty end),
-      (if ($a.dns_resolver_subnet_name // null) != null then "the legacy Azure DNS resolver is a separate deployment; leave it in place." else empty end),
       (if $a.q_replacement_cluster == true then "this legacy checkout is a replacement deployment; the cluster taken over is its own (\(.dun)), not q_existing_deployment_unique_name." else empty end),
-      (if $a.q_audit_logging == true then "q_audit_logging had no effect in the legacy module; audit settings made on the cluster stay as they are." else empty end),
       (if ($a.az_tags // $a.tags // null) != ($q.az_tags // $q.tags // null) and ($q.az_tags // $q.tags // null) != null then "the persistent-storage tags differ from the compute tags; the wrapper has one tag map, applied to the storage accounts too." else empty end),
       (if .soft != null and .accounts != null and ([([((.soft / 200) | ceil), 5] | max), 100] | min) != .accounts then "the cluster has \(.accounts) storage accounts; the provider expects \([([((.soft / 200) | ceil), 5] | max), 100] | min) for \(.soft) TB, which skews later capacity increases." else empty end),
       (if $fsrc == "tfvars" then "the state doesn'"'"'t record the floating IPs the legacy provisioner gave Qumulo Core; floating_ip_count \($nfloat) is from the tfvars cluster_floating_ips. Check it against the cluster before the import." else empty end),
       (if $a.enable_trusted_launch == true and $cd[0].enable_trusted_launch != true then "Trusted Launch stays on the existing nodes; nodes the wrapper builds later get it only on v4 sizes." else empty end),
       (if ($a.private_ip_address_host_offset // null) != null and $a.private_ip_address_host_offset != $cd[0].private_ip_address_host_offset then "private_ip_address_host_offset no longer applies: nodes the wrapper adds get addresses from Azure." else empty end),
       (if ($a.az_storage_acnt_name // "") != "" then "the legacy install-package storage account \($a.az_storage_acnt_name) is no longer used (the provider downloads Qumulo Core itself); clean it up after the move." else empty end),
-      (if ($a.q_cluster_nexus_registration_key // "") != "" then "the legacy Nexus registration key isn'"'"'t carried; the wrapper needs a Nexus API token, from the organization the cluster is registered in." else empty end)
+      # The dropped settings in use whose reason is a warning; several can share one.
+      ([$ch[0].legacy_to_wrapper | (.root | to_entries[] | select($a[.key] | is_set)), (."persistent-storage" | to_entries[] | select($q[.key] | is_set))
+        | .value | select(.warn) | .dropped] | reduce .[] as $m ([]; if index([$m]) then . else . + [$m] end) | .[])
     ' "$facts") || die "internal error: the legacy warnings could not be worked out"
   while IFS= read -r w; do [ -n "$w" ] && warn "legacy: $w"; done <<<"$wall"
 
@@ -1242,8 +1239,7 @@ undeclared_keys() {
   while IFS= read -r f; do own+=("$f"); done < <(var_files "$dir")
   if [ "$dir" = "$checkout" ]; then for f in ${extra_files[@]+"${extra_files[@]}"}; do own+=("$f"); done; fi
   for f in ${own[@]+"${own[@]}"}; do tfvars_keys "$f"; done | LC_ALL=C sort -u \
-    | grep -v -x -F -e nexus_api_token -e nexus_registration_key -e provisioner_custom_image_id \
-    | grep -v -x -F -f <(var_names "$vtf"; echo nexus_api_token) || true
+    | grep -v -x -F -f <(var_names "$vtf"; old_names) || true
 }
 
 # inplace_root <dir> <path prefix> <label> <rules> [file...]: the files are read before the
@@ -1254,9 +1250,12 @@ inplace_root() {
   local lt="$dir/terraform.tfvars" rt set mapped aug probed gen pre n ovtf oldnames comments
   say ""
   say "== $label"
-  # The old release's variables.tf, the definitions your values were written against.
+  # The old release's variables.tf, the definitions your values were written against. Without --from-ref
+  # they are read against this release's: need_from_ref found no changed default that matters to you.
   ovtf=$(mktemp_sfx "$tmp/oldvars.XXXXXX" ".tf")
-  if ! show_at "$from_ref" "${prefix}variables.tf" "$ovtf"; then
+  if [ -z "$from_ref" ]; then
+    ovtf=""
+  elif ! show_at "$from_ref" "${prefix}variables.tf" "$ovtf"; then
     warn "$label: $from_ref has no ${prefix}variables.tf, so its values are read against this release's variables and defaults that changed aren't checked."
     ovtf=""
   fi
@@ -1274,9 +1273,9 @@ inplace_root() {
     # declares (you may have added one already) and the old names the rename rules know are declared
     # too, with no default, so they are read but never count as a changed default.
     aug=$(mktemp_sfx "$tmp/aug.XXXXXX" ".tf")
-    if [ -n "$ovtf" ]; then strip_validations "$ovtf" "$aug"; else cp "$dir/variables.tf" "$aug"; fi
+    strip_validations "${ovtf:-$dir/variables.tf}" "$aug"
     oldnames=$(var_names "$aug" | jq -R . | jq -s .)
-    for n in $(var_names "$dir/variables.tf") nexus_api_token nexus_registration_key provisioner_custom_image_id; do
+    for n in $(var_names "$dir/variables.tf") $(old_names); do
       var_names "$aug" | grep -q -x -F "$n" || printf '\nvariable "%s" {\n  type    = any\n  default = null\n}\n' "$n" >>"$aug"
     done
     set=$(mktemp "$tmp/set.XXXXXX")
@@ -1317,7 +1316,7 @@ inplace_root() {
     fi
     gen=$(mktemp "$tmp/inplace-gen.XXXXXX")
     pre=$(pre_upgrade_name "$lt")
-    local hdr="# Carried over in place from $from_ref into the release's at $ref on "
+    local hdr="# Carried over in place ${from_ref:+from $from_ref }into the release's at $ref on "
     write_tfvars "$mapped" "$dir/variables.tf" "$gen" \
       "$hdr$(date -u +%Y-%m-%d).
 # Values equal to a default are left out. The release's file is terraform.tfvars.release; your previous
@@ -1349,14 +1348,50 @@ inplace_root() {
   return 0
 }
 
+# need_from_ref: without --from-ref, stops when the release changed the default of a variable that none of
+# your var files set: only the old release tells the value you have now.
+need_from_ref() {
+  local m prefix dir f keys rt new names="" prev
+  keys=$(mktemp "$tmp/keys.XXXXXX"); rt=$(mktemp "$tmp/rt.XXXXXX")
+  for f in ${extra_files[@]+"${extra_files[@]}"}; do tfvars_keys "$f"; done >"$keys"
+  # least-privilege reads the wrapper's var files too, so the names add up.
+  for m in root tools/least-privilege; do
+    prefix=""; [ "$m" = root ] || prefix="$m/"
+    dir="$checkout${prefix:+/$m}"
+    [ -f "$dir/variables.tf" ] || continue
+    while IFS= read -r f; do tfvars_keys "$f"; done < <(var_files "$dir") >>"$keys"
+    # Nothing is carried when terraform.tfvars is missing or the release's own.
+    if [ ! -f "$dir/terraform.tfvars" ] || ! rel_show "${prefix}terraform.tfvars" "$rt" || same_text "$dir/terraform.tfvars" "$rt"; then continue; fi
+    new=$(var_names "$dir/variables.tf" | jq -R . | jq -s .)
+    names="$names$(jq -R . "$keys" | jq -s -r --arg m "$m" --argjson new "$new" --slurpfile r "$var_rules" '
+      $r[0].renamed as $to | map($to[.] // .) as $set
+      | [$r[0].defaults[$m][] | $to[.] // .] | unique[] | select(. as $k | ($new | index($k)) and ($set | index($k) | not)) | " " + .' | tr -d '\r\n')"
+  done
+  [ -n "$names" ] || return 0
+  {
+    echo "$me: --in-place needs --from-ref <git ref> here: the release (its tag) this checkout was on before"
+    echo "your git update. This release changed the default of variables that you don't set:$names."
+    echo "Their old value is kept only when the old release is known, so that the upgrade itself changes nothing."
+    # A hint only, never used by itself: HEAD@{1} is wherever HEAD was before its last move.
+    prev=$(git -C "$checkout" describe --tags --abbrev=0 'HEAD@{1}' 2>/dev/null || true)
+    if [ -n "$prev" ] && [ "$prev" != "$ref" ]; then
+      echo "Likely: --from-ref $prev (where the checkout was before its last move); check it."
+    else
+      echo "'git reflog' in $checkout shows where it was."
+    fi
+    echo "Nothing was written."
+  } >&2
+  exit 1
+}
+
 inplace_main() {
   local f lp="$checkout/tools/least-privilege" w
   [ "$dry" = 1 ] && say "Dry run: nothing is written."
   say "Checkout: $checkout (in place)"
   inplace_ref
-  inplace_from_ref
+  [ -z "$from_ref" ] || inplace_from_ref
   say "Release: $ref ($(git -C "$checkout" rev-parse --short "$ref^{commit}" 2>/dev/null || echo "$ref"))"
-  say "From:    $from_ref ($(git -C "$checkout" rev-parse --short "$from_ref^{commit}" 2>/dev/null || echo "$from_ref")), the release before your git update"
+  [ -z "$from_ref" ] || say "From:    $from_ref ($(git -C "$checkout" rev-parse --short "$from_ref^{commit}" 2>/dev/null || echo "$from_ref")), the release before your git update"
   # A git update still in progress: refuse before anything is read or written.
   for f in "$checkout/terraform.tfvars" "$checkout/backend.tf" "$checkout"/*.auto.tfvars "$lp/terraform.tfvars" "$lp/backend.tf" "$lp"/*.auto.tfvars; do
     [ -f "$f" ] || continue
@@ -1365,6 +1400,7 @@ inplace_main() {
   for f in ${extra_files[@]+"${extra_files[@]}"}; do
     has_conflict_markers "$f" && die "$f still has git conflict markers; resolve them and rerun; nothing was written."
   done
+  [ -n "$from_ref" ] || need_from_ref
   # least-privilege reads the wrapper's var files first, as they are before this run rewrites them.
   local -a lp_pre=()
   while IFS= read -r f; do

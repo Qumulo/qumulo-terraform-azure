@@ -191,7 +191,9 @@ UI c14d --in-place --from-ref v9.1.0 >o14d 2>&1; rc=$?
 ( cd remote && git checkout -q -b next4 main \
   && sed -i '/^variable "floating_ip_count"/,/^}/ s/^\( *default *= *\)3$/\14/' variables.tf \
   && sed -i '/^variable "provider_timeout_minutes"/,/^}/ s/^\( *default *= *\)30$/\145/' variables.tf \
-  && [ "$(git diff --numstat | cut -f1)" = 2 ] && git commit -q -am "release 9.4.0" && git tag v9.4.0 && git checkout -q main ) \
+  && [ "$(git diff --numstat | cut -f1)" = 2 ] \
+  && jq '.wrapper += [{version: "v9.4.0", root: {changed: {floating_ip_count: {default: "4"}, provider_timeout_minutes: {default: "45"}}}}]' tools/upgrade/variable-changes.json >vc.tmp \
+  && mv vc.tmp tools/upgrade/variable-changes.json && git commit -q -am "release 9.4.0" && git tag v9.4.0 && git checkout -q main ) \
   || bad "could not add v9.4.0 to the fixture"
 clone_at() { rm -rf "$1"; git clone -q -b "$2" remote "$1" && cp -r "$F/keys" "$1/" && cp "$F/hooks/my-pre.sh" "$1/hooks/"; }
 # from_mode <name> <tfvars> <old tag> <new tag>: --from on the same inputs, as unpacked archives; prints the body written.
@@ -228,13 +230,24 @@ T16=c16b/terraform.tfvars
 [ $rc = 0 ] && grep -q -x 'provider_timeout_minutes *= 45' $T16 && ! grep -q -F 'from 30 to 45' $T16 && ! grep -q -F provider_delete_timeout_minutes $T16 \
   && [ "$(body $T16)" = "$(from_mode c16bf c16b-tfvars.orig v9.1.0 v9.4.0)" ] && ok "same terraform.tfvars body as --from (new-default value kept, unchanged default left out)" || bad "c16b differs from --from rc=$rc"
 
-# 17. --from-ref refusals: missing (with a hint when HEAD@{1} is another tag), unknown, without --in-place.
-clone c17; git -C c17 checkout -q v9.0.0; git -C c17 checkout -q main; edit_tfvars c17; cp c17/terraform.tfvars c17.orig; g17=$(gitsnap c17)
+# 17. Without --from-ref: the same result when no default changed.
+clone c17n; edit_tfvars c17n; cp -r c17n c17m
+UI c17n --in-place >o17n 2>&1; rc=$?; UI c17m --in-place --from-ref v9.0.0 >o17m 2>&1
+[ $rc = 0 ] && [ "$(body c17n/terraform.tfvars)" = "$(body c17m/terraform.tfvars)" ] && grep -q -F "in place into the release's at v9.1.0 on" c17n/terraform.tfvars && ! grep -q -F 'From: ' o17n \
+  && ok "no $(flag from-ref), no default changed: same terraform.tfvars body as with it" || bad "no from-ref rc=$rc"
+#     Refused, with a hint when HEAD@{1} is another tag, when a default changed that no var file sets.
+clone_at c17 next4; git -C c17 checkout -q v9.0.0; git -C c17 checkout -q next4; edit_tfvars c17; cp c17/terraform.tfvars c17.orig; g17=$(gitsnap c17)
 UI c17 --in-place >o17 2>&1; rc=$?
-[ $rc = 1 ] && grep -q -F -- "needs $(flag from-ref)" o17 && grep -q -F -- "Likely: $(flag from-ref) v9.0.0 (where the checkout was before its last move); check it." o17 \
-  && cmp -s c17.orig c17/terraform.tfvars && [ ! -e c17/terraform.tfvars.release ] && [ "$g17" = "$(gitsnap c17)" ] && ok "missing $(flag from-ref): refused, HEAD@{1}'s tag offered as likely" || bad "missing from-ref rc=$rc"
-clone c17b; UI c17b --in-place >o17b 2>&1; rc=$?
-[ $rc = 1 ] && grep -q -F -- "needs $(flag from-ref)" o17b && ! grep -q -F 'Likely' o17b && ok "missing $(flag from-ref), no earlier tag: refused, no guess" || bad "missing from-ref no hint rc=$rc"
+[ $rc = 1 ] && grep -q -F -- "needs $(flag from-ref)" o17 && grep -q -F "that you don't set: provider_timeout_minutes." o17 \
+  && grep -q -F -- "Likely: $(flag from-ref) v9.0.0 (where the checkout was before its last move); check it." o17 \
+  && cmp -s c17.orig c17/terraform.tfvars && [ ! -e c17/terraform.tfvars.release ] && [ "$g17" = "$(gitsnap c17)" ] && ok "unset variable whose default changed, no $(flag from-ref): refused, HEAD@{1}'s tag offered as likely" || bad "missing from-ref rc=$rc"
+clone_at c17b next4; edit_tfvars c17b; UI c17b --in-place >o17b 2>&1; rc=$?
+[ $rc = 1 ] && grep -q -F -- "needs $(flag from-ref)" o17b && ! grep -q -F 'Likely' o17b && ok "the same, no earlier tag: refused, no guess" || bad "missing from-ref no hint rc=$rc"
+echo 'provider_timeout_minutes = 30' >c17b/mine.auto.tfvars; UI c17b --in-place >o17e 2>&1; rc=$?
+[ $rc = 0 ] && ! grep -q -F -- "needs $(flag from-ref)" o17e && ok "the same, once a var file sets it: accepted" || bad "changed default that is set rc=$rc"
+clone_at c17f next4; UI c17f --in-place >o17f 2>&1; rc=$?
+[ $rc = 0 ] && ok "the release's own terraform.tfvars, no $(flag from-ref): accepted" || bad "untouched clone rc=$rc"
+#     Refused: an unknown ref, and --from-ref without --in-place.
 UI c17 --in-place --from-ref v8.8.8 >o17c 2>&1; rc=$?
 [ $rc = 1 ] && grep -q -F -- "$(flag from-ref) v8.8.8 has no variables.tf" o17c && grep -q -F 'fetching tags' o17c && cmp -s c17.orig c17/terraform.tfvars && [ ! -e c17/terraform.tfvars.release ] \
   && ok "unknown $(flag from-ref): tags fetched once, refused, nothing written" || bad "unknown from-ref rc=$rc"

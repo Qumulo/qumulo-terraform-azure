@@ -12,7 +12,7 @@ rm -rf "$WORK"; mkdir -p "$WORK"; cp -a "$T/fixtures/." "$WORK/"; cd "$WORK" || 
 fresh_new() {
   rm -rf "$1"; mkdir -p "$1"
   if [ -n "${RELEASE_TAR:-}" ]; then tar -x -C "$1" -f "$RELEASE_TAR"; else (cd "$Q" && git archive origin/main) | tar -x -C "$1"; fi
-  mkdir -p "$1/tools/upgrade"; cp "$UPG/upgrade.sh" "$UPG/upgrade.ps1" "$1/tools/upgrade/"; cp -r "$UPG/releases" "$1/tools/upgrade/"
+  mkdir -p "$1/tools/upgrade"; cp "$UPG/upgrade.sh" "$UPG/upgrade.ps1" "$1/tools/upgrade/"; cp -r "$UPG/releases" "$UPG/variable-changes.json" "$1/tools/upgrade/"
 }
 release_file() { if [ -n "${RELEASE_TAR:-}" ]; then tar -x -O -f "$RELEASE_TAR" "$1"; else (cd "$Q" && git show "origin/main:$1"); fi; }
 U() {

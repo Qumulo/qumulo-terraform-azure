@@ -14,18 +14,18 @@ Usage:
                             [-DryRun] [-Force]
   tools/upgrade/upgrade.ps1 -From <legacy azure-terraform-cnq checkout> -CoreVersion <x.y.z>
                             [-LegacyState <file>] [-LegacyStorageState <file>] [-DryRun] [-Force]
-  tools/upgrade/upgrade.ps1 -InPlace [-Checkout <checkout>] -FromRef <git ref> [-Ref <git ref>]
+  tools/upgrade/upgrade.ps1 -InPlace [-Checkout <checkout>] [-FromRef <git ref>] [-Ref <git ref>]
                             [-VarFile <file>[,<file>...]] [-DryRun]
 
 In place (-InPlace), for a git clone of this wrapper that you have already moved to the new
 release yourself (git pull, checkout or merge), keeping your own terraform.tfvars and backend.tf:
 the script reads the release's own terraform.tfvars and backend.tf from git (the tag -Ref names,
 else the latest tag behind HEAD, fetching tags once when it is missing), carries the values your
-local files set into them, and writes them back in place. Your values are read against the
-variables.tf of the release you were on before (-FromRef, also read from git), exactly as -From
-reads an old checkout: values equal to that release's default are left out, renamed and removed
-variables are handled the same way, and a default that changed between the two releases keeps
-its old value, with a comment, so the upgrade itself changes nothing. Your previous files are kept
+local files set into them, and writes them back in place. Values equal to the release's default are
+left out, and renamed and removed variables are handled as with -From. If this release changed the
+default of a variable that you don't set, the script stops and asks for the release you were on before
+(-FromRef). It then reads that release's defaults from git and keeps the old value, with a comment, so
+the upgrade itself changes nothing. Your previous files are kept
 as *.pre-upgrade-<time> and the release's as terraform.tfvars.release; tools/least-privilege is
 handled the same way when its terraform.tfvars differs from the release's. A backend block of the
 release's type gets your attribute values; any other backend.tf is left as it is, with a warning.
@@ -95,8 +95,8 @@ from the release's files at -Ref; see the description.
 With -InPlace: the git work tree to update; defaults to the checkout this script belongs to.
 
 .PARAMETER FromRef
-With -InPlace, required: the release's tag (or any commit) the checkout was on before your git
-update, e.g. v1.4.5; 'git reflog' shows where it was.
+With -InPlace: the release's tag (or any commit) the checkout was on before your git update, e.g.
+v1.4.5; needed only when the script asks. 'git reflog' shows where it was.
 
 .PARAMETER Ref
 With -InPlace: the release's tag (or any commit) to take the release's files from; defaults to the
@@ -121,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\upgrade\upgrade.ps1 -From ..\qu
 powershell -ExecutionPolicy Bypass -File .\tools\upgrade\upgrade.ps1 -From ..\azure-terraform-cnq -CoreVersion 7.10.0.1
 
 .EXAMPLE
-powershell -ExecutionPolicy Bypass -File .\tools\upgrade\upgrade.ps1 -InPlace -FromRef v1.4.5
+powershell -ExecutionPolicy Bypass -File .\tools\upgrade\upgrade.ps1 -InPlace
 #>
 #Requires -Version 5.1
 [CmdletBinding()]
@@ -911,6 +911,43 @@ function Copy-Referenced($Vals, [string]$ODir, [string]$NDir) {
     }
 }
 
+# variable-changes.json: what each release added, removed, renamed or changed in its variables, from the
+# first legacy release on.
+$script:Changes = $null
+function Get-VariableChanges {
+    if ($null -eq $script:Changes) {
+        $p = PathJoin $here 'variable-changes.json'
+        try { $script:Changes = ConvertFrom-JText ([IO.File]::ReadAllText($p)) } catch { die "could not read $p" }
+    }
+    return $script:Changes
+}
+# What became of the wrapper's old variables, over all releases and both modules (bash: rules.json):
+# Renamed {old: newest name}, Removed {old: why}, Defaults {module: [variables whose default changed]}.
+function Get-VariableRules {
+    $renamed = New-JObj; $removed = New-JObj
+    $defaults = @{ 'root' = @(); 'tools/least-privilege' = @() }
+    foreach ($r in (Get-VariableChanges)['wrapper'].Items) {
+        foreach ($m in @('root', 'tools/least-privilege')) {
+            if (-not $r.Contains($m)) { continue }
+            $e = $r[$m]
+            if ($e.Contains('renamed')) {
+                foreach ($k in @(Get-JKeys $e['renamed'])) {
+                    foreach ($o in @(Get-JKeys $renamed)) { if ($renamed[$o] -ceq $k) { $renamed[$o] = $e['renamed'][$k] } }
+                    $renamed[$k] = $e['renamed'][$k]
+                }
+            }
+            if ($e.Contains('removed')) { foreach ($k in @(Get-JKeys $e['removed'])) { $removed[$k] = $e['removed'][$k] } }
+            if ($e.Contains('changed')) {
+                foreach ($k in @(Get-JKeys $e['changed'])) { if ($e['changed'][$k].Contains('default')) { $defaults[$m] += $k } }
+            }
+        }
+    }
+    foreach ($o in @(Get-JKeys $renamed)) {
+        if ($removed.Contains($renamed[$o])) { $removed[$o] = $removed[$renamed[$o]]; $renamed.Remove($o) }
+    }
+    return @{ Renamed = $renamed; Removed = $removed; Defaults = $defaults }
+}
+
 # TF_VAR_ environment variables keep working in the new checkout, except for renamed or removed ones.
 function Write-EnvRenameWarnings([string]$Label) {
     $tfVars = [string[]]@(foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
@@ -918,41 +955,43 @@ function Write-EnvRenameWarnings([string]$Label) {
             if ($n.StartsWith('TF_VAR_', [StringComparison]::Ordinal)) { $n }
         })
     [Array]::Sort($tfVars, [StringComparer]::Ordinal)
+    $rules = Get-VariableRules
     foreach ($n in $tfVars) {
         $v = $n.Substring(7)
-        if ($v -ceq 'nexus_api_token') {
-            warn "${Label}: TF_VAR_nexus_api_token is set; the variable is now nexus_api_token_or_keyvault_secret_id, so rename it in your environment."
-        } elseif ($v -ceq 'nexus_registration_key' -or $v -ceq 'provisioner_custom_image_id') {
+        if ($rules.Renamed.Contains($v)) {
+            warn "${Label}: TF_VAR_$v is set; the variable is now $($rules.Renamed[$v]), so rename it in your environment."
+        } elseif ($rules.Removed.Contains($v)) {
             warn "${Label}: TF_VAR_$v is set; the new release has no such variable."
         }
     }
 }
 
-# Get-MappedNames <set> <new variables.tf> <label>: the values with the renames and removals between
-# v1.4.3 and this release applied (reported); only the new release's variables are kept.
+# Get-MappedNames <set> <new variables.tf> <label>: the values with the renames and removals applied
+# (Get-VariableRules), reported; only the new release's variables are kept.
 function Get-MappedNames($Set, [string]$NewVtf, [string]$Label) {
+    $rules = Get-VariableRules
     $newNames = @(Get-VarNames $NewVtf)
     $mapped = New-JObj
     foreach ($k in @(Get-JKeys $Set)) { $mapped[$k] = $Set[$k] }
-    if ($Set.Contains('nexus_api_token') -and -not ($Set.Contains('nexus_api_token_or_keyvault_secret_id'))) {
-        $mapped['nexus_api_token_or_keyvault_secret_id'] = $Set['nexus_api_token']
+    foreach ($k in @(Get-JKeys $rules.Renamed)) {
+        if ($Set.Contains($k) -and -not $Set.Contains($rules.Renamed[$k])) { $mapped[$rules.Renamed[$k]] = $Set[$k] }
     }
-    $mapped.Remove('nexus_api_token')
     foreach ($k in @(Get-JKeys $mapped)) { if (-not ($newNames -ccontains $k)) { $mapped.Remove($k) } }
     $gone = [string[]]@(foreach ($k in @(Get-JKeys $Set)) { if (-not ($newNames -ccontains $k)) { $k } })
     [Array]::Sort($gone, [StringComparer]::Ordinal)
     foreach ($k in $gone) {
-        if ($k -ceq 'nexus_api_token') {
-            say '  rename nexus_api_token -> nexus_api_token_or_keyvault_secret_id'
-        } elseif ($k -ceq 'nexus_registration_key') {
-            warn "${Label}: nexus_registration_key is gone; the provider now needs a Nexus API token (nexus_api_token_or_keyvault_secret_id, or QUMULO_NEXUS_API_TOKEN in the environment). Dropped."
+        if ($rules.Renamed.Contains($k)) {
+            say "  rename $k -> $($rules.Renamed[$k])"
         } elseif ($k -ceq 'provisioner_custom_image_id') {
-            if (Test-JEqual ($Set['provisioner_custom_image_id']) ($Set['custom_image_id'])) {
-                say '  drop  provisioner_custom_image_id (same as custom_image_id, which now covers the provisioner)'
+            # custom_image_id took over its job, so the two values are compared.
+            if (Test-JEqual ($Set[$k]) ($Set['custom_image_id'])) {
+                say "  drop  $k (same as custom_image_id, which now covers the provisioner)"
             } else {
                 $img = Get-JRaw (Get-JAlt ($Set['custom_image_id']) 'default image')
-                warn "${Label}: provisioner_custom_image_id is gone: the provisioner now uses custom_image_id. Yours differed ($img for the nodes); dropped."
+                warn "${Label}: $k is gone: $($rules.Removed[$k]). Yours differed ($img for the nodes); dropped."
             }
+        } elseif ($rules.Removed.Contains($k)) {
+            warn "${Label}: $k is gone; $($rules.Removed[$k]). Dropped."
         } else {
             warn "${Label}: $k isn't a variable in the new release; dropped."
         }
@@ -1658,6 +1697,10 @@ function Get-LegacyFloatCount($Floats) {
     return [double]$total
 }
 
+# A setting that is in use, that is, not null, false or empty.
+function Test-InUse($V) {
+    return -not ($null -eq $V -or (Test-JEqual $V $false) -or (Test-JEqual $V '') -or (Test-JEqual $V ([JArr]::new())) -or (Test-JEqual $V (New-JObj)))
+}
 function Invoke-Legacy {
     $old = $script:OldDir
     $new = $script:NewDir
@@ -1783,8 +1826,16 @@ function Invoke-Legacy {
     } catch { Resolve-JqError $_ 5 }
     $nfloatText = Format-JDouble $nfloat
 
-    # The wrapper's values.
+    # The wrapper's values. variable-changes.json lists the settings that carry over as they are; the
+    # computed ones are worked out here.
     $v = New-JObj
+    $v['azure_environment'] = 'public'
+    $v['cluster_product_type'] = 'HOT'
+    $legacyTo = (Get-VariableChanges)['legacy_to_wrapper']
+    foreach ($k in @(Get-JKeys $legacyTo['root'])) {
+        $rule = $legacyTo['root'][$k]
+        if ($rule.Contains('to') -and -not $rule.Contains('computed') -and (Test-InUse ($a[$k]))) { $v[$rule['to']] = $a[$k] }
+    }
     try {
         $dn = ConvertTo-JLower ($a['deployment_name'])
         $dn = [regex]::Replace($dn, '^-+', '')
@@ -1792,7 +1843,6 @@ function Invoke-Legacy {
         $dn = [regex]::Replace($dn, '-+$', '')
         $v['deployment_name'] = $dn
         $v['azure_subscription_id'] = Get-JAlt ($fx['subscription']) ($a['az_subscription_id'])
-        $v['azure_environment'] = Get-JAlt ($a['az_environment']) 'public'
         if (Test-JTruthy ($fx['location'])) { $v['location'] = $fx['location'] }
         else { $v['location'] = [regex]::Replace((ConvertTo-JLower ($a['az_location'])), '\s', '') }
         $v['resource_group_name'] = Get-JAlt ($fx['rg']) ($fx['dun'])
@@ -1802,9 +1852,7 @@ function Invoke-Legacy {
         if ($zs.Items.Count -gt 0) { $v['availability_zones'] = $zs }
         $v['vm_type'] = Get-JI ($fx['sizes']) 0
         $v['node_count'] = $fx['nodes']
-        $v['cluster_name'] = $a['q_cluster_name']
         $v['cluster_version'] = $core
-        $v['cluster_product_type'] = Get-JAlt ($a['q_cluster_product_type']) 'HOT'
         $v['admin_pwd_or_keyvault_secret_id'] = Get-JAlt ($fx['password_ref']) ($a['q_cluster_admin_password'])
         $v['networking_mode'] = 'qumulo_managed'
         if ($nfloat -ge 3) { $v['floating_ip_count'] = [JNum]::new($nfloatText) } else { $v['floating_ip_count'] = [JNum]::new('0') }
@@ -1812,8 +1860,6 @@ function Invoke-Legacy {
         if (-not (Test-JEqual (Get-JAlt ($fx['ssh_cidrs']) ([JArr]::new())) ([JArr]::new()))) { $v['allow_cidrs'] = $fx['ssh_cidrs'] }
         else { $v['allow_cidrs'] = Get-JAlt ($a['q_cluster_allow_cidrs']) (New-JStrArr @('10.0.0.0/16')) }
         $v['nsg_allow_ingress_icmp'] = $fx['icmp']
-        $t = Get-JAlt ($a['az_tags']) ($a['tags'])
-        if ($null -ne $t -and -not (Test-JEqual $t (New-JObj))) { $v['tags'] = $t }
         $v['key_vault_id'] = $fx['key_vault_id']
         if ($null -ne $fx['ps_rg'] -and
             ((ConvertTo-JLower ($fx['ps_rg'])) -cne (ConvertTo-JLower (Get-JAlt ($fx['rg']) ($fx['dun']))))) {
@@ -1922,19 +1968,10 @@ function Invoke-Legacy {
         { if ((Test-JRegex (Get-JAlt ($fx['node_identity']) '') 'UserAssigned') -and $null -eq $fx['prov_identity']) { "the nodes use a user-assigned identity but the legacy provisioner had none. The provider then gives its provisioner VM an identity of its own and grants it access to the App Configuration store and a Key Vault secret, which needs the right to create role assignments. To avoid that, set provisioner_identity_id to an identity with the provisioner's rights before the first apply." } },
         { if (-not (Test-JRegex (Get-JAlt ($fx['node_identity']) '') 'UserAssigned') -and $null -ne $fx['prov_identity']) { "the legacy provisioner had a user-assigned identity but the nodes don't; provisioner_identity_id is left out, since with it set the provider grants new nodes no access to the storage accounts and Key Vault." } },
         { if ((Test-JEqual ($a['skip_rbac_role_creation']) $true) -and $null -eq $fx['node_identity']) { 'skip_rbac_role_creation was set and the nodes have no identity; the provider will create a node identity and role assignments, which needs rights the legacy deployment avoided.' } },
-        { if (-not (Test-JEqual (Get-JAlt ($a['q_custom_source_image_id']) '') '') -or (Test-JTruthy ($a['q_custom_marketplace_image']))) { "a custom node image was set. It is left out: setting an image right after the import rebuilds every node. Nodes the wrapper builds later use the provider's default image." } },
         { if (Test-JEqual (Get-JAlt ($a['package_format']) 'deb') 'rpm') { "the nodes run RHEL. Nodes the wrapper builds later use the provider's default (Ubuntu) image unless you set one, and setting one rebuilds every node." } },
         { if ($fx['disk_types'].Items.Count -gt 1) { "the nodes' data disks mix types ($(Join-J ($fx['disk_types']) ', ')). The provider then refuses to add nodes until every node is replaced." } },
-        { if ((Test-JTruthy ($a['q_write_cache_iops'])) -or (Test-JTruthy ($a['q_write_cache_tput']))) { "custom write-cache IOPS or throughput stay on the existing disks; nodes the wrapper builds use the provider's values." } },
-        { if ((Test-JTruthy ($a['customer_managed_key_vault_key_id'])) -or (Test-JTruthy ($q['customer_managed_key_vault_key_id']))) { "customer-managed keys stay in use; the import reads the key from the disk encryption set. Don't add a different key." } },
         { if ((Test-JEqual ($q['az_lock_rg']) $true) -and ((ConvertTo-JLower (Get-JAlt ($fx['ps_rg']) '')) -ceq (ConvertTo-JLower $rg))) { 'the persistent-storage delete lock is on the cluster resource group, so it blocks removing the provisioner VM, node replacement, scale-down and destroy. Lift it before the first apply.' } elseif (Test-JTruthy ($fx['ps_lock'])) { "the legacy delete lock on the persistent-storage resource group stays; the wrapper doesn't manage it." } },
-        { if ((Test-JTruthy ($a['privatelink_appconfig_dns_zone_resource_group_name'])) -or (Test-JTruthy ($q['privatelink_blob_dns_zone_resource_group_name'])) -or (Test-JTruthy ($q['privatelink_keyvault_dns_zone_resource_group_name']))) { "the legacy private endpoints (cnq-storage-endpoint-N, cnq-storage-vault-endpoint, cnq-appconfig-endpoint) and their DNS records stay but aren't managed by the wrapper. Leave the wrapper's private-endpoint settings off: they would create second endpoints." } },
-        { if ((Test-JEqual ($a['disable_public_network_access']) $true) -or (Test-JEqual ($q['disable_public_network_access']) $true) -or (Test-JEqual ($q['disable_keyvault_public_network_access']) $true)) { 'public network access on the legacy App Configuration, storage accounts or Key Vault stays as it is; Terraform must run where it can reach them.' } },
-        { if (-not (Test-JEqual (Get-JAlt ($q['allowed_public_ips']) ([JArr]::new())) ([JArr]::new()))) { "the storage firewall's allowed public IPs stay on the existing accounts; storage accounts the provider adds later won't have them." } },
-        { if (Test-JTruthy ($q['provisioning_subnet_name'])) { 'the provisioning subnet stays in the legacy storage and Key Vault firewalls; storage accounts the provider adds later allow only subnet_id.' } },
-        { if (Test-JTruthy ($a['dns_resolver_subnet_name'])) { 'the legacy Azure DNS resolver is a separate deployment; leave it in place.' } },
         { if (Test-JEqual ($a['q_replacement_cluster']) $true) { "this legacy checkout is a replacement deployment; the cluster taken over is its own ($(Get-JRaw ($fx['dun']))), not q_existing_deployment_unique_name." } },
-        { if (Test-JEqual ($a['q_audit_logging']) $true) { 'q_audit_logging had no effect in the legacy module; audit settings made on the cluster stay as they are.' } },
         {
             $ct = Get-JAlt (Get-JAlt ($a['az_tags']) ($a['tags'])) $null
             $pt = Get-JAlt (Get-JAlt ($q['az_tags']) ($q['tags'])) $null
@@ -1954,7 +1991,17 @@ function Invoke-Legacy {
         { if ((Test-JEqual ($a['enable_trusted_launch']) $true) -and -not (Test-JEqual ($cr.Defaults['enable_trusted_launch']) $true)) { 'Trusted Launch stays on the existing nodes; nodes the wrapper builds later get it only on v4 sizes.' } },
         { if ((Test-JTruthy ($a['private_ip_address_host_offset'])) -and -not (Test-JEqual ($a['private_ip_address_host_offset']) ($cr.Defaults['private_ip_address_host_offset']))) { 'private_ip_address_host_offset no longer applies: nodes the wrapper adds get addresses from Azure.' } },
         { if (-not (Test-JEqual (Get-JAlt ($a['az_storage_acnt_name']) '') '')) { "the legacy install-package storage account $(Get-JRaw ($a['az_storage_acnt_name'])) is no longer used (the provider downloads Qumulo Core itself); clean it up after the move." } },
-        { if (-not (Test-JEqual (Get-JAlt ($a['q_cluster_nexus_registration_key']) '') '')) { "the legacy Nexus registration key isn't carried; the wrapper needs a Nexus API token, from the organization the cluster is registered in." } }
+        {
+            # The dropped settings in use whose reason is a warning; several can share one.
+            $seen = [System.Collections.Generic.List[string]]::new()
+            foreach ($pair in @(@('root', $a), @('persistent-storage', $q))) {
+                $list = $legacyTo[$pair[0]]
+                foreach ($k in @(Get-JKeys $list)) {
+                    if ($list[$k].Contains('warn') -and (Test-InUse ($pair[1][$k])) -and -not ($seen -ccontains $list[$k]['dropped'])) { $seen.Add($list[$k]['dropped']) }
+                }
+            }
+            $seen -join "`n"
+        }
     )
     $wall = [System.Collections.Generic.List[string]]::new()
     try {
@@ -2455,11 +2502,12 @@ function Get-UndeclaredKeys([string]$Dir, [string]$Vtf) {
     $own = [System.Collections.Generic.List[string]]::new()
     foreach ($f in @(Get-VarFiles $Dir)) { $own.Add($f) }
     if ($Dir -ceq $script:CheckoutDir) { foreach ($f in $script:ExtraFiles) { $own.Add($f) } }
+    $rules = Get-VariableRules
     $declared = @(Get-VarNames $Vtf)
     $found = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($f in $own) { foreach ($k in @(Get-TfvarsKeys $f)) { $null = $found.Add($k) } }
     foreach ($k in $found) {
-        if (@('nexus_api_token', 'nexus_registration_key', 'provisioner_custom_image_id') -ccontains $k) { continue }
+        if ($rules.Renamed.Contains($k) -or $rules.Removed.Contains($k)) { continue }
         if ($declared -ccontains $k) { continue }
         $k
     }
@@ -2474,9 +2522,12 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
     $vtf = PathJoin $Dir 'variables.tf'
     say ''
     say "== $Label"
-    # The old release's variables.tf, the definitions your values were written against.
+    # The old release's variables.tf, the definitions your values were written against. Without -FromRef
+    # they are read against this release's: Assert-FromRef found no changed default that matters to you.
     $ovtf = New-TmpName 'oldvars' '.tf'
-    if (-not (Save-GitFile $script:FromRefName "${Prefix}variables.tf" $ovtf)) {
+    if ($script:FromRefName -ceq '') {
+        $ovtf = ''
+    } elseif (-not (Save-GitFile $script:FromRefName "${Prefix}variables.tf" $ovtf)) {
         warn "${Label}: $($script:FromRefName) has no ${Prefix}variables.tf, so its values are read against this release's variables and defaults that changed aren't checked."
         $ovtf = ''
     }
@@ -2494,12 +2545,13 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
         # this release declares (you may have added one already) and the old names the rename rules
         # know are declared too, with no default, so they are read but never count as a changed default.
         $aug = New-TmpName 'aug' '.tf'
-        if ($ovtf -cne '') { Remove-ValidationBlocks $ovtf $aug } else { Write-Utf8 $aug ([IO.File]::ReadAllText($vtf)) }
+        if ($ovtf -cne '') { Remove-ValidationBlocks $ovtf $aug } else { Remove-ValidationBlocks $vtf $aug }
         $augText = [IO.File]::ReadAllText($aug)
         $oldNames = @(Get-VarNames $aug)
         $known = [System.Collections.Generic.List[string]]::new()
         foreach ($n in $oldNames) { $known.Add($n) }
-        foreach ($n in @(@(Get-VarNames $vtf) + @('nexus_api_token', 'nexus_registration_key', 'provisioner_custom_image_id'))) {
+        $varRules = Get-VariableRules
+        foreach ($n in @(@(Get-VarNames $vtf) + @(Get-JKeys $varRules.Renamed) + @(Get-JKeys $varRules.Removed))) {
             if (-not ($known -ccontains $n)) {
                 $augText += "`nvariable `"$n`" {`n  type    = any`n  default = null`n}`n"
                 $known.Add($n)
@@ -2544,7 +2596,8 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
         $gen = New-TmpName 'inplace-gen' '.tfvars'
         $savedName = Get-PreUpgradeName $lt
         $date = [DateTime]::UtcNow.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-        $hdrLead = "# Carried over in place from $($script:FromRefName) into the release's at $relRef on "
+        if ($script:FromRefName -ceq '') { $fromText = '' } else { $fromText = "from $($script:FromRefName) " }
+        $hdrLead = "# Carried over in place ${fromText}into the release's at $relRef on "
         $header = "$hdrLead$date.`n" +
             "# Values equal to a default are left out. The release's file is terraform.tfvars.release; your previous`n" +
             "# one is kept as terraform.tfvars.pre-upgrade-<time>."
@@ -2580,21 +2633,66 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
     Invoke-InPlaceBackend $Dir $Prefix $Label
 }
 
+# Without -FromRef, stops when the release changed the default of a variable that none of your var files
+# set: only the old release tells the value you have now (bash: need_from_ref).
+function Assert-FromRef {
+    $co = $script:CheckoutDir
+    $rules = Get-VariableRules
+    $files = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in $script:ExtraFiles) { $files.Add($f) }
+    $names = ''
+    # least-privilege reads the wrapper's var files too, so the names add up.
+    foreach ($m in @('root', 'tools/least-privilege')) {
+        if ($m -ceq 'root') { $prefix = ''; $dir = $co } else { $prefix = "$m/"; $dir = PathJoin $co $m }
+        $vtf = PathJoin $dir 'variables.tf'
+        $tv = PathJoin $dir 'terraform.tfvars'
+        if (-not [IO.File]::Exists($vtf)) { continue }
+        foreach ($f in @(Get-VarFiles $dir)) { $files.Add($f) }
+        # Nothing is carried when terraform.tfvars is missing or the release's own.
+        $rt = New-TmpName 'rt'
+        if (-not [IO.File]::Exists($tv) -or -not (Save-RelFile "${prefix}terraform.tfvars" $rt) -or (Test-SameText $tv $rt)) { continue }
+        $set = @(foreach ($f in $files) { foreach ($k in @(Get-TfvarsKeys $f)) { if ($rules.Renamed.Contains($k)) { $rules.Renamed[$k] } else { $k } } })
+        $changed = [string[]]@(foreach ($k in $rules.Defaults[$m]) { if ($rules.Renamed.Contains($k)) { $rules.Renamed[$k] } else { $k } })
+        [Array]::Sort($changed, [StringComparer]::Ordinal)
+        $new = @(Get-VarNames $vtf)
+        $last = ''
+        foreach ($k in $changed) {
+            if ($k -cne $last -and $new -ccontains $k -and -not ($set -ccontains $k)) { $names += " $k" }
+            $last = $k
+        }
+    }
+    if ($names -ceq '') { return }
+    # A hint only, never used by itself: HEAD@{1} is wherever HEAD was before its last move.
+    $hint = "'git reflog' in $co shows where it was."
+    $prev = Invoke-CoGit @('describe', '--tags', '--abbrev=0', 'HEAD@{1}')
+    if ($prev.Code -eq 0 -and $prev.Out.Trim() -cne '' -and $prev.Out.Trim() -cne $script:RefName) {
+        $hint = "Likely: -FromRef $($prev.Out.Trim()) (where the checkout was before its last move); check it."
+    }
+    [Console]::Error.WriteLine("${me}: -InPlace needs -FromRef <git ref> here: the release (its tag) this checkout was on before")
+    [Console]::Error.WriteLine("your git update. This release changed the default of variables that you don't set:$names.")
+    [Console]::Error.WriteLine('Their old value is kept only when the old release is known, so that the upgrade itself changes nothing.')
+    [Console]::Error.WriteLine($hint)
+    [Console]::Error.WriteLine('Nothing was written.')
+    Stop-Upgrade 1 ''
+}
+
 function Invoke-InPlace {
     $co = $script:CheckoutDir
     $lpDir = PathJoin $co 'tools/least-privilege'
     if ($script:Dry) { say 'Dry run: nothing is written.' }
     say "Checkout: $co (in place)"
     Resolve-InPlaceRef
-    Resolve-InPlaceFromRef
+    if ($script:FromRefName -cne '') { Resolve-InPlaceFromRef }
     $short = $script:RefName
     $r = Invoke-CoGit @('rev-parse', '--short', ($script:RefName + '^{commit}'))
     if ($r.Code -eq 0) { $short = $r.Out.Trim() }
     say "Release: $($script:RefName) ($short)"
-    $short = $script:FromRefName
-    $r = Invoke-CoGit @('rev-parse', '--short', ($script:FromRefName + '^{commit}'))
-    if ($r.Code -eq 0) { $short = $r.Out.Trim() }
-    say "From:    $($script:FromRefName) ($short), the release before your git update"
+    if ($script:FromRefName -cne '') {
+        $short = $script:FromRefName
+        $r = Invoke-CoGit @('rev-parse', '--short', ($script:FromRefName + '^{commit}'))
+        if ($r.Code -eq 0) { $short = $r.Out.Trim() }
+        say "From:    $($script:FromRefName) ($short), the release before your git update"
+    }
     # A git update still in progress: refuse before anything is read or written.
     $checkFiles = [System.Collections.Generic.List[string]]::new()
     foreach ($d in @($co, $lpDir)) {
@@ -2620,6 +2718,7 @@ function Invoke-InPlace {
     foreach ($f in $script:ExtraFiles) {
         if (Test-ConflictMarkers $f) { die "$f still has git conflict markers; resolve them and rerun; nothing was written." }
     }
+    if ($script:FromRefName -ceq '') { Assert-FromRef }
     # least-privilege reads the wrapper's var files first, as they are before this run rewrites them.
     $lpPre = [System.Collections.Generic.List[string]]::new()
     $wtv = PathJoin $co 'terraform.tfvars'
@@ -2705,27 +2804,6 @@ try {
             die "-InPlace: $coDir is not a git work tree; use -From <old checkout> for a release you unpacked from an archive"
         }
         if (-not [IO.File]::Exists((PathJoin $coDir 'variables.tf'))) { die "-InPlace: no variables.tf in $coDir" }
-        if ($FromRef -ceq '') {
-            $hint = "'git reflog' in $coDir shows where it was."
-            # A hint only, never used by itself: HEAD@{1} is wherever HEAD was before its last move.
-            $prevTag = Invoke-CoGit @('describe', '--tags', '--abbrev=0', 'HEAD@{1}')
-            if ($prevTag.Code -eq 0 -and $prevTag.Out.Trim() -cne '') {
-                $curRef = $Ref
-                if ($curRef -ceq '') {
-                    $curTag = Invoke-CoGit @('describe', '--tags', '--abbrev=0')
-                    if ($curTag.Code -eq 0) { $curRef = $curTag.Out.Trim() }
-                }
-                if ($prevTag.Out.Trim() -cne $curRef) {
-                    $hint = "Likely: -FromRef $($prevTag.Out.Trim()) (where the checkout was before its last move); check it."
-                }
-            }
-            [Console]::Error.WriteLine("${me}: -InPlace needs -FromRef <git ref>: the release (its tag) this checkout was on before")
-            [Console]::Error.WriteLine('your git update. Your values are compared with that release''s defaults, so a default that')
-            [Console]::Error.WriteLine('changed in the new release keeps its old value and the upgrade itself changes nothing.')
-            [Console]::Error.WriteLine($hint)
-            [Console]::Error.WriteLine('Nothing was written.')
-            Stop-Upgrade 1 ''
-        }
         $script:FromRefName = $FromRef
         $oldDir = $coDir
         $newDir = $coDir

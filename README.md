@@ -93,7 +93,7 @@ tools/upgrade/upgrade.sh --from ../<old checkout> --dry-run   # reports, writes 
 tools/upgrade/upgrade.sh --from ../<old checkout>
 ```
 
-On Windows, use `tools/upgrade/upgrade.ps1 -From ..\<old checkout>`, which works in the PowerShell 5.1 built into Windows. If you update a git clone instead, use `--in-place --from-ref <old tag>` (`-InPlace -FromRef <old tag>`).
+On Windows, use `tools/upgrade/upgrade.ps1 -From ..\<old checkout>`, which works in the PowerShell 5.1 built into Windows. If you update a git clone instead, use `--in-place` (`-InPlace`).
 
 The scripts change nothing in Azure and never run `init`, `plan`, or `apply`. Run `terraform init` and `terraform plan` yourself, and read the plan before you apply. `upgrade.sh --help` lists every option.
 
