@@ -146,6 +146,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `apply` | `ok`, `FAILED` |
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
   | `network-access` | only with `--auth msi`: `ok (reachable from outside allow_cidrs, as documented)`, `FAILED (no connection)`, `FAILED (the runner is inside allow_cidrs)`, `FAILED (could not be read)` |
+  | `apply-watch` | `ok`, `FAILED (no VM or provisioner line)` |
+  | `boot-logs` | `ok (<n> node VMs)`, `FAILED (see boot-logs.stderr)` |
+  | `provisioner-log` | `ok`, `FAILED (see provisioner-log.stderr)` |
   | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
   | `tag-edit` | `ok`, `FAILED` |
   | `<step>` | `ok`, `FAILED`, and for `ns-vm-type=S` also `skipped (NeuralSearch is off)` |
@@ -234,6 +237,14 @@ network and outside `allow_cidrs`, can connect to a node, as the README says.
 
 ```sh
 ci/tests/test-network-access.sh
+```
+
+## `tests/test-tool-rights.sh`
+
+Tests the `apply-watch`, `boot-logs`, and `provisioner-log` checks, with fakes of every tool:
+
+```
+ci/tests/test-tool-rights.sh
 ```
 
 ## `tests/test-leftovers.sh`

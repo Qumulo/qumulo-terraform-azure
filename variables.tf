@@ -357,13 +357,13 @@ variable "floating_ip_count" {
 }
 
 variable "hooks_apply_watch" {
-  description = "OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' \"[<hook_name>] ...\" lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out."
+  description = "OPTIONAL: Print progress during `terraform apply`: the VMs as they appear, the provisioner's status, and, while a hook is wired, the hooks' \"[<hook_name>] ...\" lines from the VMs' boot-diagnostics serial logs. Needs the az CLI, logged in; the hook lines also need curl for the bash edition and the right to read boot diagnostics, which tools/least-privilege grants. See hooks-watch.tf. Set false to opt out."
   type        = bool
   default     = true
 }
 
 variable "hooks_watch_shell" {
-  description = "OPTIONAL: Which shell runs the apply-side hook watch (see hooks_apply_watch): \"bash\" on Linux and macOS, \"powershell\" (Windows PowerShell 5.1) or \"pwsh\" (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise."
+  description = "OPTIONAL: Which shell runs the apply-side progress watch (see hooks_apply_watch): \"bash\" on Linux and macOS, \"powershell\" (Windows PowerShell 5.1) or \"pwsh\" (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise."
   type        = string
   default     = null
   nullable    = true

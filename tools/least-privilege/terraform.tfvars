@@ -29,7 +29,8 @@
 #                                    Default = "User"; managed identities are ServicePrincipal.
 # operator_principal_ids          - (OPTIONAL) Object IDs of additional humans who watch and troubleshoot
 #                                    deployments; each gets read-only access (Reader, App Configuration
-#                                    Data Reader, Log Analytics Reader) at the deployment resource group.
+#                                    Data Reader, Log Analytics Reader, Qumulo CNQ Operator) at the
+#                                    deployment resource group.
 #                                    The identity running this terraform is included automatically.
 # grant_executor_operator_access  - (OPTIONAL) Grant the identity running this terraform the operator
 #                                    read-only access. Default = true; set false for pipeline principals.
