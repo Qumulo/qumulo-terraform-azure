@@ -645,7 +645,8 @@ executor automatically; in the Portal, add yourself here.)
   the node public key at plan time, so assign the deployer **Reader** on that
   SSH key, wherever it lives. Before rotating to a different key resource,
   assign Reader on the new key first; the plan fails without it.
-- **Private DNS zones** (wrapper `private_link_*_dns_zone_id`): assign the
+- **Private DNS zones** (wrapper `blob_`, `keyvault_`, and
+  `appconfig_private_dns_zone_id`, and `private_link_*_dns_zone_id`): assign the
   deployer **Private DNS Zone Contributor** on each zone.
 - **AzureAD-authenticated Terraform state**: assign the deployer **Storage
   Blob Data Contributor** on the state storage account.

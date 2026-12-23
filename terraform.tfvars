@@ -140,13 +140,13 @@ hooks_apply_watch = true
 hooks_watch_shell = null
 
 # ****************************** OPTIONAL ADVANCED SETTINGS *****************************
-# disable_appconfig_public_network_access - (OPTIONAL) Disable public network access to the App Configuration instance the provider creates.
-# disable_keyvault_public_network_access  - (OPTIONAL) Disable public network access to the Key Vault the provider creates.
+# disable_appconfig_public_network_access - (OPTIONAL) Disable public network access to the App Configuration instance while the cluster is created. Requires private_link_appconfig_dns_zone_id.
+# disable_keyvault_public_network_access  - (OPTIONAL) Disable public network access to the Key Vault while the cluster is created. Requires private_link_keyvault_dns_zone_id.
 # networking_mode                         - (OPTIONAL) Network management mode for cluster nodes ("host_managed" default or "qumulo_managed").
 # nsg_allow_ingress_icmp                  - (OPTIONAL) Enable ICMP ingress in the NSG rules the provider creates, for network diagnostics.
 # persistent_storage_resource_group       - (OPTIONAL) For clusters adopted from azure-terraform-cnq only: where their storage accounts already live. Leave null for a new cluster.
-# private_link_appconfig_dns_zone_id      - (OPTIONAL) Resource ID of the privatelink.azconfig.io private DNS zone.
-# private_link_keyvault_dns_zone_id       - (OPTIONAL) Resource ID of the privatelink.vaultcore.azure.net private DNS zone.
+# private_link_appconfig_dns_zone_id      - (OPTIONAL) privatelink.azconfig.io zone the provider registers the endpoint in. Requires create_appconfig_private_endpoint = true.
+# private_link_keyvault_dns_zone_id       - (OPTIONAL) privatelink.vaultcore.azure.net zone the provider registers the endpoint in. Requires create_keyvault_private_endpoint = true.
 # marketplace_image / provisioner_marketplace_image - (OPTIONAL) Azure Marketplace image specs. Defaults to Ubuntu if unset. See examples/azure-rhel.tf for a populated RHEL 8/9 example, e.g.:
 #   marketplace_image = [{ publisher = "RedHat", offer = "RHEL", sku = "9-lvm-gen2", version = "latest" }]
 # naming                                  - (OPTIONAL) Custom naming templates for Azure resources.
@@ -182,12 +182,12 @@ cluster_fqdn = null
 # IDs null and feed the private_endpoints output to your DNS system; lockdown is then yours
 # (fqdn/ip_address for records, target_resource_id for the publicNetworkAccess PATCH).
 # See README "Private networking (post-deployment)".
-# create_storage_private_endpoint           - (OPTIONAL) Private endpoints for the storage accounts (one per account). Conflicts with the legacy private_link_*/disable_* variables above.
-# create_keyvault_private_endpoint          - (OPTIONAL) Private endpoint for the Key Vault. Conflicts with key_vault_id and the legacy variables.
+# create_storage_private_endpoint           - (OPTIONAL) Private endpoints for the storage accounts (one per account).
+# create_keyvault_private_endpoint          - (OPTIONAL) Private endpoint for the Key Vault. Conflicts with key_vault_id.
 # create_appconfig_private_endpoint         - (OPTIONAL) Private endpoint for the App Configuration store. Leave false to keep App Configuration on its public endpoint.
 # blob_private_dns_zone_id                  - (OPTIONAL) privatelink.blob.core.windows.net zone resource ID for wrapper-created A records.
-# keyvault_private_dns_zone_id              - (OPTIONAL) privatelink.vaultcore.azure.net zone resource ID. Same subscription as the blob zone.
-# appconfig_private_dns_zone_id             - (OPTIONAL) privatelink.azconfig.io zone resource ID for the App Configuration endpoint record. Same subscription as the other zones.
+# keyvault_private_dns_zone_id              - (OPTIONAL) privatelink.vaultcore.azure.net zone resource ID. Same subscription as the blob zone. Not together with private_link_keyvault_dns_zone_id.
+# appconfig_private_dns_zone_id             - (OPTIONAL) privatelink.azconfig.io zone resource ID for the App Configuration endpoint record. Same subscription as the other zones. Not together with private_link_appconfig_dns_zone_id.
 # manage_dns_zone_vnet_links                - (OPTIONAL, default true) Link the supplied zones to the cluster VNet after their records exist; false when pre-linked.
 # disable_public_network_access_post_deploy - (OPTIONAL) Disable public access on storage/Key Vault/App Configuration as the apply's last step. Azure DNS path only.
 create_storage_private_endpoint           = false

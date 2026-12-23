@@ -657,7 +657,13 @@ resource "azurerm_role_assignment" "deployer_image_reader" {
 }
 
 resource "azurerm_role_assignment" "deployer_private_dns" {
-  for_each = toset(compact([var.blob_private_dns_zone_id, var.keyvault_private_dns_zone_id, var.appconfig_private_dns_zone_id]))
+  for_each = toset(compact([
+    var.blob_private_dns_zone_id,
+    var.keyvault_private_dns_zone_id,
+    var.appconfig_private_dns_zone_id,
+    var.private_link_keyvault_dns_zone_id,
+    var.private_link_appconfig_dns_zone_id,
+  ]))
 
   scope                            = each.value
   role_definition_name             = "Private DNS Zone Contributor"

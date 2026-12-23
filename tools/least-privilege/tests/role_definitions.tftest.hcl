@@ -258,3 +258,20 @@ run "neuralsearch_existing_group_in_another_region_is_refused" {
 
   expect_failures = [data.azurerm_resource_group.search]
 }
+
+run "provider_registered_zones_are_granted" {
+  command = plan
+
+  variables {
+    private_link_keyvault_dns_zone_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/dns/providers/Microsoft.Network/privateDnsZones/privatelink.vaultcore.azure.net"
+    private_link_appconfig_dns_zone_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/dns/providers/Microsoft.Network/privateDnsZones/privatelink.azconfig.io"
+  }
+
+  assert {
+    condition = toset(keys(azurerm_role_assignment.deployer_private_dns)) == toset([
+      var.private_link_keyvault_dns_zone_id,
+      var.private_link_appconfig_dns_zone_id,
+    ])
+    error_message = "The deployer needs Private DNS Zone Contributor on each zone the provider registers an endpoint in."
+  }
+}
