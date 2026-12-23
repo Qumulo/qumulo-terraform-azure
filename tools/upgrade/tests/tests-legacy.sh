@@ -38,15 +38,24 @@ chk "header: import ID, legacy UUID" eval 'has $F "Import ID:           $SUB/leg
 # The steps are the same text from both scripts, so they are compared whole.
 cat >steps2 <<STEPS
   1. In backend.tf, give the checkout an empty state of its own, never the legacy one.
-  2. terraform init
-  3. terraform import qumulo_filesystem_azure.cluster "$SUB/legacytest-q1w2e3/legacytest-q1w2e3"
-  4. terraform plan
+  2. Set the Nexus API token, which every command below needs: nexus_api_token_or_keyvault_secret_id in
+     terraform.tfvars, or QUMULO_NEXUS_API_TOKEN in the environment.
+  3. terraform init
+  4. terraform import qumulo_filesystem_azure.cluster "$SUB/legacytest-q1w2e3/legacytest-q1w2e3"
+  5. Check the cluster's capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp) and set
+     soft_capacity_limit_tb to it, in TB (decimal; the cluster may report slightly less than the round
+     number). The first apply records your value without comparing it, and the wrapper can never lower it
+     later. To raise the limit, change the value in a separate apply after this one.
+  6. terraform plan
+     A normal first plan updates the cluster in place, destroys nothing, and may add terraform_data
+     resources for the hook watch. Many settings go from unset to a value. IP addresses show as "known
+     after apply", which by itself does not mean that they change.
      Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes vm_type,
      node_count, availability_zones or the image: that rebuilds or removes nodes, even though the plan
      calls it an in-place update.
-  5. terraform apply
+  7. terraform apply
 
-Import and plan can turn on local authentication (access keys) in the cluster's App Configuration store.
+Import turns on local authentication (access keys) in the cluster's App Configuration store if it was off.
 The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn't registered yet.
 Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources.
 STEPS

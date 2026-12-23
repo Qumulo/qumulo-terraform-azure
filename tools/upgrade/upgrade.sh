@@ -202,6 +202,8 @@ clean_env() {
 # probe <variables.tf> <base dir> <out.json> [var file...]; prints Terraform's errors and returns 1
 # on failure. Relative paths in the values (an SSH key, hook scripts) resolve against <base dir>, as
 # they do when Terraform runs there: the probe links to everything in it except Terraform's own files.
+# A write into the probe's directory can follow one of these links into <base dir>, so the logs go
+# next to it.
 probe() {
   local vtf=$1 base=$2 out=$3 d n e
   shift 3
@@ -211,7 +213,7 @@ probe() {
   for e in "$base"/* "$base"/.[!.]*; do
     [ -e "$e" ] || continue
     case "$(basename "$e")" in
-      *.tf|*.tf.json|*.tfvars|*.tfvars.json|.terraform|.terraform.lock.hcl|terraform.tfstate*) continue ;;
+      *.tf|*.tf.json|*.tfvars|*.tfvars.json|.terraform|.terraform.lock.hcl|terraform.tfstate*|errored.tfstate) continue ;;
     esac
     ln -s "$e" "$d/$(basename "$e")"
   done
@@ -226,14 +228,14 @@ probe() {
   local -a args=()
   local f
   for f in "$@"; do args+=("-var-file=$f"); done
-  clean_env terraform -chdir="$d" init -input=false -no-color >"$d/init.log" 2>&1 \
-    || { cat "$d/init.log" >&2; return 1; }
-  if ! clean_env terraform -chdir="$d" apply -auto-approve -input=false -no-color -lock=false ${args[@]+"${args[@]}"} >"$d/apply.log" 2>&1; then
+  clean_env terraform -chdir="$d" init -input=false -no-color >"$d.init.log" 2>&1 \
+    || { cat "$d.init.log" >&2; return 1; }
+  if ! clean_env terraform -chdir="$d" apply -auto-approve -input=false -no-color -lock=false ${args[@]+"${args[@]}"} >"$d.apply.log" 2>&1; then
     # Terraform quotes the var-file line in its errors, value included even for a sensitive
     # variable, and before 1.13 also lists the values a failed check used, behind a box-drawing
     # character (UTF-8 E2 94 xx). Both kinds of line are dropped so no value reaches the terminal.
-    sed -n '/^Error/,$p' "$d/apply.log" | sed -E '/^[[:space:]]+[0-9]+:/d' | LC_ALL=C sed -E $'/^[[:space:]]+\xe2\x94/d' | sed 's/^/  | /' >&2
-    cp "$d/apply.log" "$tmp/last-probe-error.log"
+    sed -n '/^Error/,$p' "$d.apply.log" | sed -E '/^[[:space:]]+[0-9]+:/d' | LC_ALL=C sed -E $'/^[[:space:]]+\xe2\x94/d' | sed 's/^/  | /' >&2
+    cp "$d.apply.log" "$tmp/last-probe-error.log"
     return 1
   fi
   clean_env terraform -chdir="$d" output -json values >"$out"
@@ -847,7 +849,7 @@ legacy() {
         tags: ["The legacy az_tags. Azure import doesn'"'"'t read tags back, so the first plan updates them in place."],
         key_vault_id: ["The legacy Key Vault (legacy state). The provider finds the storage accounts through it."],
         persistent_storage_resource_group: ["The legacy persistent-storage resource group (legacy state)."],
-        soft_capacity_limit_tb: ["CHECK against the cluster'"'"'s capacity clamp (GET /v1/capacity/clamp, in TB). The wrapper can never lower it once applied."],
+        soft_capacity_limit_tb: ["CHECK: set this to the cluster'"'"'s capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp), in TB (decimal). The legacy setting can differ from it. The first apply records this value without comparing it, and the wrapper can never lower it later."],
         provisioner_identity_id: ["The legacy provisioner identity (legacy state). Import can'"'"'t recover it."],
         cluster_node_identity_id: ["The node VMs'"'"' identity (legacy state). The import recovers it too: if terraform state show differs (letter case included), copy that value here."],
         deletion_protection: ["false keeps the first plan free of changes, even if the cluster has delete locks: the provider looks only at its own and leaves others alone. true adds the provider'"'"'s locks to the VMs and storage accounts (needs Microsoft.Authorization/locks/*)."],
@@ -1453,15 +1455,24 @@ elif [ "$is_legacy" = 1 ]; then
   say "Done. The cluster isn't in the new checkout's Terraform state yet: without an import, a plan proposes"
   say "a second cluster. Next, in $new:"
   say "  1. In backend.tf, give the checkout an empty state of its own, never the legacy one."
-  say "  2. terraform init"
-  say "  3. terraform import qumulo_filesystem_azure.cluster \"$import_id\""
-  say "  4. terraform plan"
+  say "  2. Set the Nexus API token, which every command below needs: nexus_api_token_or_keyvault_secret_id in"
+  say "     terraform.tfvars, or QUMULO_NEXUS_API_TOKEN in the environment."
+  say "  3. terraform init"
+  say "  4. terraform import qumulo_filesystem_azure.cluster \"$import_id\""
+  say "  5. Check the cluster's capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp) and set"
+  say "     soft_capacity_limit_tb to it, in TB (decimal; the cluster may report slightly less than the round"
+  say "     number). The first apply records your value without comparing it, and the wrapper can never lower it"
+  say "     later. To raise the limit, change the value in a separate apply after this one."
+  say "  6. terraform plan"
+  say "     A normal first plan updates the cluster in place, destroys nothing, and may add terraform_data"
+  say "     resources for the hook watch. Many settings go from unset to a value. IP addresses show as \"known"
+  say "     after apply\", which by itself does not mean that they change."
   say "     Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes vm_type,"
   say "     node_count, availability_zones or the image: that rebuilds or removes nodes, even though the plan"
   say "     calls it an in-place update."
-  say "  5. terraform apply"
+  say "  7. terraform apply"
   say ""
-  say "Import and plan can turn on local authentication (access keys) in the cluster's App Configuration store."
+  say "Import turns on local authentication (access keys) in the cluster's App Configuration store if it was off."
   say "The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn't registered yet."
   say "Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources."
 else

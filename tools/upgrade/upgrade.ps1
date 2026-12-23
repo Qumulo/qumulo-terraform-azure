@@ -603,7 +603,7 @@ function Invoke-Probe {
         if ($name.StartsWith('..', [StringComparison]::Ordinal)) { continue }
         if (-not (Test-Exists $e)) { continue }
         if ($name -clike '*.tf' -or $name -clike '*.tf.json' -or $name -clike '*.tfvars' -or $name -clike '*.tfvars.json' -or
-            $name -ceq '.terraform' -or $name -ceq '.terraform.lock.hcl' -or $name -clike 'terraform.tfstate*') { continue }
+            $name -ceq '.terraform' -or $name -ceq '.terraform.lock.hcl' -or $name -clike 'terraform.tfstate*' -or $name -ceq 'errored.tfstate') { continue }
         Add-ProbeLink $e (PathJoin $d $name)
     }
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -1895,7 +1895,7 @@ function Invoke-Legacy {
     $comments['tags'] = [string[]]@("The legacy az_tags. Azure import doesn't read tags back, so the first plan updates them in place.")
     $comments['key_vault_id'] = [string[]]@('The legacy Key Vault (legacy state). The provider finds the storage accounts through it.')
     $comments['persistent_storage_resource_group'] = [string[]]@('The legacy persistent-storage resource group (legacy state).')
-    $comments['soft_capacity_limit_tb'] = [string[]]@("CHECK against the cluster's capacity clamp (GET /v1/capacity/clamp, in TB). The wrapper can never lower it once applied.")
+    $comments['soft_capacity_limit_tb'] = [string[]]@("CHECK: set this to the cluster's capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp), in TB (decimal). The legacy setting can differ from it. The first apply records this value without comparing it, and the wrapper can never lower it later.")
     $comments['provisioner_identity_id'] = [string[]]@("The legacy provisioner identity (legacy state). Import can't recover it.")
     $comments['cluster_node_identity_id'] = [string[]]@("The node VMs' identity (legacy state). The import recovers it too: if terraform state show differs (letter case included), copy that value here.")
     $comments['deletion_protection'] = [string[]]@('false keeps the first plan free of changes, even if the cluster has delete locks: the provider looks only at its own and leaves others alone. true adds the provider''s locks to the VMs and storage accounts (needs Microsoft.Authorization/locks/*).')
@@ -2829,15 +2829,24 @@ try {
         say 'Done. The cluster isn''t in the new checkout''s Terraform state yet: without an import, a plan proposes'
         say "a second cluster. Next, in ${newDir}:"
         say '  1. In backend.tf, give the checkout an empty state of its own, never the legacy one.'
-        say '  2. terraform init'
-        say "  3. terraform import qumulo_filesystem_azure.cluster ""$($script:ImportId)"""
-        say '  4. terraform plan'
+        say '  2. Set the Nexus API token, which every command below needs: nexus_api_token_or_keyvault_secret_id in'
+        say '     terraform.tfvars, or QUMULO_NEXUS_API_TOKEN in the environment.'
+        say '  3. terraform init'
+        say "  4. terraform import qumulo_filesystem_azure.cluster ""$($script:ImportId)"""
+        say '  5. Check the cluster''s capacity limit (qq capacity_clamp_get, or GET /v1/capacity/clamp) and set'
+        say '     soft_capacity_limit_tb to it, in TB (decimal; the cluster may report slightly less than the round'
+        say '     number). The first apply records your value without comparing it, and the wrapper can never lower it'
+        say '     later. To raise the limit, change the value in a separate apply after this one.'
+        say '  6. terraform plan'
+        say '     A normal first plan updates the cluster in place, destroys nothing, and may add terraform_data'
+        say '     resources for the hook watch. Many settings go from unset to a value. IP addresses show as "known'
+        say '     after apply", which by itself does not mean that they change.'
         say '     Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes vm_type,'
         say '     node_count, availability_zones or the image: that rebuilds or removes nodes, even though the plan'
         say '     calls it an in-place update.'
-        say '  5. terraform apply'
+        say '  7. terraform apply'
         say ''
-        say 'Import and plan can turn on local authentication (access keys) in the cluster''s App Configuration store.'
+        say 'Import turns on local authentication (access keys) in the cluster''s App Configuration store if it was off.'
         say 'The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn''t registered yet.'
         say 'Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster''s resources.'
     } else {
