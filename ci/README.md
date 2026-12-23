@@ -160,6 +160,14 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   follows the other when something was left behind). Errors in the arguments or inputs go to
   stderr (`lifecycle: ...`), never stdout.
 
+## `terraform-tests.sh`
+
+Runs `terraform init`, `validate` and `test` for the root module and for `tools/least-privilege`,
+with the `terraform` on the PATH. It needs no Azure access and no credentials, because the tests mock
+every provider. `.github/workflows/terraform-tests.yml` runs it on every pull request and on `main`,
+on the lowest Terraform version that `versions.tf` allows and on newer ones. `--minimum` prints that
+lowest version, and fails when the modules do not agree on it.
+
 ## `assignment-replacements.sh`
 
 `assignment-replacements.sh PLAN_JSON` fails when a plan replaces a role assignment delete-first.

@@ -1,0 +1,45 @@
+# Runs the module's own checks on several Terraform versions: init, validate and test for the
+# root module and for tools/least-privilege. No secrets and no Azure access: every provider in
+# the tests is mocked. The cluster test is azure.yml.
+name: terraform
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  test:
+    name: ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # minimum: the lowest version that versions.tf allows. 1.16.6: the version of the
+        # cluster test. The others: the newest patch of each other minor version.
+        version: [minimum, 1.13.5, 1.14.9, 1.15.9, 1.16.6, 1.17.3]
+    concurrency:
+      group: terraform-${{ matrix.version }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Resolve the version
+        shell: bash
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          [ "$VERSION" != minimum ] || VERSION=$(ci/terraform-tests.sh --minimum)
+          printf 'Terraform %s\n' "$VERSION" >>"$GITHUB_STEP_SUMMARY"
+          printf 'version=%s\n' "$VERSION" >>"$GITHUB_OUTPUT"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ steps.version.outputs.version }}
+          terraform_wrapper: false # the wrapper script changes terraform's output and exit codes
+      - name: Test the modules
+        shell: bash
+        run: ci/terraform-tests.sh
