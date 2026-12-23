@@ -227,8 +227,9 @@ probe() {
     || { cat "$d/init.log" >&2; return 1; }
   if ! clean_env terraform -chdir="$d" apply -auto-approve -input=false -no-color -lock=false ${args[@]+"${args[@]}"} >"$d/apply.log" 2>&1; then
     # Terraform quotes the var-file line in its errors, value included even for a sensitive
-    # variable; those numbered source lines are dropped so no value reaches the terminal.
-    sed -n '/^Error/,$p' "$d/apply.log" | sed -E '/^[[:space:]]+[0-9]+:/d' | sed 's/^/  | /' >&2
+    # variable, and before 1.13 also lists the values a failed check used, behind a box-drawing
+    # character (UTF-8 E2 94 xx). Both kinds of line are dropped so no value reaches the terminal.
+    sed -n '/^Error/,$p' "$d/apply.log" | sed -E '/^[[:space:]]+[0-9]+:/d' | LC_ALL=C sed -E $'/^[[:space:]]+\xe2\x94/d' | sed 's/^/  | /' >&2
     cp "$d/apply.log" "$tmp/last-probe-error.log"
     return 1
   fi

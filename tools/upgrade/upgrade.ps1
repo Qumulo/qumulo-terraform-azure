@@ -618,7 +618,8 @@ function Invoke-Probe {
         $log += $r.Err
         $script:LastProbeError = $log
         # Terraform quotes the var-file line in its errors, value included even for a sensitive
-        # variable; those numbered source lines are dropped so no value reaches the terminal.
+        # variable, and before 1.13 also lists the values a failed check used, behind a box-drawing
+        # character. Both kinds of line are dropped so no value reaches the terminal.
         $ls = $log -split "\r?\n"
         $end = $ls.Count
         if ($end -gt 0 -and $ls[$end - 1] -ceq '') { $end-- }
@@ -630,6 +631,7 @@ function Invoke-Probe {
             $sb = [System.Text.StringBuilder]::new()
             for ($i = $start; $i -lt $end; $i++) {
                 if ($ls[$i] -cmatch '^[ \t\n\r\f\v]+[0-9]+:') { continue }
+                if ($ls[$i] -cmatch '^\s+[\u2500-\u257F]') { continue }
                 $null = $sb.Append('  | ' + $ls[$i] + "`n")
             }
             Write-ProbeErr $sb.ToString() $q $cap
