@@ -330,10 +330,12 @@ unfinished:
 
    It is also skipped when only documentation changed since the last commit on `main` that passed or failed
    with that release. So a merge of documentation costs no test, and does not repeat one that failed. The log
-   of the pass names that commit. When the changes cannot be read in full, the test runs: for example when
-   `main` was rewritten, or when 300 files or more changed. What counts as documentation is the rule of the
-   step `docs` in `azure.yml`. `azure-watch.sh` holds a copy of it: change both together. This does not
-   apply to a new provider release or to a start by hand.
+   of the pass names that commit. A `failure` whose other part was not tested does not count here: the test
+   runs, unless an earlier commit has a result of both parts and only documentation changed since. When the
+   changes cannot be read in full, the test runs: for example when `main` was rewritten, or when 300 files or
+   more changed. What counts as documentation is the rule of the step `docs` in `azure.yml`. `azure-watch.sh`
+   holds a copy of it: change both together. This does not apply to a new provider release or to a start by
+   hand.
 
 After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
 workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.

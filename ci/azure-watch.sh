@@ -21,7 +21,7 @@
 #      main this evening, or the head commit has passed or failed with it, or a run with it began on the
 #      commit today. A commit that was not tested, status error, is tried again the next evening. Nor does it
 #      start when an earlier commit has passed or failed with that release and only documentation changed since.
-#      When that is not certain, it starts.
+#      When that is not certain, it starts. A failure whose other part was not tested does not count for this.
 # A run counts as a start whatever its end, so a cancelled one is not started again; the issue names it.
 # The run titles and the commit statuses are the only memory. A list that cannot be read starts nothing.
 #
@@ -277,14 +277,18 @@ command_status() {
 }
 
 # read_status <commit> <version>: STATUS, the state of the newest final status of that commit and version, or none.
+# HALF is 1 when its text says, in the words of both_parts, that the other part was not tested, otherwise 0.
 # Return 1 when the statuses could not be read.
-STATUS=none
+STATUS=none HALF=0
 read_status() {
+  local answer
   list "/commits/$1/statuses" '' "$WORK/statuses" || return 1
-  STATUS=$(jq -r --arg context "$CONTEXT" --arg bot "$BOT" --arg tail "; provider $2" '
+  answer=$(jq -r --arg context "$CONTEXT" --arg bot "$BOT" --arg tail "; provider $2" '
     [.[] | select(.context == $context and .creator.login == $bot and .state != "pending")
-         | select(.description | strings | endswith($tail))] | sort_by(.id) | last | .state // "none"' \
-    "$WORK/statuses" 2>/dev/null)
+         | select(.description | strings | endswith($tail))] | sort_by(.id) | last
+    | if . == null then "none 0" else "\(.state) \(if .description | endswith(" not tested" + $tail) then 1 else 0 end)" end' \
+    "$WORK/statuses" 2>/dev/null) || return 1
+  read -r STATUS HALF <<<"$answer"
 }
 
 # ---------------------------------------------------------------------------
@@ -352,8 +356,9 @@ evening() {
 }
 
 # tested_before <head> <version>: BEFORE, the commit of the newest topology run on main that has passed or failed with
-# that version on another commit, and STATUS, its result. Looks at ten commits. Return 1 for none, or when the
-# statuses of one could not be read.
+# that version on another commit, and STATUS, its result. A failure whose other part was not tested is passed over:
+# nothing else would test that part. Looks at ten commits. Return 1 for none, or when the statuses of one could not
+# be read.
 BEFORE=''
 tested_before() {
   local commits
@@ -368,7 +373,7 @@ tested_before() {
       problem "the statuses of $BEFORE could not be read (HTTP $CODE_HTTP); it does not count as tested"
       return 1
     fi
-    if [[ "$STATUS" == success || "$STATUS" == failure ]]; then return 0; fi
+    if [[ "$STATUS" == success || "$STATUS" == failure ]] && ((!HALF)); then return 0; fi
   done <<<"$commits"
   return 1
 }
