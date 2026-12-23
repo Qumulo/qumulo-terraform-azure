@@ -1,0 +1,2 @@
+# Keep CI tooling out of the release archives (GitHub "Source code" downloads and git archive).
+/ci export-ignore
