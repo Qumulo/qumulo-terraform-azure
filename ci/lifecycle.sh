@@ -27,10 +27,14 @@
 #                         request head is on a branch only)
 #   --wait-lock-minutes N how long to wait for the apply lock (0-360, default 0: one try)
 #   The named step lists in ci/presets/ (one --step value per line) are what workflows pass.
-#   One value is no step but says how the cluster starts, and must come first:
+#   Two values are no steps but say how the cluster starts. They must come first, in this order:
 #     start-nodes=N    create the cluster with N nodes (3-24) in place of the inputs' node_count, with a
 #                      made-up cluster_fqdn and, for every node VM, its own value of one tag
 #                      (node_tags). Checked after the create. Without it the inputs decide.
+#     deletion-protection
+#                      create the cluster with deletion_protection on, whatever the inputs say. The
+#                      locks are checked after the create and after every step. A short apply turns it
+#                      off just before the destroy. A run that ends earlier deletes its locks itself.
 #   Each other --step applies one change after the tag edit, in order, and re-plans after it:
 #     nodes=N          node_count N (1 or 3-24): a scale, or part of a replacement with zones=
 #     zones=1,2,3      availability_zones (a full replacement)
@@ -97,7 +101,7 @@ set -uo pipefail
 main() {
 repo="https://github.com/Qumulo/qumulo-terraform-azure.git"
 auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version="" require_merged=0 wait_lock=0
-steps=() start_nodes=""
+steps=() start_nodes="" protect=0
 
 die() { echo "lifecycle: $*" >&2; exit 3; }
 while [ $# -gt 0 ]; do
@@ -125,14 +129,16 @@ done
 [[ "$attempt" =~ ^[1-9][0-9]{0,2}$ ]] || die "--attempt must be a number without leading zeros"
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
-# start-nodes is part of the create, not a step: it is taken off the list here.
+# start-nodes and deletion-protection are part of the create, not steps: they are taken off the list here.
 if [[ "${steps[0]:-}" == start-nodes=* ]]; then
   start_nodes=${steps[0]#*=}
   [[ "$start_nodes" =~ ^([3-9]|1[0-9]|2[0-4])$ ]] || die "--step start-nodes=N needs 3 to 24 nodes (got ${steps[0]})"
   steps=("${steps[@]:1}")
 fi
+if [ "${steps[0]:-}" = deletion-protection ]; then protect=1; steps=("${steps[@]:1}"); fi
 for st in "${steps[@]}"; do
   [[ "$st" != start-nodes* ]] || die "--step start-nodes=N must come once, before every other step"
+  [ "$st" != deletion-protection ] || die "--step deletion-protection must come once, first or right after start-nodes=N"
   [[ "$st" =~ ^(replace|rotate-ssh-key|node-tags|float-reattach|vm-type=Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type=Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
     || die "--step must be replace, rotate-ssh-key, node-tags, hold=M, float-reattach, vm-type=S, ns-vm-type=S, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
   if [ "$st" = rotate-ssh-key ]; then
@@ -394,6 +400,7 @@ if [ -n "$start_nodes" ]; then
   # a name under example.com, and nothing looks it up.
   [ "$want_floats" = 0 ] || echo "cluster_fqdn = \"$name.example.com\"" >>"$work/step.tfvars"
 fi
+[ "$protect" = 0 ] || echo "deletion_protection = true" >>"$work/step.tfvars"
 vars+=(-var-file="$work/step.tfvars")
 
 # --- Destroy and leak check, whatever happened before ---------------------------------------------
@@ -429,6 +436,88 @@ check_group() { # $1 resource group: anything tagged with this run attempt, or n
     step leftovers "none in the $label group"
   fi
 }
+# --- Deletion protection -------------------------------------------------------------------------
+# The provider puts a CanNotDelete lock on each node VM, each storage account and the NeuralSearch VM.
+# It refuses a destroy while its state says deletion_protection = true, and the refresh writes true
+# there when every one of these resources has its lock. Before it deletes a resource, it removes that
+# resource's lock itself, so only this value in the state can stop the destroy.
+unlocked=0   # set once protection is off and no lock is left
+# INT and TERM are ignored during the cleanup, and az inherits that, so a call that hangs is killed.
+az_short() { timeout -k 5 60 az "$@" 2>>"$log_dir/locks.stderr"; }
+own_locks() { # the ids of the provider's locks on this run's VMs and storage accounts, in small letters
+  # A group that can't be listed makes this fail, but the locks of the others are still printed.
+  local g ids rc=0 end='/providers/microsoft\.authorization/locks/qumulo-deletion-protection$'
+  for g in "$rg" ${storage_rg:+"$storage_rg"} ${search_rg:+"$search_rg"}; do
+    if ids=$(az_short lock list -g "$g" --query "[?name=='qumulo-deletion-protection'].id" -o tsv); then
+      printf '%s\n' "${ids,,}" | grep -E "/virtualmachines/$name-[^/]+$end|/storageaccounts/${name//-/}([0-9]+|diag)$end"
+    elif [ "$g" != "$search_rg" ] || [ "$(az_short group exists -n "$g")" != false ]; then
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+check_locked() { # $1 step label: every resource that must have a lock has one, and nothing else of this run does
+  local try nodes stores search locks want
+  for try in {1..7}; do   # Azure's lists lag, so give them 2 minutes
+    [ "$try" = 1 ] || sleep 20
+    az_fresh
+    nodes=$(az_short vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].id" -o tsv) || continue
+    stores=$(az_short storage account list -g "${storage_rg:-$rg}" --query "[?tags.ci_run=='$run_tag'].id" -o tsv) || continue
+    search=""
+    [ -z "$search_rg" ] || search=$(az_short vm list -g "$search_rg" --query "[?starts_with(name, '$name-') && contains(name, '-search')].id" -o tsv) || continue
+    locks=$(own_locks) || continue
+    # A listing without read rights comes back empty, so each kind must show something.
+    if [ -z "$nodes" ] || [ -z "$stores" ] || { [ -n "$search_rg" ] && [ -z "$search" ]; }; then continue; fi
+    want=$(printf '%s\n' "$nodes" "$stores" "$search" | grep . | sed 's|$|/providers/microsoft.authorization/locks/qumulo-deletion-protection|')
+    [ "$(sort <<<"${want,,}")" != "$(sort <<<"$locks")" ] || {
+      step protection "ok ($(grep -c . <<<"$nodes") node VMs, $(grep -c . <<<"$stores") storage accounts, $(grep -c . <<<"$search") NeuralSearch VMs locked after $1)"
+      return
+    }
+  done
+  printf 'after %s\nwant:\n%s\ngot:\n%s\n' "$1" "${want-}" "${locks-}" >>"$log_dir/locks.txt"
+  step protection "FAILED after $1 (see locks.txt)"; result=1
+}
+check_unlocked() { # after protection was turned off: none of this run's locks is left
+  local try locks=""
+  for try in {1..7}; do
+    [ "$try" = 1 ] || sleep 20
+    az_fresh
+    locks=$(own_locks) && [ -z "$locks" ] && { unlocked=1; step protection "ok (no locks left)"; return; }
+  done
+  printf 'left:\n%s\n' "$locks" >>"$log_dir/locks.txt"
+  step protection "FAILED (locks left or not readable, see locks.txt)"; result=1
+}
+drop_locks() { # for a run that ended with protection on: deletes its locks; 3 minutes of tries, up to 7 when every call hangs
+  # No apply here: on a half-made or half-changed cluster it would first go on with what failed.
+  # With the locks gone, the refresh of the destroy finds protection off.
+  local end id ids
+  end=$(( $(date +%s) + 180 ))
+  while :; do
+    ids=$(own_locks) && [ -z "$ids" ] && { unlocked=1; step protection-off "ok (no locks left before the destroy)"; return; }
+    for id in $ids; do
+      [ "$(date +%s)" -lt "$end" ] || break
+      # "az lock delete" first lists the locks of the whole subscription, which the deployer may not read.
+      az_short rest --method delete --url "$id?api-version=2016-09-01" >/dev/null || true
+    done
+    [ "$(date +%s)" -lt "$end" ] || break
+    sleep 10
+  done
+  step protection-off "not complete (see locks.stderr)"
+}
+clear_protection() { # writes deletion_protection = false into the state, where it is true
+  # Needed when the refresh can't read the locks: it then keeps true, for example on a cluster without
+  # its key vault, and no apply can change that. The provider removes the real locks as it deletes.
+  # The state holds secrets, so it stays in the work directory.
+  local state="$work/state.json"
+  # shellcheck disable=SC2016  # a jq program
+  local flags='(.resources[]? | select(.type == "qumulo_filesystem_azure" or .type == "qumulo_neuralsearch_azure")
+    | .instances[]?.attributes | select(.deletion_protection == true) | .deletion_protection)'
+  timeout -k 5 120 setsid -w terraform state pull >"$state" 2>>"$log_dir/locks.stderr" </dev/null \
+    && jq -e "[$flags] | length > 0" "$state" >/dev/null 2>>"$log_dir/locks.stderr" \
+    && jq "$flags = false | .serial += 1" "$state" >"$state.new" 2>>"$log_dir/locks.stderr" \
+    && timeout -k 5 120 setsid -w terraform state push "$state.new" >/dev/null 2>>"$log_dir/locks.stderr" </dev/null
+  rm -f "$state" "$state.new"
+}
 finish() {
   # Cleanup must not be cut short. INT, TERM, HUP and PIPE are ignored from here on (with PIPE
   # ignored, a vanished stdout only makes printf fail), and Terraform runs in its own session,
@@ -440,9 +529,10 @@ finish() {
   if [ "$applied" = 1 ]; then
     tf_session=1
     az_fresh
+    [ "$protect" = 0 ] || [ "$unlocked" = 1 ] || drop_locks
     if tf destroy destroy -auto-approve -no-color "${vars[@]}"; then
       step destroy ok
-    elif tf destroy-retry destroy -auto-approve -no-color -refresh=false "${vars[@]}"; then
+    elif clear_protection; tf destroy-retry destroy -auto-approve -no-color -refresh=false "${vars[@]}"; then
       step destroy "ok (retried without refresh)"
     else
       step destroy FAILED; [ "$result" = 0 ] && result=1
@@ -813,6 +903,7 @@ fi
 step apply ok
 check_floats create
 [ -z "$start_nodes" ] || { az_fresh; check_node_tags start start-shared "$start_nodes"; }
+[ "$protect" = 0 ] || check_locked create
 check_network_access
 check_tools
 
@@ -889,6 +980,7 @@ for st in "${steps[@]}"; do
     tf_plan "$log-replan" -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
+    [ "$protect" = 0 ] || check_locked "$n"
     case "$st" in
       vm-type=*)
         az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$rg" -node-)"
@@ -918,6 +1010,19 @@ for st in "${steps[@]}"; do
     step "$n" FAILED; result=1
   fi
 done
+
+# Protection goes off with an apply of its own, as the wrapper's README tells people to do it. Only when
+# all went well: after a failure this apply would try the failed change again, so finish deletes the locks.
+if [ "$protect" = 1 ] && [ "$result" = 0 ]; then
+  sed -i '/^deletion_protection *=/d' "$work/step.tfvars"
+  echo "deletion_protection = false" >>"$work/step.tfvars"
+  if tf protection-off apply -no-color -auto-approve "${vars[@]}"; then
+    step protection-off ok
+    check_unlocked
+  else
+    step protection-off FAILED; result=1
+  fi
+fi
 
 completed=1
 exit  # the EXIT trap destroys, checks for leftovers and reports
