@@ -6,7 +6,8 @@
 #   azure-watch.sh newest           the provider version to test: the one IN_PROVIDER_VERSION names,
 #                                   or the newest release. Writes version=X.Y.Z to GITHUB_OUTPUT.
 #   azure-watch.sh status pending   posts the commit status "azure / topology" on GITHUB_SHA
-#   azure-watch.sh status final     the same with the result: RESULT (of the job), CODE, and TEXT
+#   azure-watch.sh status final     the same with the result of both parts: RESULT (of the job), CODE, and TEXT
+#                                   of topology, DEFAULT_RESULT, DEFAULT_CODE, and DEFAULT_TEXT of the default deploy
 #   azure-watch.sh pass             one pass of the watch on main: keeps the issue about failed runs,
 #                                   and starts at most one run
 #
@@ -43,6 +44,7 @@ readonly DAILY_STARTS_MAX=3          # DAILY_STARTS_MAX, runs: of one workflow o
 readonly REGISTRY='https://qumulo-terraform-registry.s3.us-east-1.amazonaws.com/v1/providers/qumulo/qumulo'
 readonly VERSION_RE='^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$'
 readonly CONTEXT='azure / topology'
+readonly STATUS_TEXT_MAX=140 # characters: GitHub's limit for the text of a status
 readonly BOT='github-actions[bot]'
 readonly ZONE='America/Los_Angeles'
 readonly ISSUE_TITLE='Azure tests failed on main'
@@ -206,30 +208,67 @@ command_newest() {
 # The commit status
 # ---------------------------------------------------------------------------
 
-# command_status pending|final. A success needs both the job's success and the code pass: a result that is
-# missing, skipped, or cancelled is an error.
+# read_part <result> <code> <text>: PART_STATE and PART_TEXT of one part. A success needs both the job's success and
+# the code pass: a result that is missing, skipped, or cancelled is an error.
+PART_STATE='' PART_TEXT=''
+read_part() {
+  PART_STATE=error
+  PART_TEXT=$3
+  case $2 in
+    pass) if [[ "$1" == success ]]; then PART_STATE=success; else PART_TEXT=''; fi ;;
+    fail | refused-calls | leak | deadline | killed) PART_STATE=failure ;;
+    *) ;;
+  esac
+  # The text is one of azure.yml's own; anything else is not shown.
+  if [[ ! "$PART_TEXT" =~ ^[A-Za-z0-9\ :\;,/?().-]{1,100}$ ]]; then PART_TEXT='not tested: no result'; fi
+}
+
+# in_a_word <state>
+in_a_word() {
+  case $1 in
+    success) printf 'passed' ;;
+    failure) printf 'failed' ;;
+    *) printf 'not tested' ;;
+  esac
+}
+
+# both_parts <the longest text>: STATE and STATUS_TEXT of the two parts together. A part that failed makes a failure,
+# otherwise one that was not tested an error. The text is that of the part that decided, topology's when both are
+# the same, then the other's state in a word. A text that is too long loses its private run number, then its end.
+STATE='' STATUS_TEXT=''
+both_parts() {
+  local state text name='topology: ' rest most
+  read_part "${RESULT-}" "${CODE-}" "${TEXT-}"
+  state=$PART_STATE text=$PART_TEXT
+  read_part "${DEFAULT_RESULT-}" "${DEFAULT_CODE-}" "${DEFAULT_TEXT-}"
+  rest="; default deploy $(in_a_word "$PART_STATE")"
+  if [[ "$state" != failure && "$PART_STATE" == failure ]] || [[ "$state" == success && "$PART_STATE" == error ]]; then
+    rest="; topology $(in_a_word "$state")"
+    name='default deploy: ' state=$PART_STATE text=$PART_TEXT
+  fi
+  most=$(($1 - ${#name} - ${#rest}))
+  if ((${#text} > most)); then text=${text% (private run *)}; fi
+  STATE=$state
+  STATUS_TEXT=$name${text:0:most}$rest
+}
+
+# command_status pending|final
 command_status() {
-  local state=pending text='running' body
+  local state=pending text='running' tail body
   if [[ ! "${VERSION-}" =~ $VERSION_RE || ! "${GITHUB_SHA-}" =~ ^[0-9a-f]{40}$ || ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]{0,19}$ ]]; then
     problem 'no version, commit, or run to post a status for'
     return 0
   fi
+  tail="; provider $VERSION"
   if [[ "$1" == final ]]; then
-    state=error
-    text=${TEXT-}
-    case ${CODE-} in
-      pass) if [[ "${RESULT-}" == success ]]; then state=success; else text=''; fi ;;
-      fail | refused-calls | leak | deadline | killed) state=failure ;;
-      *) ;;
-    esac
-    # The text is one of azure.yml's own; anything else is not shown.
-    if [[ ! "$text" =~ ^[A-Za-z0-9\ :\;,/?().-]{1,100}$ ]]; then text='not tested: no result'; fi
+    both_parts "$((STATUS_TEXT_MAX - ${#tail}))"
+    state=$STATE text=$STATUS_TEXT
   fi
-  body=$(jq -cn --arg state "$state" --arg context "$CONTEXT" --arg text "$text; provider $VERSION" \
+  body=$(jq -cn --arg state "$state" --arg context "$CONTEXT" --arg text "$text$tail" \
     --arg url "$WEB/$REPO/actions/runs/$GITHUB_RUN_ID" '{state: $state, context: $context, description: $text, target_url: $url}')
   call "$STATUS_READ_TRIES" POST "/statuses/$GITHUB_SHA" "$body"
   if [[ "$CODE_HTTP" == 201 ]]; then
-    say "$CONTEXT: $state, $text; provider $VERSION"
+    say "$CONTEXT: $state, $text$tail"
   else
     problem "the status could not be posted (HTTP $CODE_HTTP)"
   fi
