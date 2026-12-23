@@ -11,7 +11,7 @@
 # azure_subscription_id         - Azure subscription ID. The qumulo provider only falls back to the ARM_SUBSCRIPTION_ID environment variable, not the
 #                                  active Azure CLI context, so `az login` alone is not enough -- set this explicitly.
 # air_gapped                    - (OPTIONAL) Set to true when the subnet cannot reach Qumulo Nexus or MissionQ. The machine that runs Terraform still needs Nexus. See "Restricted networks" in the README.
-# allow_cidrs                   - (OPTIONAL) CIDR blocks allowed to access the cluster (the subnet's address prefixes are used by default). Production clusters should restrict to known client/management networks. ie: 10.0.1.0/24
+# allow_cidrs                   - (OPTIONAL) CIDR blocks allowed to access the cluster (the subnet's address prefixes are used by default). Clients in the VNet, peered VNets, and VPN or ExpressRoute ranges are allowed whatever this says. See "Limiting which networks can reach the cluster" in the README. ie: 10.0.1.0/24
 # availability_zones            - (OPTIONAL) Availability zones for deployment, e.g. ["1", "2", "3"]. Omit for zoneless regions.
 # azure_environment             - (OPTIONAL) Azure cloud environment for the qumulo provider. "public" or "usgovernment". Default = "public".
 # cluster_node_identity_id      - (OPTIONAL) Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one.
@@ -214,7 +214,7 @@ disable_public_network_access_post_deploy = false
 # See README "NeuralSearch (optional)".
 # ns_provision           - (OPTIONAL, default false) Deploy the NeuralSearch appliance.
 # ns_resource_group_name - (OPTIONAL) Resource group for the appliance. Null keeps <resource_group_name>-search. Not the cluster's resource group.
-# ns_allow_cidrs         - (OPTIONAL) CIDR blocks allowed to reach the UI on TCP 443. Null keeps the VirtualNetwork service tag (VNet, peered VNets, VPN and ExpressRoute ranges). Setting it replaces the tag.
+# ns_allow_cidrs         - (OPTIONAL) CIDR blocks allowed to reach the UI on TCP 443, in addition to the VNet, peered VNets, and VPN and ExpressRoute ranges, which Azure always allows.
 # ns_vm_type             - (OPTIONAL) Azure VM size for the appliance. Null keeps the provider default, Standard_D16as_v5.
 ns_provision           = false
 ns_resource_group_name = null
