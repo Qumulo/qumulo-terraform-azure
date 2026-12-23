@@ -39,11 +39,18 @@
 # hook has logged and the provisioner has reported a status. While the provisioner
 # reports a status that is not final, silence does not end the watch.
 #
-# WATCH_MAX_SECONDS ends it either way. A retry after a failure that did not taint the
-# watch runs unwatched, unless it is applied with
-# -replace='terraform_data.hook_watch[0]'.
+# WATCH_MAX_SECONDS ends it either way.
+#
+# In a terminal it writes a new value to the file WATCH_NOTE as it starts, so that the next
+# apply runs it again unless this one succeeds. With WATCH_SETTLE=1 the script only puts
+# WATCH_VALUE back in that file (hooks-watch.tf runs that after a success).
 
 set -u
+
+if [ "${WATCH_SETTLE:-0}" = 1 ]; then
+  if [ -n "${WATCH_VALUE:-}" ]; then printf '%s' "$WATCH_VALUE" >"$WATCH_NOTE"; else rm -f "$WATCH_NOTE"; fi
+  exit 0
+fi
 
 RG="${WATCH_RG:?}"
 # Named on every call: az's own default subscription can change while the apply runs.
@@ -118,6 +125,7 @@ az_reason() {
 }
 
 if [ -z "$TERRAFORM" ] && [ "${WATCH_FOREGROUND:-0}" != 1 ] && { : >/dev/tty; } 2>/dev/null; then
+  [ -n "${WATCH_NOTE:-}" ] && printf '%s' "$(date +%s)-$$" 2>/dev/null >"$WATCH_NOTE"
   # A background job of a script ignores Ctrl-C. All three streams are redirected, because Terraform
   # waits until nothing holds the ones it gave this script.
   WATCH_TERRAFORM_PID=$PPID bash "$0" >/dev/tty 2>&1 </dev/null &

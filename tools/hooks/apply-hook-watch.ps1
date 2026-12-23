@@ -23,6 +23,14 @@ function Get-EnvOr([string]$name, $default) {
   return $v
 }
 
+$NOTE = Get-EnvOr 'WATCH_NOTE' ''
+if ((Get-EnvOr 'WATCH_SETTLE' '0') -eq '1') {
+  $value = Get-EnvOr 'WATCH_VALUE' ''
+  if ($value) { [IO.File]::WriteAllText([IO.Path]::GetFullPath((Join-Path (Get-Location).Path $NOTE)), $value) }
+  elseif (Test-Path -LiteralPath $NOTE) { Remove-Item -LiteralPath $NOTE -Force }
+  exit 0
+}
+
 $RG = Get-EnvOr 'WATCH_RG' ''
 $TAGS = Get-EnvOr 'WATCH_TAGS' ''
 # Named on every call: az's own default subscription can change while the apply runs.
@@ -185,6 +193,11 @@ function Read-Status {
     Write-Line 'the provisioner failed; standing down (the next apply runs this watch again)'
     exit 1
   }
+}
+
+# This edition has no terminal to test for, so an automated run is known by its usual variables.
+if ($NOTE -and -not (Get-EnvOr 'CI' '') -and -not (Get-EnvOr 'TF_BUILD' '') -and -not (Get-EnvOr 'TF_IN_AUTOMATION' '')) {
+  try { [IO.File]::WriteAllText([IO.Path]::GetFullPath((Join-Path (Get-Location).Path $NOTE)), "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())-$PID") } catch { }
 }
 
 $bootLogs = if ($TAGS) { ", and its boot logs for hook lines: $TAGS" } else { '' }
