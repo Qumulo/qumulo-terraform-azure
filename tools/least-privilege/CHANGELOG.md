@@ -183,8 +183,8 @@ Upgrade: re-apply this module before the wrapper apply that sets
   straight away. Going back to the module's own roles (removing
   `role_definitions`) creates new roles in the same apply, so it always has
   this gap: do it when no deployment needs Terraform for the next 30 minutes.
-- The module, and the submodule, now need Terraform 1.11 or later, the same
-  as the wrapper.
+- The module, and the submodule, now need Terraform 1.12 or later, the same
+  as the wrapper. On 1.11 the plan failed when optional inputs were left empty.
 
 ## v1.4.5
 
