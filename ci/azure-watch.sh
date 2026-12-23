@@ -19,7 +19,9 @@
 #      newest hand start without a version has a result with it: azure-topology.yml with that version;
 #   3. in the evening, US Pacific time: azure-topology.yml with the newest release, unless one with it began on
 #      main this evening, or the head commit has passed or failed with it, or a run with it began on the
-#      commit today. A commit that was not tested, status error, is tried again the next evening.
+#      commit today. A commit that was not tested, status error, is tried again the next evening. Nor does it
+#      start when an earlier commit has passed or failed with that release and only documentation changed since.
+#      When that is not certain, it starts.
 # A run counts as a start whatever its end, so a cancelled one is not started again; the issue names it.
 # The run titles and the commit statuses are the only memory. A list that cannot be read starts nothing.
 #
@@ -349,6 +351,71 @@ evening() {
   TZ=$ZONE date -d "$day $DAILY_FROM_HOUR:00" +%s
 }
 
+# tested_before <head> <version>: BEFORE, the commit of the newest topology run on main that has passed or failed with
+# that version on another commit, and STATUS, its result. Looks at ten commits. Return 1 for none, or when the
+# statuses of one could not be read.
+BEFORE=''
+tested_before() {
+  local commits
+  commits=$(jq -r --arg head "$1" --arg version "$2" '
+    [.[] | select(.branch == "main" and .sha != $head and (.title | IN("azure-topology newest", "azure-topology " + $version)))
+         | .sha | strings | select(test("^[0-9a-f]{40}$"))]
+    | reduce .[] as $sha ([]; if any(.[]; . == $sha) then . else . + [$sha] end) | .[:10][]' "$WORK/azure-topology.yml") || return 1
+  # Not a pipe: BEFORE and STATUS must outlive the loop.
+  while read -r BEFORE; do
+    [[ -n "$BEFORE" ]] || return 1
+    if ! read_status "$BEFORE" "$2"; then
+      problem "the statuses of $BEFORE could not be read (HTTP $CODE_HTTP); it does not count as tested"
+      return 1
+    fi
+    if [[ "$STATUS" == success || "$STATUS" == failure ]]; then return 0; fi
+  done <<<"$commits"
+  return 1
+}
+
+# is_documentation <path>: the rule of azure.yml's step "docs", with its list of exceptions. That step must not read a
+# file of the tested commit, so the rule is there and here: change both together.
+exclude=()
+is_documentation() {
+  local path=$1 item
+  # Hook files are sent to the nodes: never documentation.
+  [[ "$path" != hooks/* ]] || return 1
+  for item in "${exclude[@]}"; do
+    [[ "$path" != "$item" ]] || return 1
+  done
+  case $path in
+    *.md | docs/* | images/* | LICENSE | .gitignore | .config/.terraform-docs.yml) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# only_documentation_since <from> <to>: return 0 when <to> is ahead of <from> and every path changed between them is
+# documentation, the old name of a renamed file too. Return 1 otherwise, and whenever it is not certain.
+only_documentation_since() {
+  local state base count path
+  local -a paths
+  # The page is one of commits. The files are all on the first one, but GitHub lists no more than 300.
+  call "$STATUS_READ_TRIES" GET "/compare/$1...$2?per_page=1&page=1"
+  # A line break in a name becomes a "?", which changes nothing for the patterns.
+  if [[ "$CODE_HTTP" != 200 ]] || ! jq -e -r '
+    def text: if type == "string" then gsub("\n"; "?") else error("no text") end;
+    "\(.files | if type == "array" then length else error("no list") end) \(.status | text) \(.merge_base_commit.sha | text)",
+    (.files[] | (.filename | text), (if .status == "renamed" or .previous_filename != null then .previous_filename | text else empty end))' \
+    "$WORK/answer" >"$WORK/changed" 2>/dev/null; then
+    problem "the changes since $1 could not be read (HTTP $CODE_HTTP); they count as more than documentation"
+    return 1
+  fi
+  mapfile -t paths <"$WORK/changed"
+  read -r count state base <<<"${paths[0]}"
+  if [[ "$state" != ahead || "$base" != "$1" ]] || ((count == 0 || count >= 300)); then
+    say "the changes since $1 are not certain ($state, $count files): they count as more than documentation"
+    return 1
+  fi
+  for path in "${paths[@]:1}"; do
+    is_documentation "$path" || return 1
+  done
+}
+
 # start_one <CUT of azure.yml's list> <CUT of azure-topology.yml's>: the pass's one start, by the rules at the top.
 start_one() {
   local basic_cut=$1 topology_cut=$2 head release tested tried other rc=0 since
@@ -410,6 +477,8 @@ start_one() {
     --argjson day "$((since - (DAILY_FROM_HOUR - DAILY_UNTIL_HOUR) * 3600))"; then
     # The day of a commit begins where the window of the evening before ended.
     say "nothing to start: topology with provider $AVAILABLE began this evening, or on this commit today"
+  elif tested_before "$head" "$AVAILABLE" && only_documentation_since "$BEFORE" "$head"; then
+    say "nothing to start: only documentation changed since $BEFORE, which has a topology result with provider $AVAILABLE: $STATUS"
   else
     start azure-topology.yml "$AVAILABLE"
   fi
