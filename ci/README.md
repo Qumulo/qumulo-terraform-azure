@@ -147,7 +147,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
   | `apply-watch` | `ok`, `FAILED (no VM or provisioner line)` |
   | `boot-logs` | `ok (<n> node VMs)`, `FAILED (see boot-logs.stderr)` |
-  | `provisioner-log` | `ok`, `FAILED (see provisioner-log.stderr)` |
+  | `provisioner-log` | `ok`, `ok (after <n> s, try <n>)`, `FAILED (see provisioner-log.stderr)`, after 10 minutes of tries |
   | `replan` | `ok (no changes)`, `FAILED (changes after a fresh apply)`, `FAILED`, `FAILED after <step>` |
   | `tag-edit` | `ok`, `FAILED` |
   | `<step>` | `ok`, `FAILED`, and for `ns-vm-type=S` also `skipped (NeuralSearch is off)` |
