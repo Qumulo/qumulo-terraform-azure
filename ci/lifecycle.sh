@@ -356,20 +356,32 @@ vars+=(-var-file="$work/step.tfvars")
 
 # --- Destroy and leak check, whatever happened before ---------------------------------------------
 leak=0
+list_until=0  # set after the destroy: how long the listings may wait for Azure's list to catch up
+record_left() { # check_group's $left, with its group $g, to the log directory
+  [ -z "$left" ] || printf '%s\n' "$left" | awk -v g="$g" '{ print g "\t" $0 }' >>"$log_dir/leftovers.tsv"
+}
 check_group() { # $1 resource group: anything tagged with this run attempt, or named for it.
   # $2 its label on stdout; the group's name stays in the log directory.
-  local g=$1 label=$2 left
-  if ! left=$(timeout 300 az resource list -g "$g" \
-        --query "[?tags.ci_run=='$run_tag' || name=='$name' || starts_with(name, '$name-')].[type, name]" \
-        -o tsv 2>>"$log_dir/leftovers.stderr"); then
-    # The provider deletes the search group when it created it, and a group that is gone holds nothing.
-    if [ "$label" = search ] && [ "$(az group exists -n "$g" 2>>"$log_dir/leftovers.stderr")" = false ]; then
-      step leftovers "none in the $label group"; return
+  local g=$1 label=$2 all left=""
+  # Azure's list lags behind deletes, so what it shows is listed again until it is gone or the time
+  # is up. What the last listing shows is left behind.
+  while :; do
+    if ! all=$(timeout 300 az resource list -g "$g" \
+          --query "[?tags.ci_run=='$run_tag' || name=='$name' || starts_with(name, '$name-')].[type, name]" \
+          -o tsv 2>>"$log_dir/leftovers.stderr"); then
+      # The provider deletes the search group when it created it, and a group that is gone holds nothing.
+      if [ "$label" = search ] && [ "$(az group exists -n "$g" 2>>"$log_dir/leftovers.stderr")" = false ]; then
+        step leftovers "none in the $label group"; return
+      fi
+      record_left  # what the listing before showed, if anything
+      step leftovers "UNKNOWN in the $label group (listing failed)"; leak=1; return
     fi
-    step leftovers "UNKNOWN in the $label group (listing failed)"; leak=1; return
-  fi
+    left=$all
+    [ -n "$left" ] && [ "$(date +%s)" -lt "$list_until" ] || break
+    sleep 30
+  done
   if [ -n "$left" ]; then
-    printf '%s\n' "$left" | awk -v g="$g" '{ print g "\t" $0 }' >>"$log_dir/leftovers.tsv"
+    record_left
     step leftovers "FOUND $(printf '%s\n' "$left" | wc -l) in the $label group (see leftovers.tsv)"; leak=1
   else
     step leftovers "none in the $label group"
@@ -397,6 +409,7 @@ finish() {
     # the listing never runs on an expired token, and check both groups.
     [ -n "$refresher" ] && kill "$refresher" 2>/dev/null; refresher=""
     az_login >>"$log_dir/az-login.log" 2>&1 || true
+    list_until=$(( $(date +%s) + 180 ))   # one limit for all the groups: the lag starts at the destroy
     check_group "$rg" deployment
     [ -n "$storage_rg" ] && check_group "$storage_rg" storage
     [ -n "$search_rg" ] && check_group "$search_rg" search
