@@ -9,8 +9,6 @@ mock_provider "azurerm" {
 
 mock_provider "azapi" {}
 mock_provider "random" {}
-mock_provider "external" {}
-
 mock_provider "qumulo" {}
 
 override_resource {
