@@ -252,6 +252,7 @@ jobs:
               fork) printf 'not tested: fork pull requests are not tested; push the branch to this repository' ;;
               lint-failed) printf 'failure: trigger lint (%s)' "$value" ;;
               superseded) printf 'cancelled: superseded by a newer push' ;;
+              draft) printf 'cancelled: a draft is not tested; mark the pull request ready, or start this workflow on its branch' ;;
               waiting-for-approval) printf 'waiting for role approval of ci-%s; re-run once approved' "$value" ;;
               *) return 1 ;;
             esac
@@ -272,7 +273,7 @@ jobs:
             fi
             case $code in
               pass | docs-only) kind=notice ;;
-              superseded | waiting-for-approval) kind=warning ;;
+              superseded | draft | waiting-for-approval) kind=warning ;;
               *) kind=error ;;
             esac
             log "result $code: $text"
@@ -1614,6 +1615,9 @@ jobs:
           # until one verdict is final or time runs out.
           wait_step() {
             local t target hash='' number
+            # A draft starts no cluster test. The check ends cancelled: a skipped or
+            # green one would satisfy a required check once the draft is marked ready.
+            if [[ "${DRAFT-}" == true ]]; then conclude draft; fi
             if [[ -z "$SIGNING_KEY" || ! "$CLIENT_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
               # No key or no client id: a missing secret, or a context that gets none.
               conclude dispatch-failed
@@ -1954,6 +1958,7 @@ jobs:
           COMMIT: ${{ steps.start.outputs.commit }}
           BRANCH: ${{ steps.start.outputs.branch }}
           EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
           PROVIDER_VERSION: ${{ steps.start.outputs.provider_version }}
         run: |
           # shellcheck source=/dev/null
