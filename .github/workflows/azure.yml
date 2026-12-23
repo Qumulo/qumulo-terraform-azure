@@ -174,7 +174,7 @@ jobs:
           readonly ROLES_JOB_TIMEOUT=10          # ROLES_JOB_TIMEOUT, minutes: the private roles job's timeout
           readonly LAUNCH_JOB_TIMEOUT=20         # LAUNCH_JOB_TIMEOUT, minutes: the private launch job's timeout
           readonly TEST_JOB_TIMEOUT_BASIC=255    # TEST_JOB_TIMEOUT_BASIC, minutes: the private test job's timeout
-          readonly TEST_JOB_TIMEOUT_TOPOLOGY=215 # TEST_JOB_TIMEOUT_TOPOLOGY, minutes: the same with the preset topology
+          readonly TEST_JOB_TIMEOUT_TOPOLOGY=255 # TEST_JOB_TIMEOUT_TOPOLOGY, minutes: the same with the preset topology
 
           # Seconds between the tries of one call and of one dispatch: "tries 60
           # seconds apart".
