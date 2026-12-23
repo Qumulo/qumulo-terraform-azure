@@ -84,6 +84,12 @@ output "outputs_cloud_native_qumulo" {
 
 ---
 
+## Following a deployment
+
+While `terraform apply` creates or changes the cluster, the wrapper prints the VMs as they appear, the provisioner's status, and the lines of any hook you wired. It needs the az CLI, logged in. Set `hooks_apply_watch = false` to turn it off.
+
+In CI, also set `TF_LOG_PROVIDER=INFO` on the runner for the provider's own progress lines. If a CI apply failed and the retry does not print the wrapper's lines, add `-replace='terraform_data.hook_watch[0]'`. It reruns only the watch and does not touch the cluster.
+
 ## SSH access to cluster nodes
 
 Every node VM has a `qumulo` login, and the provider installs the SSH public key you supply on it. The key is installed only on nodes the provider creates, so set it before the first apply, or before a node replacement, for the key to land on those nodes.
@@ -373,8 +379,8 @@ Password login is disabled. There are two ways in.
 | <a name="input_disable_keyvault_public_network_access"></a> [disable\_keyvault\_public\_network\_access](#input\_disable\_keyvault\_public\_network\_access) | LEGACY: Disable public network access to the Key Vault the provider creates. Requires `private_link_keyvault_dns_zone_id`. Superseded by the `create_*_private_endpoint` variables + `disable_public_network_access_post_deploy`. | `bool` | `null` | no |
 | <a name="input_disable_public_network_access_post_deploy"></a> [disable\_public\_network\_access\_post\_deploy](#input\_disable\_public\_network\_access\_post\_deploy) | OPTIONAL: Disable public access, as the last step of the apply, on each service whose `create_*_private_endpoint` flag is set. Azure DNS path only (each enabled service needs its zone ID); external-DNS callers lock down from their own tooling via the `private_endpoints` output. | `bool` | `false` | no |
 | <a name="input_floating_ip_count"></a> [floating\_ip\_count](#input\_floating\_ip\_count) | OPTIONAL: Number of floating IPs to assign to the cluster. Must be 0 (disabled) or between 3 and 100. Requires networking\_mode "host\_managed". Once a count has been applied, omitting this attribute keeps the previous value -- set it to 0 explicitly to remove floating IPs. | `number` | `3` | no |
-| <a name="input_hooks_apply_watch"></a> [hooks\_apply\_watch](#input\_hooks\_apply\_watch) | OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' "[<hook\_name>] ..." lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out. | `bool` | `true` | no |
-| <a name="input_hooks_watch_shell"></a> [hooks\_watch\_shell](#input\_hooks\_watch\_shell) | OPTIONAL: Which shell runs the apply-side hook watch (see hooks\_apply\_watch): `"bash"` on Linux and macOS, `"powershell"` (Windows PowerShell 5.1) or `"pwsh"` (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise. | `string` | `null` | no |
+| <a name="input_hooks_apply_watch"></a> [hooks\_apply\_watch](#input\_hooks\_apply\_watch) | OPTIONAL: Print progress during `terraform apply`: the VMs as they appear, the provisioner's status, and, while a hook is wired, the hooks' "[<hook\_name>] ..." lines from the VMs' boot-diagnostics serial logs. Needs the az CLI, logged in; the hook lines also need curl for the bash edition and the right to read boot diagnostics, which tools/least-privilege grants. See hooks-watch.tf. Set false to opt out. | `bool` | `true` | no |
+| <a name="input_hooks_watch_shell"></a> [hooks\_watch\_shell](#input\_hooks\_watch\_shell) | OPTIONAL: Which shell runs the apply-side progress watch (see hooks\_apply\_watch): `"bash"` on Linux and macOS, `"powershell"` (Windows PowerShell 5.1) or `"pwsh"` (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise. | `string` | `null` | no |
 | <a name="input_key_vault_id"></a> [key\_vault\_id](#input\_key\_vault\_id) | OPTIONAL: Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one. | `string` | `null` | no |
 | <a name="input_keyvault_private_dns_zone_id"></a> [keyvault\_private\_dns\_zone\_id](#input\_keyvault\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.vaultcore.azure.net` (public) / `privatelink.vaultcore.usgovcloudapi.net` (US Gov) private DNS zone; the wrapper creates the Key Vault endpoint's A record. Requires `create_keyvault_private_endpoint`; same subscription as the blob zone. Leave null on the external-DNS path. | `string` | `null` | no |
 | <a name="input_location"></a> [location](#input\_location) | Azure region for deployment | `string` | n/a | yes |

@@ -124,7 +124,7 @@ soft_capacity_limit_tb          = 100
 #                           pre_run_files/post_run_files (lists) chain several hooks in order; see hooks/readme.md.
 #                           The included hooks/wait-for-rhel-entitlement.sh (as pre_run_file) blocks RHEL BYOS node boot until subscription content is available; see hooks/readme.md.
 # provisioner_hooks_files - OPTIONAL: Advanced use only.  Hooks run pre-deploy or post-cluster-formation on the provisioner.  override_file completely replaces the boot script. Executed on every boot cycle.  See the docs.
-# hooks_apply_watch       - OPTIONAL: While hooks are wired, print their "[<hook_name>] ..." serial-console lines into the apply output (needs the az CLI). Default = true.
+# hooks_apply_watch       - OPTIONAL: Print progress during terraform apply: VMs, provisioner status, and wired hooks' "[<hook_name>] ..." lines (needs the az CLI). Default = true.
 # hooks_watch_shell       - OPTIONAL: Shell for that watch: "bash" (Linux, macOS), "powershell" or "pwsh" (Windows). Null = powershell on Windows, bash elsewhere.
 node_hooks_files = {
   pre_run_file  = null

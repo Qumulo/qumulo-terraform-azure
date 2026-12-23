@@ -3,7 +3,7 @@
 #
 # Each case runs the whole script with fakes of az, git, terraform, setsid, sleep and date on PATH, and the
 # one step. The fake `az vm|network nic|disk list -o json` answers from <group>.<vm|nic|disk> in the case
-# directory; the listing of node VM ids answers from ids, or from ids.after once it has been read.
+# directory; the listing of node VM ids answers from ids, or from ids.after once node_tags is applied.
 #
 # Usage: ci/tests/test-node-tags.sh
 # Needs only bash, coreutils, grep, sed, awk, pkill, curl and jq. Exit 0 when every check passes, 1 otherwise.
@@ -20,12 +20,14 @@ cat >"$fakebin/az" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   "vm list "*"vmId]"*)
-    f=ids; [ -f "$CASE/ids.read" ] && [ -f "$CASE/ids.after" ] && f=ids.after
-    : >"$CASE/ids.read"; cat "$CASE/$f" ;;
+    f=ids; [ -f "$CASE/vars" ] && grep -q '^node_tags' "$CASE/vars" && [ -f "$CASE/ids.after" ] && f=ids.after
+    cat "$CASE/$f" ;;
   "vm list "*) cat "$CASE/$4.vm" ;;
   "network nic list "*) cat "$CASE/$5.nic" ;;
   "disk list "*) cat "$CASE/$4.disk" ;;
   "group exists "*) echo true ;;
+  "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
+  "monitor log-analytics workspace list "*) echo 11111111-2222-3333-4444-555555555555 ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 EOF
@@ -38,7 +40,7 @@ esac
 exit 0
 EOF
 # shellcheck disable=SC2016  # the fakes expand these, not this script
-printf '#!/bin/sh\necho "$1" >>"$CASE/terraform"\n[ "$1" != apply ] || cat "$TMPDIR"/*/ci.tfvars "$TMPDIR"/*/step.tfvars >"$CASE/vars" 2>/dev/null || true\n' >"$fakebin/terraform"
+printf '#!/bin/sh\necho "$1" >>"$CASE/terraform"\n[ "$1" != apply ] || cat "$TMPDIR"/*/ci.tfvars "$TMPDIR"/*/step.tfvars >"$CASE/vars" 2>/dev/null || true\necho "terraform_data.hook_watch[0] (local-exec): node VMs: 1 created"\n' >"$fakebin/terraform"
 # shellcheck disable=SC2016  # the fakes expand these, not this script
 # Some installs of setsid reset PATH, which would run the real terraform.
 printf '#!/bin/sh\nshift\nexec "$@"\n' >"$fakebin/setsid"
