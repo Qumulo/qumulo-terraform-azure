@@ -323,6 +323,10 @@ unfinished:
    topology run with that release began on `main` that evening, when one began on this commit that day, or
    when this commit already has a result with it. So a commit that failed is not tested again by itself: start
    it by hand, for example after an outage. One that ended without a test is tried again the next evening.
+   A `failure` counts as a result even when the other part was not tested, which its text then says: "Re-run
+   failed jobs" runs both again. A topology run that ended during the day because a role change waited for
+   approval counts as begun on this commit that day: re-run it once the change is approved, or it is tried
+   again a day later.
 
 After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
 workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.
