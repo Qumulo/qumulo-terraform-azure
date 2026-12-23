@@ -127,7 +127,7 @@ jobs:
           readonly FORCE_CANCEL_DELAY=2          # FORCE_CANCEL_DELAY, minutes: after a cancel, and the self-cancel's wait
           readonly SETTLE_SLACK=60               # SETTLE_SLACK, seconds: added to a role set's settle time
           readonly VERDICT_ARTIFACT_MAX=64000    # VERDICT_ARTIFACT_MAX, bytes: a larger artifact is refused
-          readonly DUPLICATE_LOOKUP_WINDOW=5     # DUPLICATE_LOOKUP_WINDOW, minutes: after a dispatch of more than one try
+          readonly DUPLICATE_LOOKUP_WINDOW=5     # DUPLICATE_LOOKUP_WINDOW, minutes: after a dispatch, for a second run or a run not shown yet
           readonly APPROVAL_WAIT_MAX=35          # APPROVAL_WAIT_MAX, days: how far back approval runs are listed
           readonly ROLES_JOB_TIMEOUT=10          # ROLES_JOB_TIMEOUT, minutes: the private roles job's timeout
           readonly LAUNCH_JOB_TIMEOUT=20         # LAUNCH_JOB_TIMEOUT, minutes: the private launch job's timeout
@@ -1387,7 +1387,7 @@ jobs:
           # OUTCOME: a final code (with OUTCOME_VALUE), or approval-queued,
           # set-settling, or no-ticket with the verdict's fields in V_*.
           follow() {
-            local seq=$1 t rc returned logged=0
+            local seq=$1 t rc returned logged=0 read_once=0
             OWN_CANCEL=0
             WATCHDOG_STAGE=0
             LAUNCH_ABSENT_ONCE=0
@@ -1412,7 +1412,10 @@ jobs:
               fi
               rc=0
               read_run "$PRIVATE_RUN" || rc=$?
-              if ((rc == 1)); then
+              # GitHub can answer 404 for a run it has only just made. Until the
+              # run has been read once, a 404 in the first minutes is no answer.
+              if ((rc == 0)); then read_once=1; fi
+              if ((rc == 1 && (read_once || t > returned + DUPLICATE_LOOKUP_WINDOW * 60))); then
                 # The run was deleted: as cancelled by someone else.
                 final private-cancelled
                 return 0
