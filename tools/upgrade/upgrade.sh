@@ -165,14 +165,14 @@ trap 'rm -rf "$tmp"' EXIT
 var_rules="$tmp/rules.json"
 jq '
   [.wrapper[] as $r | ("root", "tools/least-privilege") as $m | {m: $m} + ($r[$m] // {})] as $entries
-  | reduce ($entries[].renamed // {} | to_entries[]) as $n ({};
-      map_values(if . == $n.key then $n.value else . end) + {($n.key): $n.value}) as $renamed
+  | (reduce ($entries[].renamed // {} | to_entries[]) as $n ({}; # jq 1.7 and older need these parentheses
+      map_values(if . == $n.key then $n.value else . end) + {($n.key): $n.value})) as $renamed
   | ([$entries[].removed // {}] | add) as $removed
   | {
       renamed: ($renamed | with_entries(select($removed[.value] == null))),
       removed: ($removed + ($renamed | with_entries(select($removed[.value] != null) | .value = $removed[.value]))),
       defaults: (reduce $entries[] as $e ({}; .[$e.m] += [$e.changed // {} | to_entries[] | select(.value | has("default")) | .key]))
-    }' "$changes" >"$var_rules" || die "could not read $changes"
+    }' "$changes" >"$var_rules" || die "$(jq --version) could not process $changes; its message is above"
 # old_names: the variables a later release renamed or removed.
 old_names() { jq -r '.renamed + .removed | keys[]' "$var_rules"; }
 
