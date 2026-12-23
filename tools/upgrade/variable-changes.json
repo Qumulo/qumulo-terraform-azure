@@ -355,6 +355,7 @@
         "added": {
           "air_gapped": { "type": "bool", "default": "null" },
           "hooks_watch_shell": { "type": "string", "default": "null" },
+          "node_tags": { "type": "map(list(string))", "default": "null" },
           "ns_allow_cidrs": { "type": "list(string)", "default": "null" },
           "ns_provision": { "type": "bool", "default": "false" },
           "ns_resource_group_name": { "type": "string", "default": "null" },
