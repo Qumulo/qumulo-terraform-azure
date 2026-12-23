@@ -43,6 +43,12 @@ locals {
           "Microsoft.Compute/proximityPlacementGroups/delete",
           #Destroy, rollback, and tag updates look up the cluster's disk encryption set.
           "Microsoft.Compute/diskEncryptionSets/read",
+          #The wrapper's apply-side hook watch (tools/hooks/apply-hook-watch.sh/.ps1) reads each
+          #deployment VM's boot-diagnostics serial log as the deployer; without it every read is
+          #refused and the watch streams no hook lines. It also lists the group's resources each poll
+          #to tell a growing create from a rollback.
+          "Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action",
+          "Microsoft.Resources/subscriptions/resourceGroups/resources/read",
 
           "Microsoft.Network/networkInterfaces/read",
           "Microsoft.Network/networkInterfaces/write",
@@ -104,6 +110,10 @@ locals {
           "Microsoft.OperationalInsights/workspaces/tables/read",
           "Microsoft.OperationalInsights/workspaces/tables/write",
           "Microsoft.OperationalInsights/workspaces/sharedKeys/action",
+          #tools/get-provisioner-log.sh/.ps1 query the provisioner log (QumuloProvisioner_CL) in the
+          #deployment's workspace; without these the query is refused (Forbidden). Read-only.
+          "Microsoft.OperationalInsights/workspaces/query/read",
+          "Microsoft.OperationalInsights/workspaces/query/*/read",
           "Microsoft.Insights/DataCollectionEndpoints/Read",
           "Microsoft.Insights/DataCollectionEndpoints/Write",
           "Microsoft.Insights/DataCollectionEndpoints/Delete",
@@ -253,6 +263,18 @@ locals {
         "Microsoft.Network/networkInterfaces/write",
         "Microsoft.Network/applicationSecurityGroups/joinIpConfiguration/action",
         "Microsoft.Network/networkSecurityGroups/join/action",
+      ]
+      data_actions = []
+    }
+
+    operator = {
+      name        = "Qumulo CNQ Operator"
+      description = "Read CNQ deployment VMs' boot-diagnostics serial logs, which the built-in Reader role does not include."
+
+      actions = [
+        #tools/hooks/watch-hooks.sh/.ps1 read each deployment VM's boot-diagnostics serial log;
+        #without it every read is refused and the watch shows no hook lines.
+        "Microsoft.Compute/virtualMachines/retrieveBootDiagnosticsData/action",
       ]
       data_actions = []
     }

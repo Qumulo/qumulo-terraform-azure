@@ -486,6 +486,58 @@ count_floats() {
         if length == 0 then error("no node NICs visible") else [.[].ipConfigurations[] | select(.primary != true)] | length end' \
       2>>"$log_dir/floats.stderr"
 }
+# The rights that only the wrapper's own tools use, checked as the deployer. The apply's watch never
+# fails an apply that worked and hides refused calls, so a missing right shows only here.
+check_tools() {
+  local vms vm ws n=0 try f found=0
+  az_fresh
+  if grep -q -E '\(local-exec\):.*(node VMs: [0-9]+ created|provisioner VM created|provisioner: )' "$log_dir/apply.stdout"; then
+    step apply-watch ok
+  else
+    step apply-watch "FAILED (no VM or provisioner line)"; result=1
+  fi
+
+  # The watch reads boot logs only when a hook is wired, and this run wires none.
+  : >"$work/boot-logs.stderr"
+  vms=$(node_vm_ids | cut -f1)
+  for vm in $vms; do
+    for try in 1 2 3; do
+      [ "$try" = 1 ] || sleep 20
+      [ -n "$(timeout 120 az vm boot-diagnostics get-boot-log-uris -g "$rg" -n "$vm" \
+        --query serialConsoleLogBlobUri -o tsv 2>>"$work/boot-logs.stderr")" ] && { n=$((n + 1)); break; }
+    done
+  done
+  if [ -n "$vms" ] && [ "$n" = "$(printf '%s\n' "$vms" | wc -l)" ]; then
+    step boot-logs "ok ($n node VMs)"
+  else
+    step boot-logs "FAILED (see boot-logs.stderr)"; result=1
+  fi
+
+  # The lookup and the query of tools/get-provisioner-log.sh, without the az extension it installs.
+  # Rows can take minutes to arrive, so no rows passes. The create makes the table, so a missing one fails.
+  : >"$work/provisioner-log.stderr"
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 20
+    ws=$(timeout 120 az monitor log-analytics workspace list -g "$rg" \
+      --query "[?ends_with(name, '-logs')] | [0].customerId" -o tsv 2>>"$work/provisioner-log.stderr") && [ -n "$ws" ] \
+      || { echo "no workspace listed" >>"$work/provisioner-log.stderr"; continue; }
+    timeout 120 az rest --method post --resource https://api.loganalytics.io \
+      --url "https://api.loganalytics.io/v1/workspaces/$ws/query" \
+      --body '{"query": "QumuloProvisioner_CL | sort by TimeGenerated asc | project RawData"}' \
+      >/dev/null 2>>"$work/provisioner-log.stderr" && { found=1; break; }
+  done
+  if [ "$found" = 1 ]; then
+    step provisioner-log ok
+  else
+    step provisioner-log "FAILED (see provisioner-log.stderr)"; result=1
+  fi
+
+  # A boot log's address carries a SAS token in its query string, which an az error could repeat.
+  for f in boot-logs.stderr provisioner-log.stderr; do
+    sed -E 's/\?[^[:space:]]*/?(withheld)/g; s/sig=[^[:space:]]*/sig=(withheld)/g' "$work/$f" >"$log_dir/$f"
+    (cd "$log_dir" && sha256sum "$f") >>"$log_dir/MANIFEST.sha256"
+  done
+}
 floats_failed=0
 check_floats() { # $1 step label
   local got tries=0
@@ -630,6 +682,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+check_tools
 
 tf_plan replan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
 case "$rc" in

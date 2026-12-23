@@ -172,11 +172,12 @@ locals {
   create_role_definitions = var.role_definitions == null
   role_permissions        = module.permissions.roles
 
-  #The roles this deployment assigns. Storage and capacity reservation only when used.
+  #The roles this deployment assigns. Storage, capacity reservation and operator only when used.
   required_role_keys = concat(
     ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
     var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
     var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+    length(local.operator_ids) == 0 ? [] : ["operator"],
   )
 
   #Supplied definitions may be given as a GUID or any role-definition resource ID; assignments use
@@ -193,6 +194,7 @@ locals {
     cluster_node                  = azurerm_role_definition.cluster_node[0].role_definition_resource_id
     deployer_storage              = try(azurerm_role_definition.deployer_storage[0].role_definition_resource_id, null)
     deployer_capacity_reservation = try(azurerm_role_definition.deployer_capacity_reservation[0].role_definition_resource_id, null)
+    operator                      = try(azurerm_role_definition.operator[0].role_definition_resource_id, null)
     } : {
     for k in keys(module.permissions.roles) : k => (
       contains(keys(local.supplied_role_guids), k)
@@ -361,6 +363,25 @@ resource "azurerm_role_definition" "cluster_node" {
   permissions {
     actions      = local.role_permissions.cluster_node.actions
     data_actions = local.role_permissions.cluster_node.data_actions
+  }
+}
+
+#=======================================================================================
+# Custom role: operator, resource-group scope
+#=======================================================================================
+
+resource "azurerm_role_definition" "operator" {
+  count = local.create_role_definitions && length(local.operator_ids) > 0 ? 1 : 0
+
+  name        = "${local.role_permissions.operator.name} (${local.suffix})"
+  scope       = local.resource_group_id
+  description = local.role_permissions.operator.description
+
+  assignable_scopes = [local.resource_group_id]
+
+  permissions {
+    actions      = local.role_permissions.operator.actions
+    data_actions = local.role_permissions.operator.data_actions
   }
 }
 
@@ -702,6 +723,20 @@ resource "azurerm_role_assignment" "operator_log_reader" {
   scope                = local.resource_group_id
   role_definition_name = "Log Analytics Reader"
   principal_id         = each.value
+}
+
+#Reader does not include the boot-diagnostics read that tools/hooks/watch-hooks.sh/.ps1 make.
+resource "azurerm_role_assignment" "operator_boot_diagnostics" {
+  for_each = local.operator_ids
+
+  scope              = local.resource_group_id
+  role_definition_id = local.role_definition_ids.operator
+  principal_id       = each.value
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 #=======================================================================================
