@@ -145,6 +145,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `plan` | `ok`, `FAILED`, `FAILED (state locked)` |
   | `apply` | `ok`, `FAILED` |
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
+  | `network-access` | only with `--auth msi`: `ok (reachable from outside allow_cidrs, as documented)`, `FAILED (no connection)`, `FAILED (the runner is inside allow_cidrs)`, `FAILED (could not be read)` |
   | `apply-watch` | `ok`, `FAILED (no VM or provisioner line)` |
   | `boot-logs` | `ok (<n> node VMs)`, `FAILED (see boot-logs.stderr)` |
   | `provisioner-log` | `ok`, `ok (after <n> s, try <n>)`, `FAILED (see provisioner-log.stderr)`, after 10 minutes of tries |
@@ -227,6 +228,15 @@ Tests for the second try of a plan when Nexus did not answer, with fakes of ever
 
 ```
 ci/tests/test-nexus-retry.sh
+```
+
+## `tests/test-network-access.sh`
+
+Offline tests of the check that runs after the create: the runner, which is on the cluster's virtual
+network and outside `allow_cidrs`, can connect to a node, as the README says.
+
+```sh
+ci/tests/test-network-access.sh
 ```
 
 ## `tests/test-tool-rights.sh`
