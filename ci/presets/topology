@@ -3,3 +3,4 @@ rotate-ssh-key
 zones=1,2,3
 zones=1
 nodes=1
+vm-type=Standard_L16s_v4
