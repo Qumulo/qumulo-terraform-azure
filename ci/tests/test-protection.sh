@@ -28,7 +28,7 @@ cat >"$fakebin/az" <<'EOF'
 #!/usr/bin/env bash
 lock=/providers/Microsoft.Authorization/locks/qumulo-deletion-protection
 of() { grep -i "/resourceGroups/$1/" "$CASE/$2"; }
-mine() { of "$1" res | grep -E '/lpm3f-1-|/lpm3f1[0-9]+$'; }   # what the queries on name and tag leave
+mine() { of "$1" res | grep -E '/lpm3f-1-|/lpm3f1[a-z0-9]{6}[0-9]+$'; }   # what the queries on name and tag leave
 case "$*" in
   "lock list -g "*) of "$4" locks | sed "s|\$|$lock|" ;;
   "lock delete "*) echo "AuthorizationFailed: the locks of the subscription" >&2; exit 1 ;;
@@ -45,7 +45,7 @@ case "$*" in
   "storage account list "*) mine "$5" | grep /storageAccounts/; exit 0 ;;
   "resource list "*) mine "$4" | sed 's|.*/providers/||; s|/\([^/]*\)$|\t\1|' ;;
   "group exists "*) echo true ;;
-  "network nic list "*) echo '[{"name":"lpm3f-1-node-1-nic","virtualMachine":{"id":"/x/lpm3f-1-node-1"},"ipConfigurations":[{"primary":true,"privateIPAddress":"10.240.0.5"}]}]' ;;
+  "network nic list "*) echo '[{"name":"lpm3f-1-f7d1nr-node-1-nic","virtualMachine":{"id":"/x/lpm3f-1-f7d1nr-node-1"},"ipConfigurations":[{"primary":true,"privateIPAddress":"10.240.0.5"}]}]' ;;
   "network nsg list "*) echo '[{"name":"lpm3f-1-nsg","securityRules":[{"name":"AllowRestAPI","access":"Allow","sourceAddressPrefixes":["10.240.0.0/24"]}]}]' ;;
   "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
   "monitor log-analytics workspace list "*) echo 11111111-2222-3333-4444-555555555555 ;;
@@ -57,7 +57,7 @@ EOF
 cat >"$fakebin/terraform" <<'EOF'
 #!/bin/bash
 sub=/subscriptions/00000000-0000-4000-8000-000000000000/resourceGroups
-own='/lpm3f-1-|/lpm3f1[0-9]+$'
+own='/lpm3f-1-|/lpm3f1[a-z0-9]{6}[0-9]+$'
 ours() { grep -E "$own" "$CASE/$1"; }
 drop() { grep -vE "$own" "$CASE/$1" >"$CASE/$1.new"; mv "$CASE/$1.new" "$CASE/$1"; }
 echo "$*" | sed -E 's/ -(no-color|auto-approve|var-file=[^ ]*|out=[^ ]*|backend-config=[^ ]*|input=[^ ]*)//g; s/ [^ ]*create.tfplan//' >>"$CASE/terraform"
@@ -83,11 +83,11 @@ case "$1" in
     on=$(sed -n 's/^deletion_protection *= *//p' "$CASE/vars.$n" | tail -n 1)
     drop res
     {
-      for i in 1 2 3; do echo "$sub/main/providers/Microsoft.Compute/virtualMachines/lpm3f-1-node-$n$i"; done
-      for i in 1 2 3 4 5; do echo "$sub/main/providers/Microsoft.Storage/storageAccounts/lpm3f1$i"; done
+      for i in 1 2 3; do echo "$sub/main/providers/Microsoft.Compute/virtualMachines/lpm3f-1-f7d1nr-node-$n$i"; done
+      for i in 1 2 3 4 5; do echo "$sub/main/providers/Microsoft.Storage/storageAccounts/lpm3f1f7d1nr$i"; done
       # A create that fails has the cluster and no NeuralSearch VM.
       [ "$n" = 1 ] && [ -e "$CASE/fail-apply" ] && [ "$(cat "$CASE/fail-apply")" = 1 ] \
-        || echo "$sub/main-search/providers/Microsoft.Compute/virtualMachines/lpm3f-1-search"
+        || echo "$sub/main-search/providers/Microsoft.Compute/virtualMachines/lpm3f-1-f7d1nr-search"
     } >>"$CASE/res"
     old=$(ours locks | tail -n 1)
     drop locks
@@ -146,8 +146,8 @@ check() { # $1 what, $2 want, $3 got
 }
 sub=/subscriptions/00000000-0000-4000-8000-000000000000/resourceGroups
 # Another run's VM and storage account, whose names begin like this run's. They must keep their locks.
-others=$(printf '%s\n' "$sub/main/providers/Microsoft.Compute/virtualMachines/lpm3f-12-node-1" \
-  "$sub/main/providers/Microsoft.Storage/storageAccounts/lpm3f1x1")
+others=$(printf '%s\n' "$sub/main/providers/Microsoft.Compute/virtualMachines/lpm3f-12-q7w2ek-node-1" \
+  "$sub/main/providers/Microsoft.Storage/storageAccounts/lpm3f12q7w2ek1")
 new_case() {
   case_name=$1; CASE="$work/$1"; mkdir -p "$CASE/tmp"; echo 1000000 >"$CASE/clock"
   : >"$CASE/sleeps"; : >"$CASE/deleted"; echo false >"$CASE/flag"
@@ -167,7 +167,7 @@ run() { # $@ the steps, default deletion-protection; sets out (the lines about p
 }
 clean() { # what every case must end with, however it went: nothing left, and the other run untouched
   check "this run's resources and locks are gone" "$others"$'\n'"$others" "$(cat "$CASE/res" "$CASE/locks")"
-  check "no other lock was deleted" 0 "$(grep -c -E 'lpm3f-12|lpm3f1x' "$CASE/deleted")"
+  check "no other lock was deleted" 0 "$(grep -c -E 'lpm3f-12|lpm3f12' "$CASE/deleted")"
 }
 commands() { paste -s -d '|' "$CASE/terraform"; }
 locked='protection ok (3 node VMs, 5 storage accounts, 1 NeuralSearch VMs locked after'

@@ -449,7 +449,8 @@ own_locks() { # the ids of the provider's locks on this run's VMs and storage ac
   local g ids rc=0 end='/providers/microsoft\.authorization/locks/qumulo-deletion-protection$'
   for g in "$rg" ${storage_rg:+"$storage_rg"} ${search_rg:+"$search_rg"}; do
     if ids=$(az_short lock list -g "$g" --query "[?name=='qumulo-deletion-protection'].id" -o tsv); then
-      printf '%s\n' "${ids,,}" | grep -E "/virtualmachines/$name-[^/]+$end|/storageaccounts/${name//-/}([0-9]+|diag)$end"
+      # The provider adds six random characters to the name, and the storage accounts have no hyphens.
+      printf '%s\n' "${ids,,}" | grep -E "/virtualmachines/$name-[^/]+$end|/storageaccounts/${name//-/}[a-z0-9]{6}([0-9]+|diag)$end"
     elif [ "$g" != "$search_rg" ] || [ "$(az_short group exists -n "$g")" != false ]; then
       rc=1
     fi
