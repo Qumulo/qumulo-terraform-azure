@@ -1,0 +1,75 @@
+# .github/workflows/azure-topology.yml
+# Runs the preset topology on the commit it is started on, and posts the result as the commit status "azure / topology".
+# Started by hand on any branch, and by azure-watch.yml on main. The test itself is azure.yml, called as it stands.
+name: azure-topology
+run-name: azure-topology ${{ inputs.provider_version || 'newest' }}
+on:
+  workflow_dispatch:
+    inputs:
+      provider_version:
+        type: string
+        required: false
+        default: ""
+        description: "X.Y.Z, or empty for the newest provider release"
+permissions: {}
+concurrency:
+  group: azure-topology
+  cancel-in-progress: false
+jobs:
+  begin: # finds the provider version before anything is started
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # WATCH_JOB_TIMEOUT
+    permissions:
+      contents: read
+      statuses: write
+    outputs:
+      version: ${{ steps.newest.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: newest
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          IN_PROVIDER_VERSION: ${{ inputs.provider_version }}
+        run: ci/azure-watch.sh newest
+      - id: pending
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.newest.outputs.version }}
+        run: ci/azure-watch.sh status pending
+  topology:
+    needs: begin
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/azure.yml # zizmor: ignore[self-repository] of the same commit
+    with:
+      preset: topology
+      provider_version: ${{ needs.begin.outputs.version }}
+    secrets:
+      CI_DISPATCH_PRIVATE_KEY: ${{ secrets.CI_DISPATCH_PRIVATE_KEY }}
+  report: # after every outcome; without a version nothing was started and no status was posted
+    needs: [begin, topology]
+    if: ${{ always() && needs.begin.outputs.version != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # WATCH_JOB_TIMEOUT
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: final
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.begin.outputs.version }}
+          RESULT: ${{ needs.topology.result }}
+          CODE: ${{ needs.topology.outputs.code }}
+          TEXT: ${{ needs.topology.outputs.text }}
+        run: ci/azure-watch.sh status final

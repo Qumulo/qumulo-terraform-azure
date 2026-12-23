@@ -21,9 +21,9 @@
 #SOFTWARE.
 
 terraform {
-  # 1.11 is the first Terraform with write-only attributes. The provider's
-  # nexus_registration_key is one, and main.tf passes it through.
-  required_version = ">= 1.11.0"
+  # Before 1.12, || and && evaluate both sides, so variable checks such as
+  # "var.x == null || contains(list, var.x)" fail when the value is null.
+  required_version = ">= 1.12.0"
 
   required_providers {
     azurerm = {
@@ -38,13 +38,9 @@ terraform {
       source  = "hashicorp/random"
       version = ">= 3.1"
     }
-    external = {
-      source  = "hashicorp/external"
-      version = ">= 2.0"
-    }
     qumulo = {
       source  = "qumulo-terraform-registry.s3.us-east-1.amazonaws.com/qumulo/qumulo"
-      version = ">= 1.4.29"
+      version = ">= 1.5.1"
     }
   }
 }

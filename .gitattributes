@@ -1,2 +1,5 @@
 # Keep CI tooling out of the release archives (GitHub "Source code" downloads and git archive).
 /ci export-ignore
+# Shell scripts run under bash on Linux (hooks are inlined into the nodes' boot script): keep them
+# LF on every checkout, including Git for Windows, which converts to CRLF by default.
+*.sh text eol=lf

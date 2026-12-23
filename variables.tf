@@ -67,7 +67,7 @@ variable "air_gapped" {
 }
 
 variable "allow_cidrs" {
-  description = "OPTIONAL: CIDR blocks allowed to access the cluster. Defaults to the cluster subnet's address prefixes if not provided."
+  description = "OPTIONAL: CIDR blocks allowed to access the cluster, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Defaults to the cluster subnet's address prefixes. Doesn't block other clients on those networks: see \"Limiting which networks can reach the cluster\" in the README."
   type        = list(string)
   default     = null
   nullable    = true
@@ -337,13 +337,13 @@ variable "floating_ip_count" {
 }
 
 variable "hooks_apply_watch" {
-  description = "OPTIONAL: While a hook is wired, tail the VMs' boot-diagnostics serial logs during `terraform apply` and print the hooks' \"[<hook_name>] ...\" lines into the apply output (needs the az CLI; see hooks-watch.tf). Set false to opt out."
+  description = "OPTIONAL: Print progress during `terraform apply`: the VMs as they appear, the provisioner's status, and, while a hook is wired, the hooks' \"[<hook_name>] ...\" lines from the VMs' boot-diagnostics serial logs. Needs the az CLI, logged in; the hook lines also need curl for the bash edition and the right to read boot diagnostics, which tools/least-privilege grants. See hooks-watch.tf. Set false to opt out."
   type        = bool
   default     = true
 }
 
 variable "hooks_watch_shell" {
-  description = "OPTIONAL: Which shell runs the apply-side hook watch (see hooks_apply_watch): \"bash\" on Linux and macOS, \"powershell\" (Windows PowerShell 5.1) or \"pwsh\" (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise."
+  description = "OPTIONAL: Which shell runs the apply-side progress watch (see hooks_apply_watch): \"bash\" on Linux and macOS, \"powershell\" (Windows PowerShell 5.1) or \"pwsh\" (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise."
   type        = string
   default     = null
   nullable    = true
@@ -505,8 +505,15 @@ variable "node_replacement_when_changed" {
   nullable    = true
 }
 
+variable "node_tags" {
+  description = "OPTIONAL: Tag values that differ per node, for a patching tool that selects VMs by tag. Each key maps to a list with at least node_count values: the first node VM gets the first value, the second node VM the second, and so on, in place of the tags value for that key. Only node VMs get them; every other resource keeps the tags value, so set the key in tags too, with a value that no node uses. A change retags the node VMs in place. See \"Staggering node maintenance windows\" in the README."
+  type        = map(list(string))
+  default     = null
+  nullable    = true
+}
+
 variable "ns_allow_cidrs" {
-  description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443. Null keeps the VirtualNetwork service tag, which covers the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges. Setting it replaces the tag."
+  description = "OPTIONAL: CIDR blocks allowed to reach the NeuralSearch UI on TCP 443, in addition to the VirtualNetwork service tag (the VNet, peered VNets, and VPN or ExpressRoute on-premises ranges), which Azure always allows. Null adds no other ranges."
   type        = list(string)
   default     = null
   nullable    = true
