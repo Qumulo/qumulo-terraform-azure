@@ -106,6 +106,10 @@ JSON tab**, paste, then Review + create. Replace `<subscription-id>` and
           "Microsoft.Compute/virtualMachines/delete",
           "Microsoft.Compute/virtualMachines/extensions/write",
           "Microsoft.Compute/virtualMachines/extensions/read",
+          "Microsoft.Compute/virtualMachines/runCommand/action",
+          "Microsoft.Compute/virtualMachines/deallocate/action",
+          "Microsoft.Compute/virtualMachines/start/action",
+          "Microsoft.Compute/virtualMachines/instanceView/read",
           "Microsoft.Compute/disks/read",
           "Microsoft.Compute/disks/write",
           "Microsoft.Compute/disks/delete",
@@ -278,6 +282,13 @@ Why each block:
 - **VM extensions.** The provider installs a monitoring agent on the
   provisioner VM and polls the install, which needs `extensions/read` as well
   as `/write` (without it you get a warning and no log-streaming confirmation).
+- **Run Command.** The provider follows the NeuralSearch appliance's first boot
+  by running a command on its VM. `runCommand/action` runs commands as root on
+  any VM in the group, cluster nodes included; `extensions/write`, which every
+  deployment needs, already allows as much.
+- **Deallocate, start, instance view.** A change of the wrapper's `ns_vm_type`
+  resizes the NeuralSearch appliance in place: the provider stops its VM,
+  changes the size, and starts it again.
 
 ## Step 4: Custom role "Qumulo CNQ Deployer Subscription" (subscription)
 
@@ -610,6 +621,12 @@ executor automatically; in the Portal, add yourself here.)
   and rollback list and delete endpoints in this group every time, and destroy
   fails without them. Also move the node identity's Storage Blob Data Reader to
   that group.
+- **NeuralSearch** (wrapper `ns_provision`): the appliance lives in a resource
+  group of its own, the wrapper's `ns_resource_group_name` or by default
+  `<resource-group>-search`. Create that group if it does not exist, add it to the
+  `assignableScopes` of the step 3 role, and assign the role to the deployer
+  there too, with the same condition as on the deployment resource group. The
+  deployer cannot create the group itself.
 - **Capacity reservation group** (wrapper `capacity_reservation_group_id`):
   the provider places every new node VM in the group, which Azure authorizes
   as `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group.

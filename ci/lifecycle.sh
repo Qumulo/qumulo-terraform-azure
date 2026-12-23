@@ -34,6 +34,10 @@
 #     replace          the wrapper's replace trigger (rebuild every node)
 #     rotate-ssh-key   set ssh_public_key_id to $LP_ROTATE_SSH_KEY_ID (an Azure SSH key resource);
 #                      must update in place: fails if any node VM is replaced
+#     vm-type=S        vm_type S, an L-series size (a full replacement); fails unless every node VM is
+#                      a new one of that size and the NeuralSearch VM, if any, is untouched
+#     ns-vm-type=S     ns_vm_type S, a D-series size; fails unless the NeuralSearch VM is the same VM
+#                      in that size and no node VM changed. Skipped, and said so, when the inputs leave ns_provision off
 #     hold=M           keep the cluster up M minutes (1-60), counting floating IPs every 30 s; fails
 #                      if any count falls short. An admin can change the grants meanwhile (e.g. move
 #                      the deployment onto shared role definitions) and the later steps run under them
@@ -115,8 +119,8 @@ done
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
 for st in "${steps[@]}"; do
-  [[ "$st" =~ ^(replace|rotate-ssh-key|float-reattach|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
-    || die "--step must be replace, rotate-ssh-key, hold=M, float-reattach, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
+  [[ "$st" =~ ^(replace|rotate-ssh-key|float-reattach|vm-type=Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type=Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
+    || die "--step must be replace, rotate-ssh-key, hold=M, float-reattach, vm-type=S, ns-vm-type=S, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
   if [ "$st" = rotate-ssh-key ]; then
     [[ "${LP_ROTATE_SSH_KEY_ID:-}" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Compute/sshPublicKeys/[A-Za-z0-9._-]+$ ]] \
       || die "--step rotate-ssh-key needs LP_ROTATE_SSH_KEY_ID set to an Azure SSH key resource ID"
@@ -138,8 +142,14 @@ lock_account=$(printf '%s\n' "$LP_BACKEND" | sed -n 's/^[[:space:]]*storage_acco
 tfvar() { printf '%s\n' "$LP_TFVARS" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
 rg=$(tfvar resource_group_name)
 storage_rg=$(tfvar persistent_storage_resource_group)
+# The NeuralSearch appliance is in ns_resource_group_name, by default <resource group>-search.
+search_rg=""
+if printf '%s\n' "$LP_TFVARS" | grep -E '^[[:space:]]*ns_provision[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$' >/dev/null; then
+  search_rg=$(tfvar ns_resource_group_name); search_rg=${search_rg:-$rg-search}
+fi
 [[ "$rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has no valid resource_group_name"
 [ -z "$storage_rg" ] || [[ "$storage_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid persistent_storage_resource_group"
+[ -z "$search_rg" ] || [[ "$search_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid ns_resource_group_name"
 want_floats=$(printf '%s\n' "$LP_TFVARS" | sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' | tail -1)
 want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
 [[ "${ARM_CLIENT_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && [[ "${ARM_TENANT_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && [[ "${ARM_SUBSCRIPTION_ID:-}" =~ ^[0-9a-f-]{36}$ ]] \
@@ -352,6 +362,10 @@ check_group() { # $1 resource group: anything tagged with this run attempt, or n
   if ! left=$(timeout 300 az resource list -g "$g" \
         --query "[?tags.ci_run=='$run_tag' || name=='$name' || starts_with(name, '$name-')].[type, name]" \
         -o tsv 2>>"$log_dir/leftovers.stderr"); then
+    # The provider deletes the search group when it created it, and a group that is gone holds nothing.
+    if [ "$label" = search ] && [ "$(az group exists -n "$g" 2>>"$log_dir/leftovers.stderr")" = false ]; then
+      step leftovers "none in the $label group"; return
+    fi
     step leftovers "UNKNOWN in the $label group (listing failed)"; leak=1; return
   fi
   if [ -n "$left" ]; then
@@ -385,6 +399,7 @@ finish() {
     az_login >>"$log_dir/az-login.log" 2>&1 || true
     check_group "$rg" deployment
     [ -n "$storage_rg" ] && check_group "$storage_rg" storage
+    [ -n "$search_rg" ] && check_group "$search_rg" search
   fi
   release_lock
   [ -n "$refresher" ] && kill "$refresher" 2>/dev/null
@@ -409,6 +424,33 @@ owned_nic='def owned: (.name | startswith($p))
   and ((.tags.ci_run // $t) == $t);'
 node_vm_ids() { # the cluster's node VMs as "name vmId", sorted; a replaced node gets a new vmId
   timeout 300 az vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].[name, vmId]" -o tsv 2>>"$log_dir/vms.stderr" | sort
+}
+vm_sizes() { # $1 resource group, $2 text in the VM name: this run's VMs as "vmId size", sorted.
+  # Every caller expects at least one VM, so a failed or empty list is read again, twice.
+  local out try
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 20
+    out=$(timeout 300 az vm list -g "$1" --query "[?starts_with(name, '$name-') && contains(name, '$2')].[vmId, hardwareProfile.vmSize]" -o tsv 2>>"$log_dir/vms.stderr") \
+      && [ -n "$out" ] && { printf '%s\n' "$out" | sort; return 0; }
+  done
+  return 1
+}
+check_resize() { # $1 step, $2 VMs before, $3 VMs after; for ns-vm-type also $4 and $5, the node VMs before and after
+  local want=${1#*=} before after sizes kept
+  before=$(printf '%s\n' "$2" | grep -c .)
+  after=$(printf '%s\n' "$3" | grep -c .)
+  sizes=$(printf '%s\n' "$3" | cut -f2 | sort -u)
+  kept=$(comm -12 <(printf '%s\n' "$2" | cut -f1 | sort) <(printf '%s\n' "$3" | cut -f1 | sort) | grep -c .)
+  # As many VMs as before, all of the new size, and none that had it already.
+  if [ "$before" -gt 0 ] && [ "$after" = "$before" ] && [ "$sizes" = "$want" ] \
+    && ! printf '%s\n' "$2" | cut -f2 | grep -qxF "$want"; then
+    case "$1" in
+      vm-type=*) [ "$kept" = 0 ] && { step resize "ok ($after node VMs replaced, all $want)"; return 0; } ;;
+      *) [ "$after" = 1 ] && [ "$kept" = 1 ] && [ -n "$4" ] && [ "$4" = "$5" ] && { step resize "ok (same VM, now $want)"; return 0; } ;;
+    esac
+  fi
+  step resize "FAILED (see resize-vms.txt)"; result=1
+  printf '%s\nbefore:\n%s\nafter:\n%s\nnodes before:\n%s\nnodes after:\n%s\n' "$1" "$2" "$3" "${4-}" "${5-}" >>"$log_dir/resize-vms.txt"
 }
 count_floats() {
   # Listing NICs without read rights returns an empty list, not an error, so no node NICs at all
@@ -588,10 +630,12 @@ for st in "${steps[@]}"; do
   # A floating-IP shortfall is recorded but does not stop the remaining steps; anything else does.
   [ "$result" = 0 ] || [ "$floats_failed" = 1 ] || break
   n="${st//[=,]/-}"
-  log="step$i-$n"
+  # The tripwire takes plain log names only: lowercase letters, digits, "." and "-".
+  log="step$i-$n"; log=${log,,}; log=${log//_/-}
   case "$st" in
     hold=*) hold_floats "${st#hold=}"; continue ;;
     float-reattach) float_reattach; continue ;;
+    ns-vm-type=*) [ -n "$search_rg" ] || { step "$n" "skipped (NeuralSearch is off)"; continue; } ;;
   esac
   case "$st" in
     replace)
@@ -602,6 +646,18 @@ for st in "${steps[@]}"; do
       vms_before=$(node_vm_ids)
       sed -i '/^ssh_public_key_id *=/d' "$work/step.tfvars"
       echo "ssh_public_key_id = \"$LP_ROTATE_SSH_KEY_ID\"" >>"$work/step.tfvars" ;;
+    vm-type=*)
+      az_fresh
+      vms_before=$(vm_sizes "$rg" -node-)
+      [ -z "$search_rg" ] || search_before=$(vm_sizes "$search_rg" -search)
+      sed -i '/^vm_type *=/d' "$work/step.tfvars"
+      echo "vm_type = \"${st#*=}\"" >>"$work/step.tfvars" ;;
+    ns-vm-type=*)
+      az_fresh
+      vms_before=$(vm_sizes "$search_rg" -search)
+      nodes_before=$(vm_sizes "$rg" -node-)
+      sed -i '/^ns_vm_type *=/d' "$work/step.tfvars"
+      echo "ns_vm_type = \"${st#*=}\"" >>"$work/step.tfvars" ;;
     *)
       for kv in ${st//,zones=/ zones=}; do
         case "$kv" in
@@ -616,6 +672,20 @@ for st in "${steps[@]}"; do
     tf "$log-replan" plan -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
+    case "$st" in
+      vm-type=*)
+        az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$rg" -node-)"
+        if [ -n "$search_rg" ]; then
+          search_after=$(vm_sizes "$search_rg" -search)
+          if [ -n "$search_before" ] && [ "$search_before" = "$search_after" ]; then
+            step search-vm "ok (untouched by $n)"
+          else
+            step search-vm "FAILED (see resize-vms.txt)"; result=1
+            printf 'NeuralSearch VM, %s\nbefore:\n%s\nafter:\n%s\n' "$st" "$search_before" "$search_after" >>"$log_dir/resize-vms.txt"
+          fi
+        fi ;;
+      ns-vm-type=*) az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$search_rg" -search)" "$nodes_before" "$(vm_sizes "$rg" -node-)" ;;
+    esac
     if [ "$st" = rotate-ssh-key ]; then
       az_fresh
       vms_after=$(node_vm_ids)

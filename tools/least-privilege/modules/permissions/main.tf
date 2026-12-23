@@ -27,6 +27,13 @@ locals {
           #Polling the provisioner's monitoring-agent install (and Threat Detection's SSH extension) reads
           #the extension; without it the provider warns and loses log streaming confirmation.
           "Microsoft.Compute/virtualMachines/extensions/read",
+          #The provider follows the NeuralSearch appliance's first boot through Azure Run Command.
+          "Microsoft.Compute/virtualMachines/runCommand/action",
+          #A change of ns_vm_type stops the appliance, resizes it in place, and starts it again; a
+          #retried resize reads the instance view.
+          "Microsoft.Compute/virtualMachines/deallocate/action",
+          "Microsoft.Compute/virtualMachines/start/action",
+          "Microsoft.Compute/virtualMachines/instanceView/read",
           "Microsoft.Compute/disks/read",
           "Microsoft.Compute/disks/write",
           "Microsoft.Compute/disks/delete",

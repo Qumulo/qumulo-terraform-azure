@@ -142,6 +142,24 @@ re-apply this module before the wrapper plan that switches to the key
 resource. Do the same before each later rotation to a different SSH key
 resource: the deployer can read only the key this module last granted.
 
+**Added: NeuralSearch support** (wrapper `ns_provision`)
+- Qumulo CNQ Deployer gains
+  `Microsoft.Compute/virtualMachines/runCommand/action`. The provider follows
+  the appliance's first boot through Azure Run Command.
+- It also gains `Microsoft.Compute/virtualMachines/deallocate/action`,
+  `/start/action` and `/instanceView/read`, which an in-place resize
+  (`ns_vm_type`) uses. These come from the provider's documentation and source;
+  no resize has been run with this role yet.
+- New variables `ns_provision` and `ns_resource_group_name`, inherited from the
+  wrapper's tfvars, and `create_ns_resource_group`. With `ns_provision` true,
+  the module creates the appliance's resource group, by default
+  `<resource_group_name>-search`, and assigns the Deployer role there under the
+  same condition. Set `create_ns_resource_group = false` for a group that
+  already exists; left null, it follows `create_resource_group`.
+
+Upgrade: re-apply this module before the wrapper apply that sets
+`ns_provision = true`. With `role_definitions`, create a new role set first.
+
 **Added: shared and versioned role definitions**
 - New submodule [`role-definitions`](role-definitions/) creates one set of the
   Qumulo CNQ custom roles to share across deployments, or to stage as a new
