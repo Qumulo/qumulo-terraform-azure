@@ -223,7 +223,7 @@ ns_vm_type             = null
 
 # ***** OPTIONAL NEURALPROTECT *****
 # Deploys a single-VM Qumulo NeuralProtect appliance in the cluster's VNet and subnet, in its own resource
-# group. The VM gets a public IP, so an Azure policy that denies public IPs refuses it. It needs floating
+# group. The VM has no public IP, so the subnet needs its own outbound path. It needs floating
 # IPs and does not work with air_gapped. The machine that runs Terraform must reach the cluster on TCP 8000.
 # See README "NeuralProtect (optional)".
 # np_provision           - (OPTIONAL, default false) Deploy the NeuralProtect appliance.

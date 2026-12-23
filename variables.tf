@@ -533,7 +533,7 @@ variable "np_deletion_protection" {
 }
 
 variable "np_provision" {
-  description = "OPTIONAL: Deploy a Qumulo NeuralProtect appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see np_resource_group_name). The VM gets a public IP. Requires floating IPs (floating_ip_count), and does not work with air_gapped. See \"NeuralProtect\" in the README."
+  description = "OPTIONAL: Deploy a Qumulo NeuralProtect appliance VM for this cluster, in the cluster's VNet and subnet and in a separate resource group (see np_resource_group_name). The VM has no public IP. Requires floating IPs (floating_ip_count), and does not work with air_gapped. See \"NeuralProtect\" in the README."
   type        = bool
   default     = false
   nullable    = false

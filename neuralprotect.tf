@@ -24,8 +24,8 @@
 #resource group, <cluster_rg>-td by default. The provider logs in to the cluster's REST API on
 #TCP 8000 while it creates the appliance, so the machine that runs Terraform must reach it.
 #
-#allow_cidrs is deliberately not set. It would open every port of the appliance to those ranges, and
-#the appliance has a public IP. Without it, only the VirtualNetwork service tag may connect.
+#allow_cidrs is deliberately not set: it would open every port of the appliance to those ranges.
+#Without it, only the VirtualNetwork service tag may connect.
 resource "qumulo_threat_detection_azure" "neuralprotect" {
   count    = var.np_provision ? 1 : 0
   provider = qumulo

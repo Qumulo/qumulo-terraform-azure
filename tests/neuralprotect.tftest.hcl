@@ -82,7 +82,7 @@ run "enabled" {
 
   assert {
     condition     = qumulo_threat_detection_azure.neuralprotect[0].allow_cidrs == null
-    error_message = "allow_cidrs must stay unset: it opens every port, and the appliance has a public IP."
+    error_message = "allow_cidrs must stay unset: it opens every port of the appliance."
   }
 }
 
