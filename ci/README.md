@@ -57,8 +57,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
   workflows pass instead of free-form steps. `basic`, which every pull
-  request runs, resizes the cluster's nodes and the NeuralSearch VM; `topology` is the full sequence
-  below.
+  request runs, resizes the NeuralSearch VM; `topology` is the full sequence below and resizes the
+  cluster's nodes at its end.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -108,8 +108,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   Run this when the module's roles or assignments change, not on every run; the plan check below
   runs every time.
 
-  The full topology sequence (`ci/presets/topology`), which covers scale up, scale down and
-  replacement in both directions:
+  The full topology sequence (`ci/presets/topology`) covers scale up, scale down, replacement in both
+  directions and a larger node size. Its last step is `--step vm-type=Standard_L16s_v4`, which replaces
+  the one node that is left with one of twice the size. The steps before it:
 
   ```
   --step nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 --step nodes=1
@@ -286,7 +287,7 @@ Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there 
 | Workflow | Starts | Tests | Result |
 |---|---|---|---|
 | `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
-| `azure-topology.yml` | by hand on any branch | cluster resizes and zone changes | the commit status `azure / topology` |
+| `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation | the commit status `azure / topology` |
 
 - **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
   Without a version it takes the newest provider release. The branch must contain the workflow.
