@@ -97,6 +97,24 @@ On Windows, use `tools/upgrade/upgrade.ps1 -From ..\<old checkout>`, which works
 
 The scripts change nothing in Azure and never run `init`, `plan`, or `apply`. Run `terraform init` and `terraform plan` yourself, and read the plan before you apply. `upgrade.sh --help` lists every option.
 
+### From the legacy azure-terraform-cnq module
+
+For a cluster built with azure-terraform-cnq v1.0.0 to v1.3.3, point the script at that checkout and give the Qumulo Core version the cluster runs now:
+
+```bash
+tools/upgrade/upgrade.sh --from ../<legacy checkout> --core-version <x.y.z>
+```
+
+It writes `terraform.tfvars`, then prints these steps with your cluster's import ID. Without the import, a plan proposes a second cluster.
+
+1. In `backend.tf`, give the new checkout an empty state of its own, never the legacy one.
+2. `terraform init`
+3. `terraform import qumulo_filesystem_azure.cluster "<subscription ID>/<resource group>/<deployment unique name>"`
+4. `terraform plan`. Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes `vm_type`, `node_count`, `availability_zones`, or the image: that rebuilds or removes nodes, even though the plan calls it an in-place update.
+5. `terraform apply`
+
+Import and plan can turn on local authentication (access keys) in the cluster's App Configuration store. The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn't registered yet. Never run `terraform destroy` in the legacy checkout afterwards: its state still lists this cluster's resources.
+
 ## Following a deployment
 
 While `terraform apply` creates or changes the cluster, the wrapper prints the VMs as they appear, the provisioner's status, and the lines of any hook you wired. It needs the az CLI, logged in. Set `hooks_apply_watch = false` to turn it off.

@@ -34,7 +34,23 @@ chk "--legacy-storage-state read (soft 1400)" is $F soft_capacity_limit_tb 1400
 chk "release example kept as terraform.tfvars.release" eval '[ -f N2/terraform.tfvars.release ] && hasnt N2/terraform.tfvars.release "Written by" && has N2/terraform.tfvars.release "QUMULO PROVIDER VARIABLES"'
 chk "tfvars mode 0600" private $F
 chk "written file passes terraform fmt -check" terraform fmt -check $F
-chk "import ID in header" has $F "terraform import qumulo_filesystem_azure.cluster \"$SUB/legacytest-q1w2e3/legacytest-q1w2e3\""
+chk "header: import ID, legacy UUID" eval 'has $F "Import ID:           $SUB/legacytest-q1w2e3/legacytest-q1w2e3" && has $F "Legacy cluster UUID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"'
+# The steps are the same text from both scripts, so they are compared whole.
+cat >steps2 <<STEPS
+  1. In backend.tf, give the checkout an empty state of its own, never the legacy one.
+  2. terraform init
+  3. terraform import qumulo_filesystem_azure.cluster "$SUB/legacytest-q1w2e3/legacytest-q1w2e3"
+  4. terraform plan
+     Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes vm_type,
+     node_count, availability_zones or the image: that rebuilds or removes nodes, even though the plan
+     calls it an in-place update.
+  5. terraform apply
+
+Import and plan can turn on local authentication (access keys) in the cluster's App Configuration store.
+The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn't registered yet.
+Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources.
+STEPS
+chk "import steps end the run" diff steps2 <(tr -d '\r' <o2 | tail -n "$(wc -l <steps2)")
 chk "decided values: networking_mode, deletion_protection" eval 'is $F networking_mode "\"qumulo_managed\"" && is $F deletion_protection false'
 chk "storage_replication_type not written, reported in header" eval 'absent $F storage_replication_type && has $F "legacy: ZRS"'
 chk "cluster_uuid absent while App Configuration is public" absent $F cluster_uuid
@@ -150,9 +166,9 @@ chk "--dry-run writes nothing" eval 'rc_is $rc 0 && hasnt $F "Written by" && [ !
 
 # --- header import ID with a custom RG ---------------------------------------------------------------
 mk 30 v1.3.3 '{"rg":"Custom-Cluster-RG","dun":"legacytest-zz9yy8"}'; go 30
-chk "header import ID uses the state's unique name and RG" eval 'rc_is $rc 0 && has $F "terraform import qumulo_filesystem_azure.cluster \"$SUB/Custom-Cluster-RG/legacytest-zz9yy8\"" && is $F resource_group_name "\"Custom-Cluster-RG\""'
+chk "header import ID uses the state's unique name and RG" eval 'rc_is $rc 0 && has $F "Import ID:           $SUB/Custom-Cluster-RG/legacytest-zz9yy8" && is $F resource_group_name "\"Custom-Cluster-RG\""'
 mk 31 v1.3.3 '{"dun_output":false,"dun":"legacytest-nolock1"}'; go 31
-chk "unique name from null_resource.name_lock when the output is missing" eval 'rc_is $rc 0 && has $F "/legacytest-q1w2e3/legacytest-nolock1\""'
+chk "unique name from null_resource.name_lock when the output is missing" eval 'rc_is $rc 0 && has $F "/legacytest-q1w2e3/legacytest-nolock1"'
 
 # --- warnings: private endpoints, locks, disks --------------------------------------------------------
 mk 32 v1.3.3; tfv L32 privatelink_appconfig_dns_zone_resource_group_name '"dns-rg"'; go 32
@@ -177,7 +193,7 @@ chk "missing SSH key file: written from state" eval 'rc_is $rc 0 && is $F ssh_pu
 # --- cluster_uuid, provisioner VM, ICMP, zones absent ---------------------------------------------------
 mk 38 v1.3.3 '{"appconf_public":"Disabled","prov_vm":"legacytest-q1w2e3-provisioner","icmp":true,"zones":["","","",""]}'; go 38
 chk "cluster_uuid written when App Configuration is private" eval 'rc_is $rc 0 && is $F cluster_uuid "\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\""'
-chk "provisioner VM warning" has o38 "the legacy provisioner VM legacytest-q1w2e3-provisioner"
+chk "no advice to remove the provisioner VM (the provider does it)" hasnt o38 "legacytest-q1w2e3-provisioner"
 chk "ICMP rule -> nsg_allow_ingress_icmp true" is $F nsg_allow_ingress_icmp true
 chk "no zones on the VMs -> availability_zones left out" absent $F availability_zones
 

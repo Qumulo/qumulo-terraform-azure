@@ -51,11 +51,12 @@ It reports, and does not copy: release files you edited, other files you added, 
 Terraform workspace you had selected.
 
 A legacy azure-terraform-cnq checkout (v1.0.0 to v1.3.3) moves to the wrapper only through an
-import of the running cluster, which this script doesn't do. What it does is write the wrapper's
+import of the running cluster, which you run yourself. The script writes the wrapper's
 terraform.tfvars for that cluster, taking each value from the legacy state where the state records
 it (names, resource groups, VM size and count, zones, subnet, Key Vault, password secret, floating
 IPs, NSG sources, identities) and from the legacy tfvars otherwise. Every legacy setting is either
-carried, or reported with what happens to it. The file's header gives the import command. The legacy
+carried, or reported with what happens to it. The script ends with the import steps for that cluster;
+they are also in README.md, under "From the legacy azure-terraform-cnq module". The legacy
 backend is never carried: the wrapper needs a state of its own.
 
 Needs: Windows PowerShell 5.1 (built into Windows) or PowerShell 7, terraform 1.9 or later. Run
@@ -1629,7 +1630,6 @@ function Get-LegacyFacts($CState, $PState) {
         foreach ($x in (Get-JIter (Get-JF $res 'instances')).Items) { $disks.Items.Add((Get-JP $x @('attributes', 'storage_account_type'))) }
     }
     $f['disk_types'] = Get-JUnique $disks
-    $f['provisioner_vm'] = Get-JF (Get-LegacyAttr $c 'module.qprovisioner' 'managed' 'azurerm_linux_virtual_machine' 'provisioner') 'name'
     return $f
 }
 
@@ -1667,7 +1667,7 @@ function Invoke-Legacy {
     if ($core -ceq '') { die 'a legacy move needs -CoreVersion: the Qumulo Core version the cluster runs now (read it from the cluster, not from tfvars)' }
     if (-not ($core -cmatch '\A[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?\z')) { die "-CoreVersion: not a release version (x.y.z or x.y.z.w): $core" }
     if (-not (Test-VersionGe $core '7.9.2')) {
-        die "Qumulo Core $core is older than 7.9.2. Legacy clusters below 7.9.2 lose name resolution when the wrapper takes them over; upgrade Core on the legacy module first."
+        die "Qumulo Core $core is older than 7.9.2. The provider recommends 7.9.2 or later: older versions may not work with the node images it uses. Upgrade Qumulo Core on the cluster first."
     }
 
     # The legacy state is the record of what runs; tfvars often drift from it. Without it the
@@ -1886,7 +1886,7 @@ function Invoke-Legacy {
     } else {
         $comments['admin_pwd_or_keyvault_secret_id'] = [string[]]@('The plaintext legacy password; prefer a Key Vault secret ID.')
     }
-    $comments['networking_mode'] = [string[]]@("Qumulo Core manages the floating IPs of every legacy cluster. It can't change after the import.")
+    $comments['networking_mode'] = [string[]]@("Qumulo Core manages the floating IPs of every legacy cluster. It can't change after the import.", "To confirm it: GET /v1/network/settings returns 200 on a Qumulo Managed cluster.")
     if ($fsrc -ceq 'state') { $fipc = "The floating IPs the legacy provisioner last gave Qumulo Core ($nfloatText)." }
     else { $fipc = "CHECK: from the legacy tfvars cluster_floating_ips ($nfloatText); the state doesn't record them." }
     $comments['floating_ip_count'] = [string[]]@($fipc + ' After the import, compare with length(floating_ips) in terraform state show.')
@@ -1898,7 +1898,7 @@ function Invoke-Legacy {
     $comments['soft_capacity_limit_tb'] = [string[]]@("CHECK against the cluster's capacity clamp (GET /v1/capacity/clamp, in TB). The wrapper can never lower it once applied.")
     $comments['provisioner_identity_id'] = [string[]]@("The legacy provisioner identity (legacy state). Import can't recover it.")
     $comments['cluster_node_identity_id'] = [string[]]@("The node VMs' identity (legacy state). The import recovers it too: if terraform state show differs (letter case included), copy that value here.")
-    $comments['deletion_protection'] = [string[]]@('false keeps the first plan free of changes. true adds delete locks to the VMs and storage accounts (needs Microsoft.Authorization/locks/*).')
+    $comments['deletion_protection'] = [string[]]@('false keeps the first plan free of changes, even if the cluster has delete locks: the provider looks only at its own and leaves others alone. true adds the provider''s locks to the VMs and storage accounts (needs Microsoft.Authorization/locks/*).')
     $comments['cluster_uuid'] = [string[]]@('From the legacy state: the App Configuration store is private, so the provider may not read it.')
     $comments['ssh_public_key_path'] = [string[]]@('The legacy admin SSH key. Nodes the wrapper builds take it for user qumulo; legacy nodes keep it for adminuser.')
 
@@ -1919,15 +1919,15 @@ function Invoke-Legacy {
                 if (-not (Test-JEqual (Sort-J $sshList) $tfvSorted)) { "the legacy NSG allows $(Join-J $sshList ', '), not the tfvars' q_cluster_allow_cidrs; the NSG wins." }
             }
         },
-        { if ((Test-JRegex (Get-JAlt ($fx['node_identity']) '') 'UserAssigned') -and $null -eq $fx['prov_identity']) { "the nodes use a user-assigned identity but the legacy provisioner had none. The provider then creates no role assignments at all and its provisioner runs without an identity; set provisioner_identity_id to an identity with the provisioner's rights before the first apply." } },
-        { if (-not (Test-JRegex (Get-JAlt ($fx['node_identity']) '') 'UserAssigned') -and $null -ne $fx['prov_identity']) { "the legacy provisioner had a user-assigned identity but the nodes don't; provisioner_identity_id is left out, since setting it alone makes new nodes launch without role assignments." } },
+        { if ((Test-JRegex (Get-JAlt ($fx['node_identity']) '') 'UserAssigned') -and $null -eq $fx['prov_identity']) { "the nodes use a user-assigned identity but the legacy provisioner had none. The provider then gives its provisioner VM an identity of its own and grants it access to the App Configuration store and a Key Vault secret, which needs the right to create role assignments. To avoid that, set provisioner_identity_id to an identity with the provisioner's rights before the first apply." } },
+        { if (-not (Test-JRegex (Get-JAlt ($fx['node_identity']) '') 'UserAssigned') -and $null -ne $fx['prov_identity']) { "the legacy provisioner had a user-assigned identity but the nodes don't; provisioner_identity_id is left out, since with it set the provider grants new nodes no access to the storage accounts and Key Vault." } },
         { if ((Test-JEqual ($a['skip_rbac_role_creation']) $true) -and $null -eq $fx['node_identity']) { 'skip_rbac_role_creation was set and the nodes have no identity; the provider will create a node identity and role assignments, which needs rights the legacy deployment avoided.' } },
         { if (-not (Test-JEqual (Get-JAlt ($a['q_custom_source_image_id']) '') '') -or (Test-JTruthy ($a['q_custom_marketplace_image']))) { "a custom node image was set. It is left out: setting an image right after the import rebuilds every node. Nodes the wrapper builds later use the provider's default image." } },
         { if (Test-JEqual (Get-JAlt ($a['package_format']) 'deb') 'rpm') { "the nodes run RHEL. Nodes the wrapper builds later use the provider's default (Ubuntu) image unless you set one, and setting one rebuilds every node." } },
         { if ($fx['disk_types'].Items.Count -gt 1) { "the nodes' data disks mix types ($(Join-J ($fx['disk_types']) ', ')). The provider then refuses to add nodes until every node is replaced." } },
         { if ((Test-JTruthy ($a['q_write_cache_iops'])) -or (Test-JTruthy ($a['q_write_cache_tput']))) { "custom write-cache IOPS or throughput stay on the existing disks; nodes the wrapper builds use the provider's values." } },
         { if ((Test-JTruthy ($a['customer_managed_key_vault_key_id'])) -or (Test-JTruthy ($q['customer_managed_key_vault_key_id']))) { "customer-managed keys stay in use; the import reads the key from the disk encryption set. Don't add a different key." } },
-        { if ((Test-JEqual ($q['az_lock_rg']) $true) -and ((ConvertTo-JLower (Get-JAlt ($fx['ps_rg']) '')) -ceq (ConvertTo-JLower $rg))) { 'the persistent-storage delete lock is on the cluster resource group, so it blocks node replacement, scale-down and destroy. Lift it before any of those.' } elseif (Test-JTruthy ($fx['ps_lock'])) { "the legacy delete lock on the persistent-storage resource group stays; the wrapper doesn't manage it." } },
+        { if ((Test-JEqual ($q['az_lock_rg']) $true) -and ((ConvertTo-JLower (Get-JAlt ($fx['ps_rg']) '')) -ceq (ConvertTo-JLower $rg))) { 'the persistent-storage delete lock is on the cluster resource group, so it blocks removing the provisioner VM, node replacement, scale-down and destroy. Lift it before the first apply.' } elseif (Test-JTruthy ($fx['ps_lock'])) { "the legacy delete lock on the persistent-storage resource group stays; the wrapper doesn't manage it." } },
         { if ((Test-JTruthy ($a['privatelink_appconfig_dns_zone_resource_group_name'])) -or (Test-JTruthy ($q['privatelink_blob_dns_zone_resource_group_name'])) -or (Test-JTruthy ($q['privatelink_keyvault_dns_zone_resource_group_name']))) { "the legacy private endpoints (cnq-storage-endpoint-N, cnq-storage-vault-endpoint, cnq-appconfig-endpoint) and their DNS records stay but aren't managed by the wrapper. Leave the wrapper's private-endpoint settings off: they would create second endpoints." } },
         { if ((Test-JEqual ($a['disable_public_network_access']) $true) -or (Test-JEqual ($q['disable_public_network_access']) $true) -or (Test-JEqual ($q['disable_keyvault_public_network_access']) $true)) { 'public network access on the legacy App Configuration, storage accounts or Key Vault stays as it is; Terraform must run where it can reach them.' } },
         { if (-not (Test-JEqual (Get-JAlt ($q['allowed_public_ips']) ([JArr]::new())) ([JArr]::new()))) { "the storage firewall's allowed public IPs stay on the existing accounts; storage accounts the provider adds later won't have them." } },
@@ -1950,7 +1950,6 @@ function Invoke-Legacy {
                 }
             }
         },
-        { if ($null -ne $fx['provisioner_vm']) { "the legacy provisioner VM $(Get-JRaw ($fx['provisioner_vm'])) has the name the provider gives its own provisioner; remove it before the first apply." } },
         { if ($fsrc -ceq 'tfvars') { "the state doesn't record the floating IPs the legacy provisioner gave Qumulo Core; floating_ip_count $nfloatText is from the tfvars cluster_floating_ips. Check it against the cluster before the import: a wrong count can remove floating IPs." } },
         { if ((Test-JEqual ($a['enable_trusted_launch']) $true) -and -not (Test-JEqual ($cr.Defaults['enable_trusted_launch']) $true)) { 'Trusted Launch stays on the existing nodes; nodes the wrapper builds later get it only on v4 sizes.' } },
         { if ((Test-JTruthy ($a['private_ip_address_host_offset'])) -and -not (Test-JEqual ($a['private_ip_address_host_offset']) ($cr.Defaults['private_ip_address_host_offset']))) { 'private_ip_address_host_offset no longer applies: nodes the wrapper adds get addresses from Azure.' } },
@@ -1980,7 +1979,8 @@ function Invoke-Legacy {
         $script:Rc = 2
     }
 
-    $sub = Get-JRaw ($vals['azure_subscription_id'])
+    $script:ImportId = "$(Get-JRaw ($vals['azure_subscription_id']))/$rg/$dun"
+    $uuid = Get-JRaw (Get-JAlt ($fx['uuid']) 'not recorded')
     $repl = ''
     try {
         if (Test-JTruthy ($fx['replication'])) { $repl = Add-JStr '; legacy: ' ($fx['replication']) }
@@ -1990,13 +1990,10 @@ function Invoke-Legacy {
         "# Converted from the legacy azure-terraform-cnq checkout $old on $date, with its state.",
         "# The release's example file is terraform.tfvars.release.",
         '#',
-        "# The wrapper takes this cluster over only through an import, which this script doesn't do:",
-        '#   1. Give this checkout its own, empty state (a backend key of its own; never the legacy one).',
-        '#   2. terraform init, then:',
-        "#      terraform import qumulo_filesystem_azure.cluster ""$sub/$rg/$dun""",
-        '#   3. Compare subnet_id and the floating IPs with terraform state show qumulo_filesystem_azure.cluster,',
-        '#      then terraform plan, and read it before you apply.',
-        '# Never run destroy in the legacy workspaces afterwards: they still own resources this cluster uses.',
+        '# Import the running cluster before you plan or apply. The steps are in README.md, under "From the',
+        '# legacy azure-terraform-cnq module".',
+        "#   Import ID:           $($script:ImportId)",
+        "#   Legacy cluster UUID: $uuid (compare it with cluster_uuid after the import)",
         '#',
         "# Not written, on purpose: storage_replication_type (read from the storage accounts$repl),",
         '# images (setting one rebuilds every node), and the',
@@ -2828,6 +2825,21 @@ try {
     say ''
     if ($script:Dry) {
         say 'Dry run complete; nothing was written.'
+    } elseif ($isLegacy) {
+        say 'Done. The cluster isn''t in the new checkout''s Terraform state yet: without an import, a plan proposes'
+        say "a second cluster. Next, in ${newDir}:"
+        say '  1. In backend.tf, give the checkout an empty state of its own, never the legacy one.'
+        say '  2. terraform init'
+        say "  3. terraform import qumulo_filesystem_azure.cluster ""$($script:ImportId)"""
+        say '  4. terraform plan'
+        say '     Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes vm_type,'
+        say '     node_count, availability_zones or the image: that rebuilds or removes nodes, even though the plan'
+        say '     calls it an in-place update.'
+        say '  5. terraform apply'
+        say ''
+        say 'Import and plan can turn on local authentication (access keys) in the cluster''s App Configuration store.'
+        say 'The first apply can start a provisioner VM, and registers the cluster with Nexus if it isn''t registered yet.'
+        say 'Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster''s resources.'
     } else {
         say "Done. Next, in ${newDir}: terraform init, then terraform plan. Read the plan before applying: a"
         say 'change to vm_type, availability_zones or the image replaces nodes even though the plan calls it'

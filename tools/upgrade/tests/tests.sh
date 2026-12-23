@@ -4,6 +4,7 @@ SUITE=tests; . "$(dirname "$0")/lib.sh"
 
 fresh_new n1; U n1 --from old >o1 2>&1; rc=$?
 [ $rc = 0 ] && ok "basic v1.4.3 rc=0" || bad "basic rc=$rc"
+grep -q 'Done. Next, in' o1 && ! grep -q 'terraform import' o1 && ok "no import steps for a wrapper release" || bad "closing message"
 grep -q '^nexus_api_token_or_keyvault_secret_id' n1/terraform.tfvars && ok "nexus renamed" || bad "nexus renamed"
 ! grep -q -E '^(nexus_registration_key|provisioner_custom_image_id|nexus_api_token) ' n1/terraform.tfvars && ok "removed vars absent" || bad "removed vars present"
 grep -q 'floating_ip_count *= 5' n1/terraform.tfvars && grep -q 'availability_zones *= \["1", "2", "3"\]' n1/terraform.tfvars && ok "auto.tfvars folded in" || bad "auto.tfvars"
@@ -48,7 +49,7 @@ fresh_new n8; U n8 --from leg --core-version 7.8.0 >o8 2>&1; [ $? = 1 ] && grep 
 U n8 --from leg >o8b 2>&1; [ $? = 1 ] && grep -q -F -- "needs $(flag core-version)" o8b && ok "legacy needs --core-version" || bad "legacy needs core"
 U n8 --from leg --core-version 7.10.0.1 >o8c 2>&1; rc=$?
 F=n8/terraform.tfvars
-[ $rc = 0 ] && grep -q -F 'Written by' $F && [ -f n8/terraform.tfvars.release ] && [ ! -e n8/terraform.tfvars.from-legacy ] && grep -q -F 'terraform import qumulo_filesystem_azure.cluster' $F && ok "legacy: terraform.tfvars written, release example kept, import ID in header" || bad "legacy rc=$rc"
+[ $rc = 0 ] && grep -q -F 'Written by' $F && [ -f n8/terraform.tfvars.release ] && [ ! -e n8/terraform.tfvars.from-legacy ] && grep -q -F "Import ID:           $SUB/legacytest-q1w2e3/legacytest-q1w2e3" $F && ok "legacy: terraform.tfvars written, release example kept, import ID in header" || bad "legacy rc=$rc"
 grep -q 'availability_zones *= \["1", "2", "3"\]' $F && grep -q 'floating_ip_count *= 3' $F && grep -q 'node_count *= 4' $F && grep -q 'subnet_id *= "/subscriptions/1111' $F && grep -q 'vm_type *= "Standard_L8s_v3"' $F && ok "legacy values mapped" || bad "legacy values"
 rm -rf leg-nostate; cp -r leg leg-nostate; rm leg-nostate/terraform.tfstate
 fresh_new n8n; U n8n --from leg-nostate --core-version 7.10.0.1 >o8n 2>&1; [ $? = 1 ] && grep -q -F -- "$(flag legacy-state)" o8n && ok "legacy without state refused" || bad "legacy no state"
