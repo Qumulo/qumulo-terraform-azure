@@ -522,7 +522,8 @@ function Invoke-Tf([string[]]$TfArgs, [switch]$Clean) {
             if ($pass) { continue }
             if ($name -cmatch $TfEnvPattern -or ($OnWindows -and $name -match $TfEnvPattern)) {
                 $saved.Add(@($name, [Environment]::GetEnvironmentVariable($name)))
-                [Environment]::SetEnvironmentVariable($name, $null)
+                # A plain $null becomes an empty string, which .NET 9 (PowerShell 7.5) keeps as a value.
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
             }
         }
         foreach ($name in @('CHECKPOINT_DISABLE', 'TF_IN_AUTOMATION')) {
@@ -545,7 +546,10 @@ function Invoke-Tf([string[]]$TfArgs, [switch]$Clean) {
         $proc.WaitForExit()
         return [pscustomobject]@{ Code = $proc.ExitCode; Out = $outTask.Result; Err = $errTask.Result }
     } finally {
-        foreach ($pair in $saved) { [Environment]::SetEnvironmentVariable([string]$pair[0], $pair[1]) }
+        foreach ($pair in $saved) {
+            if ($null -eq $pair[1]) { $value = [NullString]::Value } else { $value = $pair[1] }
+            [Environment]::SetEnvironmentVariable([string]$pair[0], $value)
+        }
     }
 }
 
