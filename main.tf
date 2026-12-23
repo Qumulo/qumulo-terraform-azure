@@ -69,10 +69,13 @@ locals {
   provisioner_pre_run_hook_files  = local.provisioner_hooks_files_safe.pre_run_files != null ? local.provisioner_hooks_files_safe.pre_run_files : (local.provisioner_hooks_files_safe.pre_run_file == null ? [] : [local.provisioner_hooks_files_safe.pre_run_file])
   provisioner_post_run_hook_files = local.provisioner_hooks_files_safe.post_run_files != null ? local.provisioner_hooks_files_safe.post_run_files : (local.provisioner_hooks_files_safe.post_run_file == null ? [] : [local.provisioner_hooks_files_safe.post_run_file])
 
-  node_pre_run_hook_content         = length(local.node_pre_run_hook_files) == 0 ? null : join("\n", [for f in local.node_pre_run_hook_files : "# --- hooks/${f} ---\n${file("${path.module}/hooks/${f}")}"])
-  node_post_run_hook_content        = length(local.node_post_run_hook_files) == 0 ? null : join("\n", [for f in local.node_post_run_hook_files : "# --- hooks/${f} ---\n${file("${path.module}/hooks/${f}")}"])
-  provisioner_pre_run_hook_content  = length(local.provisioner_pre_run_hook_files) == 0 ? null : join("\n", [for f in local.provisioner_pre_run_hook_files : "# --- hooks/${f} ---\n${file("${path.module}/hooks/${f}")}"])
-  provisioner_post_run_hook_content = length(local.provisioner_post_run_hook_files) == 0 ? null : join("\n", [for f in local.provisioner_post_run_hook_files : "# --- hooks/${f} ---\n${file("${path.module}/hooks/${f}")}"])
+  # Hook files are inlined into a bash boot script, so Windows (CRLF) line endings -- from a
+  # Git for Windows checkout or a Windows editor -- become LF: bash cannot run a script with
+  # carriage returns, and the node would never finish booting.
+  node_pre_run_hook_content         = length(local.node_pre_run_hook_files) == 0 ? null : join("\n", [for f in local.node_pre_run_hook_files : "# --- hooks/${f} ---\n${replace(file("${path.module}/hooks/${f}"), "\r\n", "\n")}"])
+  node_post_run_hook_content        = length(local.node_post_run_hook_files) == 0 ? null : join("\n", [for f in local.node_post_run_hook_files : "# --- hooks/${f} ---\n${replace(file("${path.module}/hooks/${f}"), "\r\n", "\n")}"])
+  provisioner_pre_run_hook_content  = length(local.provisioner_pre_run_hook_files) == 0 ? null : join("\n", [for f in local.provisioner_pre_run_hook_files : "# --- hooks/${f} ---\n${replace(file("${path.module}/hooks/${f}"), "\r\n", "\n")}"])
+  provisioner_post_run_hook_content = length(local.provisioner_post_run_hook_files) == 0 ? null : join("\n", [for f in local.provisioner_post_run_hook_files : "# --- hooks/${f} ---\n${replace(file("${path.module}/hooks/${f}"), "\r\n", "\n")}"])
 
   #Console log tag of each wired hook (hooks/readme.md, "Hook contract"), for hooks-watch.tf.
   hook_watch_tags = distinct([
@@ -161,6 +164,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   networking_mode                         = var.networking_mode
   node_count                              = var.node_count
   node_replacement_when_changed           = var.node_replacement_when_changed
+  node_tags                               = var.node_tags
   nsg_allow_ingress_icmp                  = var.nsg_allow_ingress_icmp
   package_url                             = var.package_url
   persistent_storage_resource_group       = var.persistent_storage_resource_group
@@ -182,12 +186,12 @@ resource "qumulo_filesystem_azure" "cluster" {
   node_hooks = {
     pre_run  = local.node_pre_run_hook_content
     post_run = local.node_post_run_hook_content
-    override = local.node_hooks_files_safe.override_file == null ? null : file("${path.module}/hooks/${local.node_hooks_files_safe.override_file}")
+    override = local.node_hooks_files_safe.override_file == null ? null : replace(file("${path.module}/hooks/${local.node_hooks_files_safe.override_file}"), "\r\n", "\n")
   }
   provisioner_hooks = {
     pre_run  = local.provisioner_pre_run_hook_content
     post_run = local.provisioner_post_run_hook_content
-    override = local.provisioner_hooks_files_safe.override_file == null ? null : file("${path.module}/hooks/${local.provisioner_hooks_files_safe.override_file}")
+    override = local.provisioner_hooks_files_safe.override_file == null ? null : replace(file("${path.module}/hooks/${local.provisioner_hooks_files_safe.override_file}"), "\r\n", "\n")
   }
 
   timeouts {
