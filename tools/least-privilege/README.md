@@ -59,6 +59,13 @@ The `Deployer` roles (the optional ones only when their setting is used)
 belong together on the one principal that runs `terraform`. None of
 them goes on the node or provisioner identity.
 
+With `key_vault_key_id`, use a separate vault for each cluster's key.
+`Qumulo CNQ Deployer Encryption Key` can remove any cluster's access to a key in
+that vault, and a cluster without its key stops. `Qumulo CNQ Deployer Encryption`
+can delete any user-assigned identity in the deployment resource group. See
+**Encryption with your own key** in
+[PERMISSIONS.md](PERMISSIONS.md#optional-grants).
+
 Built-in roles complete each identity:
 
 | Identity | Built-in roles (deployment resource group unless noted) | Wrapper tfvars |

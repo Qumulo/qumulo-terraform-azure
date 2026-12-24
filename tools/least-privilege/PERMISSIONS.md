@@ -667,7 +667,8 @@ executor automatically; in the Portal, add yourself here.)
   copy of the step 3 role containing just
   `Microsoft.Resources/subscriptions/resourceGroups/read`, the
   `Microsoft.Storage` and `Microsoft.KeyVault` blocks (actions and data
-  actions), `Microsoft.Network/networkInterfaces/read`, the
+  actions), `Microsoft.ManagedIdentity/userAssignedIdentities/read` and
+  `/assign/action`, `Microsoft.Network/networkInterfaces/read`, the
   `Microsoft.Network/privateEndpoints` block (including the DNS zone groups),
   and `Microsoft.Authorization/locks/read`, `/write` and `/delete`, and assign it there. The private
   endpoint rights are needed even if you enable no private endpoints: destroy
@@ -686,10 +687,12 @@ executor automatically; in the Portal, add yourself here.)
   more roles for the deployer:
   - On the **deployment resource group**: `Microsoft.Compute/diskEncryptionSets`
     `/read`, `/write`, and `/delete`, and
-    `Microsoft.ManagedIdentity/userAssignedIdentities` `/read`, `/write`,
-    `/delete`, and `/assign/action`. This lets the deployer delete any
-    user-assigned identity in the group, since the storage identity does not
-    exist yet when the role is assigned.
+    `Microsoft.ManagedIdentity/userAssignedIdentities/delete`. The step 3 role
+    already lets the deployer read, create, and assign identities there. The
+    delete right covers every user-assigned identity in the group, because the
+    storage identity does not exist yet when the role is assigned. That includes
+    the node and provisioner identities, and the deployer's own if it is in
+    this group. A running cluster needs its node identity.
   - On the **key's vault**: `Microsoft.KeyVault/vaults/read` and
     `Microsoft.KeyVault/vaults/keys/read`, which the provider uses to check the
     vault and the key before it creates anything, and
@@ -699,6 +702,12 @@ executor automatically; in the Portal, add yourself here.)
     service principal (managed identities count as such). The Terraform here sets
     it. The deployer cannot be limited to the two identities by object ID, since
     they do not exist yet.
+
+  **Use a separate vault for each cluster's key.** The condition limits which
+  roles the deployer can grant and remove on the vault, but not whose. On a
+  shared vault, one cluster's deployer can remove another cluster's access to its
+  key, and that cluster then stops. A separate key in the same vault does not
+  help, because the role assignments are on the vault.
 
   The vault must use Azure role-based access control. Importing an existing
   cluster that uses its own key also needs `Microsoft.KeyVault/vaults/read` on

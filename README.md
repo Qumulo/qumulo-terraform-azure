@@ -280,6 +280,8 @@ The provider checks these requirements when the apply starts, and creates nothin
 
 **Permissions.** The identity that runs Terraform needs to read the vault and the key, and to create and delete role assignments on the vault. The provider uses them to give the cluster's disk encryption set and storage identity access to the key. `tools/least-privilege` grants this when `key_vault_key_id` is set; apply that module before the wrapper.
 
+**Use a separate vault for each cluster's key.** Access to the key is granted on the whole vault, and an identity that can remove role assignments there can remove any cluster's. On a shared vault, a mistake in one deployment can cut another cluster off from its key, and that cluster stops.
+
 **Rotation.** Disks and storage accounts follow the newest version of the key. Rotating it in the vault needs no apply.
 
 **Destroy** removes the disk encryption set, the storage identity, and their role assignments. The vault and the key stay. An adopted cluster keeps its legacy storage identity and that identity's role assignment.

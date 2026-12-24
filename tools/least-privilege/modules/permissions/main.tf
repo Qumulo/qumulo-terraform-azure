@@ -296,16 +296,15 @@ locals {
 
     deployer_encryption = {
       name        = "Qumulo CNQ Deployer Encryption"
-      description = "Manage the disk encryption set and storage identity of a CNQ cluster encrypted with a customer-managed key."
+      description = "Manage the disk encryption set of a CNQ cluster encrypted with a customer-managed key, and delete its storage identity. Use with the Deployer role."
 
       actions = [
         "Microsoft.Compute/diskEncryptionSets/read",
         "Microsoft.Compute/diskEncryptionSets/write",
         "Microsoft.Compute/diskEncryptionSets/delete",
-        "Microsoft.ManagedIdentity/userAssignedIdentities/read",
-        "Microsoft.ManagedIdentity/userAssignedIdentities/write",
+        #Delete only: the Deployer role, always assigned to the same principal at the same scope, reads,
+        #creates, and assigns the storage identity.
         "Microsoft.ManagedIdentity/userAssignedIdentities/delete",
-        "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
       ]
       data_actions = []
     }

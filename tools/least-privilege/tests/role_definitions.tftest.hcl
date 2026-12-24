@@ -445,12 +445,22 @@ run "encryption_roles_grant_exactly_what_the_provider_uses" {
       "Microsoft.Compute/diskEncryptionSets/read",
       "Microsoft.Compute/diskEncryptionSets/write",
       "Microsoft.Compute/diskEncryptionSets/delete",
-      "Microsoft.ManagedIdentity/userAssignedIdentities/read",
-      "Microsoft.ManagedIdentity/userAssignedIdentities/write",
       "Microsoft.ManagedIdentity/userAssignedIdentities/delete",
-      "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
     ])
     error_message = "The encryption role must hold exactly these actions."
+  }
+
+  #The encryption role leaves the other identity rights to the Deployer role, so both must reach the
+  #same principal at the same scope.
+  assert {
+    condition = alltrue([
+      for a in ["read", "write", "assign/action"] :
+      contains(azurerm_role_definition.deployer[0].permissions[0].actions, "Microsoft.ManagedIdentity/userAssignedIdentities/${a}")
+      ]) && (
+      azurerm_role_assignment.deployer_resource_group.scope == azurerm_role_assignment.deployer_encryption[0].scope &&
+      azurerm_role_assignment.deployer_resource_group.principal_id == azurerm_role_assignment.deployer_encryption[0].principal_id
+    )
+    error_message = "The Deployer role must read, create, and assign the storage identity, for the same principal and scope as the encryption role."
   }
 
   assert {

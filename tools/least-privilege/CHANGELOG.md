@@ -101,14 +101,18 @@ only when `persistent_storage_resource_group` is set)
 Key** (new, optional)
 - Created when `key_vault_key_id` is set (inherited from the wrapper, which
   added it in this release). The first lets the deployer create, tag, and
-  delete the cluster's disk encryption set and storage identity. The second is
-  assigned on the key's vault: it reads the vault and the key, and manages role
-  assignments there. A condition limits those assignments to Key Vault Crypto
-  Service Encryption User and Reader, for service principals only.
+  delete the cluster's disk encryption set, and delete its storage identity. The
+  rights to read, create, and assign that identity come from the Deployer role.
+  The second is assigned on the key's vault: it reads the vault and the key, and
+  manages role assignments there. A condition limits those assignments to Key
+  Vault Crypto Service Encryption User and Reader, for service principals only.
+- Use a separate vault for each cluster's key. The condition does not limit whose
+  assignments the deployer can remove, so on a shared vault one cluster's
+  deployer can cut another cluster off from its key.
 - The condition applies even with `constrain_deployer_role_assignments = false`.
 - The first role can delete any user-assigned identity in the deployment
-  resource group: the storage identity does not exist yet when the role is
-  assigned.
+  resource group, including the node, provisioner, and deployer identities that
+  are there: the storage identity does not exist yet when the role is assigned.
 - With shared roles (`role_definitions`), the `role-definitions` set gains two
   roles. A deployment needs them only when it sets `key_vault_key_id`; then
   re-apply the set first and add both keys.
