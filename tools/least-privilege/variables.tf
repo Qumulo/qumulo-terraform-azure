@@ -213,6 +213,18 @@ variable "appconfig_private_dns_zone_id" {
   default     = null
 }
 
+variable "private_link_keyvault_dns_zone_id" {
+  description = "OPTIONAL: Resource ID of the Key Vault privatelink DNS zone the provider registers the endpoint in. Named to match the wrapper variable so the wrapper's terraform.tfvars supplies it directly. Grants the deployer Private DNS Zone Contributor on the zone."
+  type        = string
+  default     = null
+}
+
+variable "private_link_appconfig_dns_zone_id" {
+  description = "OPTIONAL: Resource ID of the App Configuration privatelink DNS zone the provider registers the endpoint in. Named to match the wrapper variable so the wrapper's terraform.tfvars supplies it directly. Grants the deployer Private DNS Zone Contributor on the zone."
+  type        = string
+  default     = null
+}
+
 variable "state_storage_account_id" {
   description = "OPTIONAL: Resource ID of the storage account holding Terraform state (backend \"azurerm\" with use_azuread_auth). Grants the deployer Storage Blob Data Contributor on it."
   type        = string

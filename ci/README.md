@@ -197,8 +197,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
   leftovers check could not run.
 - **Nexus:** a plan that fails with `Could not contact Nexus` is made once more after 30 s, and the
-  second result counts. Its logs are `nexus-retry-<name>` in the log directory; stdout shows only
-  the final result.
+  second result counts. So is a create that fails with a server error of Nexus (HTTP 5xx) while it
+  registers the cluster, after 60 s, when the provider says that nothing was changed. The logs of a
+  second try are `nexus-retry-<name>` in the log directory; stdout shows only the final result.
 - **Logs are private:** the log directory holds subscription, tenant and resource IDs and request
   detail. Never upload it from a public repository; publish only stdout.
 - **Stdout:** every line has the shape `printf '%-14s %s'` of a label and a status (the label padded
@@ -311,7 +312,7 @@ step that made the call instead.
 
 ## `tests/test-nexus-retry.sh`
 
-Tests for the second try of a plan when Nexus did not answer, with fakes of every tool:
+Tests for the second try of a plan or a create when Nexus did not answer, with fakes of every tool:
 
 ```
 ci/tests/test-nexus-retry.sh

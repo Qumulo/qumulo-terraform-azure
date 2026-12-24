@@ -190,7 +190,8 @@ tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
 `persistent_storage_resource_group`, `ns_provision`,
 `ns_resource_group_name`, `custom_image_id`
 (which also supplies the provisioner's image), `ssh_public_key_id`,
-`cluster_node_identity_id`, `provisioner_identity_id`, and the `*_private_dns_zone_id` zones -- are
+`cluster_node_identity_id`, `provisioner_identity_id`, and the `*_private_dns_zone_id` and
+`private_link_*_dns_zone_id` zones -- are
 inherited from the wrapper's
 top-level `terraform.tfvars`: this module declares the same variable names, so
 one file supplies both configurations. Fill in this directory's
