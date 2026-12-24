@@ -201,6 +201,11 @@ Deployer and Deployer Storage)
   `deployer_caller_object_ids` to the members that run Terraform. The plan
   refuses to continue without it.
 
+**Added: DNS zones the provider registers endpoints in**
+- Private DNS Zone Contributor on `private_link_keyvault_dns_zone_id` and
+  `private_link_appconfig_dns_zone_id`, when set. The wrapper's
+  `terraform.tfvars` supplies both.
+
 **Added: Azure SSH key support** (wrapper `ssh_public_key_id`)
 - Qumulo CNQ Deployer gains `Microsoft.Compute/sshPublicKeys/read`.
 - When `ssh_public_key_id` is set, the deployer also gets Reader on that SSH
