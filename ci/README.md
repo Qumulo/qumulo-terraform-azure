@@ -70,7 +70,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   cluster with `deletion_protection = true`, whatever the inputs say. `basic` and `topology` have it,
   `default` does not. The provider then puts a `CanNotDelete` lock on each node VM, each storage account
   and the NeuralSearch VM. The script checks after the create and after every step that exactly these have
-  one, so a node that a step adds must be locked too. As its last change it applies
+  one, so a node that a step adds must be locked too. `rotate-ssh-key` is the exception: a new key
+  replaces the NeuralSearch VM, which the provider refuses while the VM is protected, so the script turns
+  protection off before that step and on again after it. As its last change it applies
   `deletion_protection = false` and checks that no lock is left. The switch and the way back are in the
   same script on purpose: leave `deletion_protection` false in the inputs, because a commit with an older
   script would not turn it off.
@@ -107,7 +109,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   - `nodes=N,zones=Z`: both in one apply, one replacement.
   - `replace`: the wrapper's replace trigger.
   - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
-    replaced. The deployer needs Reader on the new key first.
+    replaced. The deployer needs Reader on the new key first. With `deletion-protection` and
+    NeuralSearch it takes three applies: protection off, the new key, protection on.
   - `vm-type=S`: change `vm_type` to another L-series size, which the provider does as a full
     replacement; fails unless every node VM is a new one of that size and the
     NeuralSearch VM, if there is one, is untouched.
@@ -199,7 +202,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
   | `node-tags-check` | after the create with `start-nodes=N`, and after the step `node-tags`: `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)` (the step only), `FAILED (needs at least 3 nodes)` (the step only), `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
-  | `protection` | with `deletion-protection`: `ok (<n> node VMs, <n> storage accounts, <n> NeuralSearch VMs locked after create)`, `FAILED after create (see locks.txt)`, the same two with `<step>` for `create`; after protection was turned off `ok (no locks left)`, `FAILED (locks left or not readable, see locks.txt)` |
+  | `protection` | with `deletion-protection`: `ok (<n> node VMs, <n> storage accounts, <n> NeuralSearch VMs locked after create)`, `FAILED after create (see locks.txt)`, the same two with `<step>` for `create`; after protection was turned off `ok (no locks left)`, `FAILED (locks left or not readable, see locks.txt)`; `FAILED (could not be turned on again after rotate-ssh-key)` |
   | `protection-off` | with `deletion-protection`: `ok`, `FAILED` for the apply that turns it off; `ok (no locks left before the destroy)`, `not complete (see locks.stderr)` when the script deleted the locks itself |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |

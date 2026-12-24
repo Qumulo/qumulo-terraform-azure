@@ -488,6 +488,19 @@ check_unlocked() { # after protection was turned off: none of this run's locks i
   printf 'left:\n%s\n' "$locks" >>"$log_dir/locks.txt"
   step protection "FAILED (locks left or not readable, see locks.txt)"; result=1
 }
+set_protection() { # $1 true or false, $2 log name: one apply that changes only deletion_protection
+  sed -i '/^deletion_protection *=/d' "$work/step.tfvars"
+  echo "deletion_protection = $1" >>"$work/step.tfvars"
+  tf "$2" apply -no-color -auto-approve "${vars[@]}"
+}
+protection_off() { # $1 log name
+  if set_protection false "$1"; then
+    step protection-off ok
+    check_unlocked
+  else
+    step protection-off FAILED; result=1
+  fi
+}
 drop_locks() { # for a run that ended with protection on: deletes its locks; 3 minutes of tries, up to 7 when every call hangs
   # No apply here: on a half-made or half-changed cluster it would first go on with what failed.
   # With the locks gone, the refresh of the destroy finds protection off.
@@ -946,6 +959,11 @@ for st in "${steps[@]}"; do
       sed -i '/^node_replacement_when_changed *=/d' "$work/step.tfvars"
       echo "node_replacement_when_changed = \"$run_tag-$i\"" >>"$work/step.tfvars" ;;
     rotate-ssh-key)
+      # A new key replaces the NeuralSearch VM, and the provider refuses that while the VM is protected.
+      if [ "$protect" = 1 ] && [ -n "$search_rg" ]; then
+        protection_off "$log-protection-off"
+        [ "$unlocked" = 1 ] || break
+      fi
       az_fresh
       vms_before=$(node_vm_ids)
       sed -i '/^ssh_public_key_id *=/d' "$work/step.tfvars"
@@ -983,7 +1001,12 @@ for st in "${steps[@]}"; do
     tf_plan "$log-replan" -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
-    [ "$protect" = 0 ] || check_locked "$n"
+    if [ "$unlocked" = 1 ]; then   # it was turned off for this step
+      unlocked=0
+      if set_protection true "$log-protection-on"; then check_locked "$n"
+      else step protection "FAILED (could not be turned on again after $n)"; result=1; fi
+    elif [ "$protect" = 1 ]; then check_locked "$n"
+    fi
     case "$st" in
       vm-type=*)
         az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$rg" -node-)"
@@ -1016,16 +1039,7 @@ done
 
 # Protection goes off with an apply of its own, as the wrapper's README tells people to do it. Only when
 # all went well: after a failure this apply would try the failed change again, so finish deletes the locks.
-if [ "$protect" = 1 ] && [ "$result" = 0 ]; then
-  sed -i '/^deletion_protection *=/d' "$work/step.tfvars"
-  echo "deletion_protection = false" >>"$work/step.tfvars"
-  if tf protection-off apply -no-color -auto-approve "${vars[@]}"; then
-    step protection-off ok
-    check_unlocked
-  else
-    step protection-off FAILED; result=1
-  fi
-fi
+[ "$protect" = 0 ] || [ "$result" != 0 ] || protection_off protection-off
 
 completed=1
 exit  # the EXIT trap destroys, checks for leftovers and reports

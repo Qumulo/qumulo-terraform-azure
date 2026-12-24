@@ -81,9 +81,16 @@ case "$1" in
     n=$(grep -c '^apply' "$CASE/terraform")
     cat "$TMPDIR"/*/ci.tfvars "$TMPDIR"/*/step.tfvars >"$CASE/vars.$n"
     on=$(sed -n 's/^deletion_protection *= *//p' "$CASE/vars.$n" | tail -n 1)
+    # A new SSH key replaces the search VM, which the provider refuses while its state says it is protected.
+    key=$(sed -n 's/^ssh_public_key_id *= *//p' "$CASE/vars.$n" | tail -n 1)
+    if [ "$n" != 1 ] && [ "$key" != "$(cat "$CASE/key")" ] && [ "$(cat "$CASE/flag")" = true ]; then
+      echo "Error: NeuralSearch appliance is protected from deletion" >&2; exit 1
+    fi
+    echo "$key" >"$CASE/key"
+    gen=$n; [ ! -e "$CASE/keeps-its-nodes" ] || gen=1
     drop res
     {
-      for i in 1 2 3; do echo "$sub/main/providers/Microsoft.Compute/virtualMachines/lpm3f-1-f7d1nr-node-$n$i"; done
+      for i in 1 2 3; do echo "$sub/main/providers/Microsoft.Compute/virtualMachines/lpm3f-1-f7d1nr-node-$gen$i"; done
       for i in 1 2 3 4 5; do echo "$sub/main/providers/Microsoft.Storage/storageAccounts/lpm3f1f7d1nr$i"; done
       # A create that fails has the cluster and no NeuralSearch VM.
       [ "$n" = 1 ] && [ -e "$CASE/fail-apply" ] && [ "$(cat "$CASE/fail-apply")" = 1 ] \
@@ -160,6 +167,7 @@ run() { # $@ the steps, default deletion-protection; sets out (the lines about p
   env -i PATH="$fakebin:$PATH" CASE="$CASE" TMPDIR="$CASE/tmp" \
     LP_TFVARS=$'resource_group_name = "main"\nfloating_ip_count = 0\ndeletion_protection = '"${inputs:-false}"$'\nns_provision = true' \
     LP_BACKEND='storage_account_name = "abcde"' ARM_CLIENT_ID=$id ARM_TENANT_ID=$id ARM_SUBSCRIPTION_ID=$id \
+    LP_ROTATE_SSH_KEY_ID="/subscriptions/$id/resourceGroups/keys/providers/Microsoft.Compute/sshPublicKeys/second" \
     bash "$script" --auth msi --ref "$(printf 'a%.0s' {1..40})" --run-id 123 --attempt 1 \
     --log-dir "$CASE/log" --owner tester "${args[@]}" >"$CASE/out" 2>"$CASE/err"
   rc=$?
@@ -194,6 +202,32 @@ clean
 new_case after-every-step
 run deletion-protection zones=2 replace
 check stdout "$locked create)"$'\n'"$locked zones-2)"$'\n'"$locked replace)"$'\nprotection-off ok\nprotection ok (no locks left)\ndestroy ok\nRESULT pass' "$(verdict)"
+clean
+
+new_case off-while-the-ssh-key-changes
+: >"$CASE/keeps-its-nodes"
+run deletion-protection rotate-ssh-key zones=2
+check stdout "$locked create)"$'\nprotection-off ok\nprotection ok (no locks left)\n'"$locked rotate-ssh-key)"$'\n'"$locked zones-2)"$'\nprotection-off ok\nprotection ok (no locks left)\ndestroy ok\nRESULT pass' "$(verdict)"
+check "off, the new key, on again" 'false|false|true|true|false' "$(for n in 3 4 5 6 7; do sed -n 's/^deletion_protection *= *//p' "$CASE/vars.$n" | tail -n 1; done | paste -s -d '|')"
+clean
+
+new_case the-ssh-key-change-fails
+echo 4 >"$CASE/fail-apply"
+run deletion-protection rotate-ssh-key
+check stdout "$locked create)"$'\nprotection-off ok\nprotection ok (no locks left)\ndestroy ok\nRESULT fail' "$(verdict)"
+check "protection is not turned on again" 4 "$(grep -c ^apply "$CASE/terraform")"
+clean
+
+new_case protection-cannot-be-turned-on-again
+echo 5 >"$CASE/fail-apply"
+run deletion-protection rotate-ssh-key
+check stdout "$locked create)"$'\nprotection-off ok\nprotection ok (no locks left)\nprotection FAILED (could not be turned on again after rotate-ssh-key)\n'"$dropped"$'\ndestroy ok\nRESULT fail' "$(verdict)"
+clean
+
+new_case interrupted-while-protection-is-turned-on-again
+echo 5 >"$CASE/interrupt"
+run deletion-protection rotate-ssh-key
+check result "$dropped"$'\ndestroy ok\nRESULT not-tested' "$(verdict | tail -n 3)"
 clean
 
 new_case together-with-start-nodes
