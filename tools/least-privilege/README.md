@@ -166,9 +166,28 @@ vault and the key must meet.
    `terraform plan` does not show it. If the create fails because Azure refuses
    access to the key, apply again later.
 
-**While the cluster exists, do not change or remove `key_vault_key_id` here, set
-`adopted_encryption`, or destroy this module.** Each can take away the cluster's
-access to its key, and the cluster then stops. Destroy the cluster first.
+**While the cluster exists, it needs what this module made for the key.** Without
+the set, the identity, and their access to the key, the cluster stops and cannot
+reach its data. So Terraform refuses, with `Instance cannot be destroyed`, any plan
+that deletes or replaces one of them: `terraform destroy`, removing
+`key_vault_key_id`, a key in another vault, or setting `adopted_encryption`. A
+refused plan changes nothing. The refusal does not cover:
+
+- another key in the same vault, which changes the set in place. Do not change
+  `key_vault_key_id` while the cluster exists.
+- a `module` block that calls this module. Removing the block removes the refusal
+  with it, and the next apply deletes everything.
+- changes made outside Terraform, for example in the Portal.
+
+**To destroy this module after the cluster is gone:**
+
+1. Destroy the cluster with the wrapper, and check that nothing else uses the set
+   or the identity.
+2. In this directory, copy `allow_encryption_destroy.tf.example` to
+   `allow_encryption_destroy_override.tf`. That lifts the refusal.
+3. Run `terraform destroy`.
+4. Delete `allow_encryption_destroy_override.tf`, so that the next cluster is
+   protected.
 
 **Clusters adopted from azure-terraform-cnq with their own key.** Leave all three
 values null in the wrapper, and set `adopted_encryption = true` in this

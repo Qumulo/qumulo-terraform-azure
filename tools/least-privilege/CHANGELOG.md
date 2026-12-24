@@ -105,6 +105,10 @@ only when `persistent_storage_resource_group` is set)
   Service Encryption User, and the set Reader too. The new outputs
   `disk_encryption_set_id` and `storage_encryption_identity_id` go into the
   wrapper, and `wrapper_tfvars` includes them.
+- Terraform refuses to delete or replace the set, the identity, or their access to
+  the key, because a running cluster would lose access to its data. To destroy this
+  module after the cluster is gone, see **Encrypting with your own key** in the
+  README.
 - New role Qumulo CNQ Deployer Encryption Key, on the key's vault, with
   `Microsoft.KeyVault/vaults/read` and `/vaults/keys/read`. The provider checks the
   vault and the key before it creates anything. The deployer gets no

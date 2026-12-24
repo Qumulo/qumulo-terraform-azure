@@ -323,6 +323,16 @@ on the key's vault are still there, and no identity that the cluster made holds 
 ci/tests/test-encryption-key.sh
 ```
 
+## `tests/test-encryption-safeguard.sh`
+
+Tests that `tools/least-privilege` refuses to delete the disk encryption set, the storage identity, or
+their access to the key, and that `allow_encryption_destroy.tf.example` lifts the refusal. It needs
+Terraform and downloads the providers, which are mocked: no Azure access.
+
+```sh
+ci/tests/test-encryption-safeguard.sh
+```
+
 ## `tests/test-network-access.sh`
 
 Offline tests of the check that runs after the create: the runner, which is on the cluster's virtual

@@ -634,6 +634,13 @@ resource "azurerm_user_assigned_identity" "storage_encryption" {
   tags                = var.tags
 
   depends_on = [azurerm_resource_group.deployment]
+
+  #A cluster that loses this identity, the set, or their access to the key loses access to its data.
+  #So Terraform refuses every plan that deletes or replaces one of them, whatever caused it. Once the
+  #cluster is destroyed, allow_encryption_destroy.tf.example lifts this; see the README.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 #azapi, because azurerm_disk_encryption_set and azurerm_key_vault_key read the key from the vault
@@ -667,6 +674,11 @@ resource "azapi_resource" "disk_encryption_set" {
       activeKey = { keyUrl = data.azapi_resource.encryption_key[0].output.versioned_url }
     }
   }
+
+  #A running cluster needs this; see storage_encryption.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "storage_encryption_key" {
@@ -676,6 +688,11 @@ resource "azurerm_role_assignment" "storage_encryption_key" {
   role_definition_name             = "Key Vault Crypto Service Encryption User"
   principal_id                     = azurerm_user_assigned_identity.storage_encryption[0].principal_id
   skip_service_principal_aad_check = true
+
+  #A running cluster needs this; see storage_encryption.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "disk_encryption_set_key" {
@@ -685,6 +702,11 @@ resource "azurerm_role_assignment" "disk_encryption_set_key" {
   role_definition_name             = each.value
   principal_id                     = azapi_resource.disk_encryption_set[0].identity[0].principal_id
   skip_service_principal_aad_check = true
+
+  #A running cluster needs this; see storage_encryption.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_role_definition" "deployer_encryption" {

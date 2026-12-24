@@ -163,7 +163,7 @@ variable "key_vault_id" {
 }
 
 variable "key_vault_key_id" {
-  description = "OPTIONAL: The wrapper's key_vault_key_id, the key that encrypts the cluster's disks and storage accounts. When set, this module makes the cluster's disk encryption set and storage identity, gives both access to the key on its vault, and gives the deployer read access to the vault and the key. Do not change or remove it while the cluster exists. Not used with adopted_encryption."
+  description = "OPTIONAL: The wrapper's key_vault_key_id, the key that encrypts the cluster's disks and storage accounts. When set, this module makes the cluster's disk encryption set and storage identity, gives both access to the key on its vault, and gives the deployer read access to the vault and the key. Do not change or remove it while the cluster exists; Terraform refuses a change that would delete what the cluster uses. Not used with adopted_encryption."
   type        = string
   default     = null
 
