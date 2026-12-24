@@ -32,13 +32,14 @@ resource "qumulo_neuralsearch_azure" "search" {
   count    = var.ns_provision ? 1 : 0
   provider = qumulo
 
-  allow_cidrs         = var.ns_allow_cidrs
-  cluster_reference   = qumulo_filesystem_azure.cluster.cluster_reference
-  deletion_protection = var.deletion_protection
-  resource_group_name = var.ns_resource_group_name
-  ssh_public_key      = local.ssh_public_key
-  tags                = var.tags
-  vm_type             = var.ns_vm_type
+  allow_cidrs            = var.ns_allow_cidrs
+  cluster_reference      = qumulo_filesystem_azure.cluster.cluster_reference
+  deletion_protection    = var.deletion_protection
+  disk_encryption_set_id = var.disk_encryption_set_id
+  resource_group_name    = var.ns_resource_group_name
+  ssh_public_key         = local.ssh_public_key
+  tags                   = var.tags
+  vm_type                = var.ns_vm_type
 
   timeouts {
     create = "${tostring(coalesce(var.provider_create_timeout_minutes, var.provider_timeout_minutes))}m"

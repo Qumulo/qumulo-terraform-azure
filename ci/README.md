@@ -316,7 +316,7 @@ ci/tests/test-nexus-retry.sh
 ## `tests/test-encryption-key.sh`
 
 Offline tests of the two checks that run when the inputs set `key_vault_key_id`. After the create and
-after each step, every disk uses the supplied disk encryption set, and every storage account uses the
+after each step, every disk, the NeuralSearch VM's included, uses the supplied disk encryption set, and every storage account uses the
 key through the supplied identity. After the destroy, the set, the identity and their role assignments
 on the key's vault are still there, and no identity that the cluster made holds a role on it.
 

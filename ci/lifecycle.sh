@@ -740,24 +740,28 @@ check_resize() { # $1 step, $2 VMs before, $3 VMs after; for ns-vm-type also $4 
   printf '%s\nbefore:\n%s\nafter:\n%s\nnodes before:\n%s\nnodes after:\n%s\n' "$1" "$2" "$3" "${4-}" "${5-}" >>"$log_dir/resize-vms.txt"
 }
 check_encryption_key() { # $1 step label: every disk uses the supplied set, and every storage account the key through the supplied identity
-  local vault key set disks accounts nodes log="$log_dir/encryption-key.txt"
+  local vault key set group list disks='' accounts nodes read_disks=1 log="$log_dir/encryption-key.txt"
   [ -n "$key_id" ] || return 0
   az_fresh
   key=${key_id##*/} vault=${key_id%/keys/*}; vault=${vault##*/}
   # The key's address in Azure, "https://<vault>.<suffix>/keys/<key>[/<version>]", in lower case.
   # The provider keeps Microsoft-managed keys on the package storage account of an air-gapped
-  # deployment, named after the deployment and its random suffix, without hyphens. The NeuralSearch disk, which has
-  # them too, is in another resource group.
+  # deployment, named after the deployment and its random suffix, without hyphens.
   nodes=$(node_vm_ids | grep -c .)
-  if ! set=$(timeout 300 az disk-encryption-set show --ids "$set_id" -o json 2>>"$log_dir/encryption-key.stderr" \
+  for group in "$rg" ${search_rg:+"$search_rg"}; do # the NeuralSearch VM is in a group of its own
+    list=$(timeout 300 az disk list -g "$group" -o json 2>>"$log_dir/encryption-key.stderr" \
+      | jq -r --arg p "$name-" '
+          .[] | (.managedBy // "" | split("/") | last // "") as $vm | select($vm | startswith($p))
+          | "\($vm) \(.name) \(.encryption.diskEncryptionSetId // "-" | ascii_downcase)"' 2>>"$log_dir/encryption-key.stderr") \
+      && [ -n "$list" ] || read_disks=0
+    disks+=${disks:+$'\n'}$list
+  done
+  if [ "$read_disks" = 0 ] \
+    || ! set=$(timeout 300 az disk-encryption-set show --ids "$set_id" -o json 2>>"$log_dir/encryption-key.stderr" \
       | jq -r --arg want "https://$vault." --arg key "/keys/$key" '
           (.activeKey.keyUrl // "" | ascii_downcase) as $url
           | select(($url | startswith($want | ascii_downcase)) and ($url + "/" | contains(($key | ascii_downcase) + "/")))
           | .id | ascii_downcase' 2>>"$log_dir/encryption-key.stderr") \
-    || ! disks=$(timeout 300 az disk list -g "$rg" -o json 2>>"$log_dir/encryption-key.stderr" \
-      | jq -r --arg p "$name-" '
-          .[] | (.managedBy // "" | split("/") | last // "") as $vm | select($vm | startswith($p))
-          | "\($vm) \(.name) \(.encryption.diskEncryptionSetId // "-" | ascii_downcase)"' 2>>"$log_dir/encryption-key.stderr") \
     || ! accounts=$(timeout 300 az storage account list -g "$rg" -o json 2>>"$log_dir/encryption-key.stderr" \
       | jq -r --arg t "$run_tag" --arg skip "^${name//-/}[a-z0-9]{6}stg$" '
           .[] | select(.tags.ci_run == $t and (.name | test($skip) | not)) | .encryption

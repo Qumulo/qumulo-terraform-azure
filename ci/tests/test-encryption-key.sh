@@ -32,6 +32,7 @@ case "$*" in
   "disk-encryption-set list "*"[?starts_with(name, 'lpm3f-1-')].identity.principalId"*) answer own-sets ;;
   "disk-encryption-set show --ids $SET_ID --query identity.principalId -o tsv") answer set-principal ;;
   "disk-encryption-set show --ids $SET_ID -o json") answer set ;;
+  "disk list -g main-search "*) answer search-disks ;;
   "disk list "*) answer disks ;;
   "storage account list "*) answer accounts ;;
   "identity list "*"[?starts_with(name, 'lpm3f-1-')].principalId"*) answer own-identities ;;
@@ -197,6 +198,24 @@ new_case accounts-not-checked
   account other Microsoft.Storage '' 999-1-m; } | jq -s . >"$CASE/accounts"
 run
 check stdout "$created"$'\n'"$kept"$'\nRESULT pass' "$out"
+
+# The NeuralSearch VM is in a resource group of its own.
+search=$'\nns_provision = true'
+new_case search-disk
+disk "$d-search" os "${set_id^^}" | jq -s . >"$CASE/search-disks"
+keys+=$search run
+check stdout "encryption-key ok (7 disks, 2 storage accounts)"$'\n'"$kept"$'\nRESULT pass' "$out"; check exit 0 "$rc"
+
+new_case search-disk-without-the-set
+disk "$d-search" os "" | jq -s . >"$CASE/search-disks"
+keys+=$search run
+check stdout "$(bad 'disks, see encryption-key.txt')" "$out"; check exit 1 "$rc"
+
+for answer in '[]' FAIL; do
+  new_case "search-disk-$answer"; echo "$answer" >"$CASE/search-disks"
+  keys+=$search run
+  check stdout "$(bad 'could not be read')" "$out"
+done
 
 for f in disks accounts; do
   new_case "$f-empty"; echo '[]' >"$CASE/$f"

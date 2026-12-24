@@ -345,7 +345,7 @@ variable "disable_public_network_access_post_deploy" {
 }
 
 variable "disk_encryption_set_id" {
-  description = "OPTIONAL: Resource ID of the disk encryption set that encrypts every node disk and the provisioner's disk with the key in key_vault_key_id. Required with that key, and set only with it. It cannot be added or changed after the first apply. tools/least-privilege makes the set and prints its ID. See the README."
+  description = "OPTIONAL: Resource ID of the disk encryption set that encrypts every node disk, the provisioner's disk, and the NeuralSearch appliance's disk with the key in key_vault_key_id. Required with that key, and set only with it. It cannot be added or changed after the first apply. tools/least-privilege makes the set and prints its ID. See the README."
   type        = string
   default     = null
   nullable    = true
@@ -394,7 +394,7 @@ variable "key_vault_id" {
 }
 
 variable "key_vault_key_id" {
-  description = "OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it together with disk_encryption_set_id and storage_encryption_identity_id, before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave all three null. Separate from key_vault_id, the vault that holds the cluster's secrets. See the README."
+  description = "OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, the NeuralSearch appliance's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it together with disk_encryption_set_id and storage_encryption_identity_id, before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave all three null. Separate from key_vault_id, the vault that holds the cluster's secrets. See the README."
   type        = string
   default     = null
   nullable    = true
