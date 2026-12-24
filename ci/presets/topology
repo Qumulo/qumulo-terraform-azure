@@ -1,7 +1,10 @@
-nodes=3
+start-nodes=3
+deletion-protection
 rotate-ssh-key
 node-tags
 zones=1,2,3
 zones=1
 nodes=1
+# Only while there is one node: old and new nodes exist side by side, and three of each would be too many vCPUs.
 vm-type=Standard_L16s_v4
+nodes=3
