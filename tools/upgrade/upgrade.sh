@@ -1538,7 +1538,10 @@ elif [ "$is_legacy" = 1 ]; then
   say "If it does, it first deletes the legacy module's provisioner VM with its disk and network interface, and it"
   say "creates a Log Analytics workspace, a data collection endpoint, and a data collection rule for the provisioner's"
   say "log. The plan shows neither, and still says 0 to destroy."
-  say "Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources."
+  say "The cluster can pause for several seconds near the end of the first apply (about 10 in one test)."
+  say "Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources,"
+  say "so it would delete them, Key Vault included. Once a plan in the new checkout shows no changes, move the legacy"
+  say "state, and that of persistent-storage/, to an archive outside the legacy checkout."
 else
   say "Done. Next, in $new: terraform init, then terraform plan. Read the plan before applying: a"
   say "change to vm_type, availability_zones or the image replaces nodes even though the plan calls it"

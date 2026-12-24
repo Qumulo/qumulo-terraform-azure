@@ -62,7 +62,10 @@ The first apply registers the cluster with Nexus if it isn't registered yet, and
 If it does, it first deletes the legacy module's provisioner VM with its disk and network interface, and it
 creates a Log Analytics workspace, a data collection endpoint, and a data collection rule for the provisioner's
 log. The plan shows neither, and still says 0 to destroy.
-Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources.
+The cluster can pause for several seconds near the end of the first apply (about 10 in one test).
+Never run terraform destroy in the legacy checkout afterwards: its state still lists this cluster's resources,
+so it would delete them, Key Vault included. Once a plan in the new checkout shows no changes, move the legacy
+state, and that of persistent-storage/, to an archive outside the legacy checkout.
 STEPS
 chk "import steps end the run" diff steps2 <(tr -d '\r' <o2 | tail -n "$(wc -l <steps2)")
 chk "decided values: networking_mode, deletion_protection" eval 'is $F networking_mode "\"qumulo_managed\"" && is $F deletion_protection false'
