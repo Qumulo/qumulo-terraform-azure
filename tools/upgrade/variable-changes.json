@@ -377,6 +377,8 @@
           "ssh_public_key_id": { "type": "string", "default": "null" },
           "cluster_node_identity_id": { "type": "string", "default": "null" },
           "provisioner_identity_id": { "type": "string", "default": "null" },
+          "private_link_appconfig_dns_zone_id": { "type": "string", "default": "null" },
+          "private_link_keyvault_dns_zone_id": { "type": "string", "default": "null" },
           "role_definitions": { "type": "map(string)", "default": "null" }
         }
       }
