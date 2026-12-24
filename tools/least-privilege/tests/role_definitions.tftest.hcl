@@ -368,3 +368,58 @@ run "neuralsearch_existing_group_in_another_region_is_refused" {
 
   expect_failures = [data.azurerm_resource_group.search]
 }
+
+run "neuralprotect_off_adds_nothing" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_resource_group.protect) == 0 && length(azurerm_role_assignment.deployer_protect) == 0
+    error_message = "Without np_provision the module must not touch a NeuralProtect resource group."
+  }
+}
+
+run "neuralprotect_grants_the_deployer_its_group" {
+  command = plan
+
+  variables {
+    np_provision = true
+  }
+
+  override_resource {
+    target          = azurerm_resource_group.protect
+    override_during = plan
+    values          = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-rg-td" }
+  }
+
+  assert {
+    condition     = azurerm_resource_group.protect[0].name == "cnq-rg-td" && endswith(azurerm_role_assignment.deployer_protect[0].scope, "/cnq-rg-td")
+    error_message = "The deployer must hold its role on the group with the provider's default name."
+  }
+
+  assert {
+    condition     = strcontains(azurerm_role_assignment.deployer_protect[0].condition, "4633458b-17de-408a-b874-0445c86b69e6") && !strcontains(azurerm_role_assignment.deployer_protect[0].condition, "516239f1-63e1-4d78-a4de-a74fb236a071")
+    error_message = "On the NeuralProtect group the deployer may assign only Key Vault Secrets User."
+  }
+
+  assert {
+    condition     = !strcontains(azurerm_role_assignment.deployer_resource_group.condition, "4633458b-17de-408a-b874-0445c86b69e6")
+    error_message = "NeuralProtect must not widen the condition on the deployment resource group."
+  }
+
+  assert {
+    condition     = length(azurerm_role_definition.deployer[0].assignable_scopes) == 2
+    error_message = "The Deployer role must be assignable on the NeuralProtect group."
+  }
+}
+
+run "neuralprotect_and_neuralsearch_groups_must_differ" {
+  command = plan
+
+  variables {
+    np_provision           = true
+    ns_provision           = true
+    np_resource_group_name = "cnq-rg-search"
+  }
+
+  expect_failures = [var.np_resource_group_name]
+}

@@ -51,6 +51,7 @@ output "wrapper_tfvars" {
     },
     var.key_vault_id == null ? {} : { key_vault_id = var.key_vault_id },
     var.ssh_public_key_id == null ? {} : { ssh_public_key_id = var.ssh_public_key_id },
+    var.np_provision && var.np_resource_group_name != null ? { np_resource_group_name = var.np_resource_group_name } : {},
     var.ns_provision && var.ns_resource_group_name != null ? { ns_resource_group_name = var.ns_resource_group_name } : {},
   )
 }

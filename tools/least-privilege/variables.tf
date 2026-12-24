@@ -125,6 +125,42 @@ variable "deletion_protection" {
   default     = false
 }
 
+variable "np_provision" {
+  description = "The wrapper's np_provision. When true, the deployer also gets the Qumulo CNQ Deployer role on the NeuralProtect appliance's resource group (see np_resource_group_name and create_np_resource_group)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "np_resource_group_name" {
+  description = "OPTIONAL: The wrapper's np_resource_group_name, the NeuralProtect appliance's resource group. Null means the provider's default, <resource_group_name>-td. Used only when np_provision is true."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.np_resource_group_name == null || (can(regex("^[a-zA-Z0-9._()-]{1,90}$", var.np_resource_group_name)) && !endswith(coalesce(var.np_resource_group_name, "-"), "."))
+    error_message = "np_resource_group_name must be a valid Azure resource group name: 1-90 characters of letters, digits, periods, underscores, hyphens, or parentheses, not ending in a period."
+  }
+
+  validation {
+    condition     = lower(coalesce(var.np_resource_group_name, "-")) != lower(var.resource_group_name)
+    error_message = "np_resource_group_name must not be the cluster's resource_group_name: that group must stay dedicated to the cluster."
+  }
+
+  validation {
+    condition     = !(var.np_provision && var.ns_provision) || lower(coalesce(var.np_resource_group_name, "${var.resource_group_name}-td")) != lower(coalesce(var.ns_resource_group_name, "${var.resource_group_name}-search"))
+    error_message = "np_resource_group_name and ns_resource_group_name must be different resource groups."
+  }
+}
+
+variable "create_np_resource_group" {
+  description = "OPTIONAL: Create the NeuralProtect appliance's resource group here (true) or reference one that already exists (false). Null follows create_resource_group."
+  type        = bool
+  default     = null
+  nullable    = true
+}
+
 variable "ns_provision" {
   description = "The wrapper's ns_provision. When true, the deployer also gets the Qumulo CNQ Deployer role on the NeuralSearch appliance's resource group (see ns_resource_group_name and create_ns_resource_group)."
   type        = bool
