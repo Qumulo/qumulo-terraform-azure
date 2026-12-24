@@ -27,7 +27,15 @@
 #                         request head is on a branch only)
 #   --wait-lock-minutes N how long to wait for the apply lock (0-360, default 0: one try)
 #   The named step lists in ci/presets/ (one --step value per line) are what workflows pass.
-#   Each --step applies one change after the tag edit, in order, and re-plans after it:
+#   Two values are no steps but say how the cluster starts. They must come first, in this order:
+#     start-nodes=N    create the cluster with N nodes (3-24) in place of the inputs' node_count, with a
+#                      made-up cluster_fqdn and, for every node VM, its own value of one tag
+#                      (node_tags). Checked after the create. Without it the inputs decide.
+#     deletion-protection
+#                      create the cluster with deletion_protection on, whatever the inputs say. The
+#                      locks are checked after the create and after every step. A short apply turns it
+#                      off just before the destroy. A run that ends earlier deletes its locks itself.
+#   Each other --step applies one change after the tag edit, in order, and re-plans after it:
 #     nodes=N          node_count N (1 or 3-24): a scale, or part of a replacement with zones=
 #     zones=1,2,3      availability_zones (a full replacement)
 #     nodes=N,zones=Z  both in one apply (one replacement)
@@ -40,7 +48,7 @@
 #                      in that size and no node VM changed. Skipped, and said so, when the inputs leave ns_provision off
 #     node-tags        give every node VM its own value of one tag (node_tags) and every other resource
 #                      a shared value; fails unless Azure shows exactly that and no node VM was replaced
-#                      (needs at least 3 nodes, so put it after nodes=3)
+#                      (needs at least 3 nodes)
 #     hold=M           keep the cluster up M minutes (1-60), counting floating IPs every 30 s; fails
 #                      if any count falls short. An admin can change the grants meanwhile (e.g. move
 #                      the deployment onto shared role definitions) and the later steps run under them
@@ -49,6 +57,8 @@
 #   After create and after every step, the floating IPs attached to the node NICs are counted and
 #   must equal floating_ip_count: qfsd moves them with the node identity at run time, so a missing
 #   Cluster Node grant shows up there, not in Terraform's logs.
+#   When LP_TFVARS turns on a create_*_private_endpoint, the endpoints and their DNS are checked after
+#   the create, the tag edit and every step, and the DNS zones in LP_TFVARS must be empty at the end.
 #
 # The lane (m for msi, o for oidc) is part of the deployment name, the ci_run tag and the state key,
 # so runs never share names, tags or state. They do share the fixed resource group, which takes one
@@ -93,7 +103,7 @@ set -uo pipefail
 main() {
 repo="https://github.com/Qumulo/qumulo-terraform-azure.git"
 auth="" ref="" run_id="" attempt="" log_dir="" owner="" provider_version="" require_merged=0 wait_lock=0
-steps=()
+steps=() start_nodes="" protect=0
 
 die() { echo "lifecycle: $*" >&2; exit 3; }
 while [ $# -gt 0 ]; do
@@ -121,7 +131,16 @@ done
 [[ "$attempt" =~ ^[1-9][0-9]{0,2}$ ]] || die "--attempt must be a number without leading zeros"
 [[ "$owner" =~ ^[a-z0-9._-]{1,64}$ ]] || die "--owner must be a lowercase tag value"
 [ -z "$provider_version" ] || [[ "$provider_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--provider-version must be X.Y.Z"
+# start-nodes and deletion-protection are part of the create, not steps: they are taken off the list here.
+if [[ "${steps[0]:-}" == start-nodes=* ]]; then
+  start_nodes=${steps[0]#*=}
+  [[ "$start_nodes" =~ ^([3-9]|1[0-9]|2[0-4])$ ]] || die "--step start-nodes=N needs 3 to 24 nodes (got ${steps[0]})"
+  steps=("${steps[@]:1}")
+fi
+if [ "${steps[0]:-}" = deletion-protection ]; then protect=1; steps=("${steps[@]:1}"); fi
 for st in "${steps[@]}"; do
+  [[ "$st" != start-nodes* ]] || die "--step start-nodes=N must come once, before every other step"
+  [ "$st" != deletion-protection ] || die "--step deletion-protection must come once, first or right after start-nodes=N"
   [[ "$st" =~ ^(replace|rotate-ssh-key|node-tags|float-reattach|vm-type=Standard_L[0-9]{1,3}[a-z]{1,4}_v[0-9]|ns-vm-type=Standard_D[0-9]{1,3}[a-z]{1,4}_v[0-9]|hold=([1-9]|[1-5][0-9]|60)|nodes=(1|[3-9]|1[0-9]|2[0-4])|zones=[1-3](,[1-3]){0,2}|nodes=(1|[3-9]|1[0-9]|2[0-4]),zones=[1-3](,[1-3]){0,2})$ ]] \
     || die "--step must be replace, rotate-ssh-key, node-tags, hold=M, float-reattach, vm-type=S, ns-vm-type=S, nodes=N, zones=Z or nodes=N,zones=Z (got $st)"
   if [ "$st" = rotate-ssh-key ]; then
@@ -147,7 +166,8 @@ rg=$(tfvar resource_group_name)
 storage_rg=$(tfvar persistent_storage_resource_group)
 # The NeuralSearch appliance is in ns_resource_group_name, by default <resource group>-search.
 search_rg=""
-if printf '%s\n' "$LP_TFVARS" | grep -E '^[[:space:]]*ns_provision[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$' >/dev/null; then
+tfvar_on() { printf '%s\n' "$LP_TFVARS" | grep -E "^[[:space:]]*$1[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?\$" >/dev/null; }
+if tfvar_on ns_provision; then
   search_rg=$(tfvar ns_resource_group_name); search_rg=${search_rg:-$rg-search}
 fi
 [[ "$rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has no valid resource_group_name"
@@ -155,6 +175,21 @@ fi
 [ -z "$search_rg" ] || [[ "$search_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid ns_resource_group_name"
 want_floats=$(printf '%s\n' "$LP_TFVARS" | sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' | tail -1)
 want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
+# The services that get private endpoints, and the DNS zones that must be empty again after the destroy.
+pe_services=() dns_zones=()
+for service in storage keyvault appconfig; do
+  ! tfvar_on "create_${service}_private_endpoint" || pe_services+=("$service")
+done
+if [ "${#pe_services[@]}" -gt 0 ]; then
+  for key in {blob,keyvault,appconfig}_private_dns_zone_id private_link_{keyvault,appconfig}_dns_zone_id; do
+    zone=$(tfvar "$key")
+    [ -n "$zone" ] || continue
+    [[ "$zone" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Network/privateDnsZones/[A-Za-z0-9.-]+$ ]] \
+      || die "LP_TFVARS has an invalid $key"
+    dns_zones+=("$zone")
+  done
+  command -v getent >/dev/null || die "getent is not installed"
+fi
 [[ "${ARM_CLIENT_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && [[ "${ARM_TENANT_ID:-}" =~ ^[0-9a-f-]{36}$ ]] && [[ "${ARM_SUBSCRIPTION_ID:-}" =~ ^[0-9a-f-]{36}$ ]] \
   || die "ARM_CLIENT_ID, ARM_TENANT_ID and ARM_SUBSCRIPTION_ID must be GUIDs"
 if [ "$auth" = oidc ]; then
@@ -308,6 +343,12 @@ terraform {
 EOF
 fi
 
+# The tag that node_tags gives each node VM its own value of; every other resource gets this one value.
+# Empty: the tag is not set.
+window=""
+node_tags_line() { # $1 prefix of the values; 24 of them, so a later nodes= step needs no longer list
+  echo "node_tags = { ci_window = [$(seq -s ', ' -f "\"$1-%g\"" 1 24)] }"
+}
 write_vars() { # $1: an extra tag line, or empty. At most 14 tags: Key Vault caps objects at 15.
   {
     printf '%s\n' "$LP_TFVARS"
@@ -321,11 +362,13 @@ tags = {
   owner        = "$owner"
   purpose      = "least-privilege-ci"
   long_running = "false"
+  ${window:+ci_window    = \"$window\"}
   $1
 }
 EOF
   } >"$work/ci.tfvars"
 }
+[ -z "$start_nodes" ] || window="start-shared"
 write_vars ""
 
 # One Terraform command: provider log and stderr per step, moved into the log directory and hashed
@@ -366,7 +409,16 @@ tf_plan() { # $1 log name, rest: terraform plan arguments
 }
 vars=(-var-file="$work/ci.tfvars")
 # Optional steps change one setting each through a second file, which outranks the first.
+# The settings of start-nodes are in it from the create on.
 : >"$work/step.tfvars"
+if [ -n "$start_nodes" ]; then
+  # The node-tags step sets other values than these, so that it changes something.
+  { echo "node_count = $start_nodes"; node_tags_line start; } >"$work/step.tfvars"
+  # The cluster answers DNS queries for this name with its floating IPs, so it needs some. Nobody owns
+  # a name under example.com, and nothing looks it up.
+  [ "$want_floats" = 0 ] || echo "cluster_fqdn = \"$name.example.com\"" >>"$work/step.tfvars"
+fi
+[ "$protect" = 0 ] || echo "deletion_protection = true" >>"$work/step.tfvars"
 vars+=(-var-file="$work/step.tfvars")
 
 # --- Destroy and leak check, whatever happened before ---------------------------------------------
@@ -402,6 +454,133 @@ check_group() { # $1 resource group: anything tagged with this run attempt, or n
     step leftovers "none in the $label group"
   fi
 }
+check_zones() { # with private endpoints: only what Azure and the CI made themselves is left in the DNS zones
+  local az_log=leftovers.stderr zone sub g n records links left unread
+  [ "${#dns_zones[@]}" -gt 0 ] || return 0
+  while :; do
+    left="" unread=0
+    for zone in "${dns_zones[@]}"; do
+      IFS=/ read -r _ _ sub _ g _ _ _ n <<<"$zone"
+      # Azure makes the SOA record with the zone, so a listing without it is not a real one.
+      if records=$(az_short network private-dns record-set list --subscription "$sub" -g "$g" -z "$n" --query "[].[type, name]" -o tsv) \
+        && grep -q $'/SOA\t' <<<"$records" \
+        && links=$(az_short network private-dns link vnet list --subscription "$sub" -g "$g" -z "$n" --query "[?name!='ci-prelink'].[type, name]" -o tsv); then
+        # The CI links a zone before the run when the provider writes its records: ci-prelink, which stays.
+        left+=$(printf '%s\n' "$records" "$links" | awk -v z="$n" 'NF && !/\/SOA\t/ { print z "\t" $0 }')$'\n'
+      else
+        unread=1
+      fi
+    done
+    left=$(grep . <<<"$left")
+    [ "$unread" = 1 ] || [ -n "$left" ] || { step leftovers "none in the DNS zones"; return; }
+    [ "$(date +%s)" -lt "$list_until" ] || break
+    sleep 30
+  done
+  leak=1
+  [ -z "$left" ] || printf '%s\n' "$left" >>"$log_dir/leftovers.tsv"
+  if [ "$unread" = 1 ]; then
+    step leftovers "UNKNOWN in the DNS zones (listing failed)"
+  else
+    step leftovers "FOUND $(printf '%s\n' "$left" | wc -l) in the DNS zones (see leftovers.tsv)"
+  fi
+}
+# --- Deletion protection -------------------------------------------------------------------------
+# The provider puts a CanNotDelete lock on each node VM, each storage account and the NeuralSearch VM.
+# It refuses a destroy while its state says deletion_protection = true, and the refresh writes true
+# there when every one of these resources has its lock. Before it deletes a resource, it removes that
+# resource's lock itself, so only this value in the state can stop the destroy.
+unlocked=0   # set once protection is off and no lock is left
+# INT and TERM are ignored during the cleanup, and az inherits that, so a call that hangs is killed.
+# A caller sets az_log to have the errors in another file.
+az_short() { timeout -k 5 60 az "$@" 2>>"$log_dir/${az_log:-locks.stderr}"; }
+own_locks() { # the ids of the provider's locks on this run's VMs and storage accounts, in small letters
+  # A group that can't be listed makes this fail, but the locks of the others are still printed.
+  local g ids rc=0 end='/providers/microsoft\.authorization/locks/qumulo-deletion-protection$'
+  for g in "$rg" ${storage_rg:+"$storage_rg"} ${search_rg:+"$search_rg"}; do
+    if ids=$(az_short lock list -g "$g" --query "[?name=='qumulo-deletion-protection'].id" -o tsv); then
+      # The provider adds six random characters to the name, and the storage accounts have no hyphens.
+      printf '%s\n' "${ids,,}" | grep -E "/virtualmachines/$name-[^/]+$end|/storageaccounts/${name//-/}[a-z0-9]{6}([0-9]+|diag)$end"
+    elif [ "$g" != "$search_rg" ] || [ "$(az_short group exists -n "$g")" != false ]; then
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+check_locked() { # $1 step label: every resource that must have a lock has one, and nothing else of this run does
+  local try nodes stores search locks want
+  for try in {1..7}; do   # Azure's lists lag, so give them 2 minutes
+    [ "$try" = 1 ] || sleep 20
+    az_fresh
+    nodes=$(az_short vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].id" -o tsv) || continue
+    stores=$(az_short storage account list -g "${storage_rg:-$rg}" --query "[?tags.ci_run=='$run_tag'].id" -o tsv) || continue
+    search=""
+    [ -z "$search_rg" ] || search=$(az_short vm list -g "$search_rg" --query "[?starts_with(name, '$name-') && contains(name, '-search')].id" -o tsv) || continue
+    locks=$(own_locks) || continue
+    # A listing without read rights comes back empty, so each kind must show something.
+    if [ -z "$nodes" ] || [ -z "$stores" ] || { [ -n "$search_rg" ] && [ -z "$search" ]; }; then continue; fi
+    want=$(printf '%s\n' "$nodes" "$stores" "$search" | grep . | sed 's|$|/providers/microsoft.authorization/locks/qumulo-deletion-protection|')
+    [ "$(sort <<<"${want,,}")" != "$(sort <<<"$locks")" ] || {
+      step protection "ok ($(grep -c . <<<"$nodes") node VMs, $(grep -c . <<<"$stores") storage accounts, $(grep -c . <<<"$search") NeuralSearch VMs locked after $1)"
+      return
+    }
+  done
+  printf 'after %s\nwant:\n%s\ngot:\n%s\n' "$1" "${want-}" "${locks-}" >>"$log_dir/locks.txt"
+  step protection "FAILED after $1 (see locks.txt)"; result=1
+}
+check_unlocked() { # after protection was turned off: none of this run's locks is left
+  local try locks=""
+  for try in {1..7}; do
+    [ "$try" = 1 ] || sleep 20
+    az_fresh
+    locks=$(own_locks) && [ -z "$locks" ] && { unlocked=1; step protection "ok (no locks left)"; return; }
+  done
+  printf 'left:\n%s\n' "$locks" >>"$log_dir/locks.txt"
+  step protection "FAILED (locks left or not readable, see locks.txt)"; result=1
+}
+set_protection() { # $1 true or false, $2 log name: one apply that changes only deletion_protection
+  sed -i '/^deletion_protection *=/d' "$work/step.tfvars"
+  echo "deletion_protection = $1" >>"$work/step.tfvars"
+  tf "$2" apply -no-color -auto-approve "${vars[@]}"
+}
+protection_off() { # $1 log name
+  if set_protection false "$1"; then
+    step protection-off ok
+    check_unlocked
+  else
+    step protection-off FAILED; result=1
+  fi
+}
+drop_locks() { # for a run that ended with protection on: deletes its locks; 3 minutes of tries, up to 7 when every call hangs
+  # No apply here: on a half-made or half-changed cluster it would first go on with what failed.
+  # With the locks gone, the refresh of the destroy finds protection off.
+  local end id ids
+  end=$(( $(date +%s) + 180 ))
+  while :; do
+    ids=$(own_locks) && [ -z "$ids" ] && { unlocked=1; step protection-off "ok (no locks left before the destroy)"; return; }
+    for id in $ids; do
+      [ "$(date +%s)" -lt "$end" ] || break
+      # "az lock delete" first lists the locks of the whole subscription, which the deployer may not read.
+      az_short rest --method delete --url "$id?api-version=2016-09-01" >/dev/null || true
+    done
+    [ "$(date +%s)" -lt "$end" ] || break
+    sleep 10
+  done
+  step protection-off "not complete (see locks.stderr)"
+}
+clear_protection() { # writes deletion_protection = false into the state, where it is true
+  # Needed when the refresh can't read the locks: it then keeps true, for example on a cluster without
+  # its key vault, and no apply can change that. The provider removes the real locks as it deletes.
+  # The state holds secrets, so it stays in the work directory.
+  local state="$work/state.json"
+  # shellcheck disable=SC2016  # a jq program
+  local flags='(.resources[]? | select(.type == "qumulo_filesystem_azure" or .type == "qumulo_neuralsearch_azure")
+    | .instances[]?.attributes | select(.deletion_protection == true) | .deletion_protection)'
+  timeout -k 5 120 setsid -w terraform state pull >"$state" 2>>"$log_dir/locks.stderr" </dev/null \
+    && jq -e "[$flags] | length > 0" "$state" >/dev/null 2>>"$log_dir/locks.stderr" \
+    && jq "$flags = false | .serial += 1" "$state" >"$state.new" 2>>"$log_dir/locks.stderr" \
+    && timeout -k 5 120 setsid -w terraform state push "$state.new" >/dev/null 2>>"$log_dir/locks.stderr" </dev/null
+  rm -f "$state" "$state.new"
+}
 finish() {
   # Cleanup must not be cut short. INT, TERM, HUP and PIPE are ignored from here on (with PIPE
   # ignored, a vanished stdout only makes printf fail), and Terraform runs in its own session,
@@ -409,13 +588,17 @@ finish() {
   # process tree, or SIGKILL, can stop it; the scheduled sweep covers that.
   trap '' INT TERM HUP PIPE
   trap - EXIT
+  # The signal may have come inside a function, whose az_log would still hold here.
+  local az_log=locks.stderr
   [ "$completed" = 1 ] || [ "$result" != 0 ] || result=3
   if [ "$applied" = 1 ]; then
     tf_session=1
+    : >"$cleaning_up"   # the renewer of the apply lock no longer stops Terraform
     az_fresh
+    [ "$protect" = 0 ] || [ "$unlocked" = 1 ] || drop_locks
     if tf destroy destroy -auto-approve -no-color "${vars[@]}"; then
       step destroy ok
-    elif tf destroy-retry destroy -auto-approve -no-color -refresh=false "${vars[@]}"; then
+    elif clear_protection; tf destroy-retry destroy -auto-approve -no-color -refresh=false "${vars[@]}"; then
       step destroy "ok (retried without refresh)"
     else
       step destroy FAILED; [ "$result" = 0 ] && result=1
@@ -428,6 +611,7 @@ finish() {
     check_group "$rg" deployment
     [ -n "$storage_rg" ] && check_group "$storage_rg" storage
     [ -n "$search_rg" ] && check_group "$search_rg" search
+    check_zones
   fi
   release_lock
   [ -n "$refresher" ] && kill "$refresher" 2>/dev/null
@@ -445,10 +629,11 @@ trap 'result=3; exit' INT TERM HUP
 
 # A node NIC of this run attempt: named for it, attached to one of its node VMs (the same "-node-"
 # rule node_vm_ids uses), and not tagged for any other run. Counting and the float-reattach delete
-# both use it, so nothing outside this deployment is ever touched.
+# both use it, so nothing outside this deployment is ever touched. A private endpoint's NIC is named for
+# the run too, but has no VM.
 # shellcheck disable=SC2016  # a jq program: $p and $t are jq variables
 owned_nic='def owned: (.name | startswith($p))
-  and ((.virtualMachine.id // "") | split("/") | last | (startswith($p) and contains("-node-")))
+  and ((.virtualMachine.id // "") | split("/") | last // "" | (startswith($p) and contains("-node-")))
   and ((.tags.ci_run // $t) == $t);'
 node_vm_ids() { # the cluster's node VMs as "name vmId", sorted; a replaced node gets a new vmId
   timeout 300 az vm list -g "$rg" --query "[?starts_with(name, '$name-') && contains(name, '-node-')].[name, vmId]" -o tsv 2>>"$log_dir/vms.stderr" | sort
@@ -491,20 +676,15 @@ tags_by_vm() { # $1 resource group: "<kind> <VM name> <ci_window value>" for thi
           | select($vm | startswith($p)) | "\($k) \($vm) \(.tags.ci_window // "-")"' 2>>"$log_dir/node-tags.stderr" || return 1
   done
 }
-check_node_tags() { # $1 and $2: the node VMs before and after, from node_vm_ids
-  local all want got count kind
-  count=$(printf '%s\n' "$2" | grep -c .)
-  if [ "$count" = 0 ] || [ "$1" != "$2" ]; then
-    step node-tags-check "FAILED (node VMs changed or could not be listed)"; result=1
-    printf 'before:\n%s\nafter:\n%s\n' "$1" "$2" >>"$log_dir/node-tags.txt"; return
-  fi
+check_node_tags() { # $1 prefix of the nodes' values, $2 the shared value, $3 how many node VMs there are
+  local all want got count=$3 kind
   # With one node, "one value each" would compare nothing.
   [ "$count" -ge 3 ] || { step node-tags-check "FAILED (needs at least 3 nodes)"; result=1; return; }
   if ! all=$(tags_by_vm "$rg") || { [ -n "$search_rg" ] && ! all+=$'\n'$(tags_by_vm "$search_rg"); }; then
     step node-tags-check "FAILED (tags could not be read)"; result=1; return
   fi
   printf '%s\n' "$all" >>"$log_dir/node-tags.txt"
-  want=$(seq -f 'node-%g' 1 "$count" | sort)
+  want=$(seq -f "$1-%g" 1 "$count" | sort)
   got=$(awk '$1 == "vm" && $2 ~ /-node-/ { print $3 }' <<<"$all" | sort)
   [ "$got" = "$want" ] || { step node-tags-check "FAILED (node values, see node-tags.txt)"; result=1; return; }
   # A listing without read rights comes back empty, so every node must show a NIC and a disk.
@@ -517,11 +697,18 @@ check_node_tags() { # $1 and $2: the node VMs before and after, from node_vm_ids
   done
   # The provider does not update the tags of the NeuralSearch OS disk yet, so that disk only has to be
   # listed. Check its value too once the provider updates it.
-  if awk '!($1 == "vm" && $2 ~ /-node-/) && !($1 == "disk" && $2 ~ /-search$/) && NF && $3 != "shared" { bad = 1 }
+  if awk -v shared="$2" '!($1 == "vm" && $2 ~ /-node-/) && !($1 == "disk" && $2 ~ /-search$/) && NF && $3 != shared { bad = 1 }
           END { exit !bad }' <<<"$all"; then
     step node-tags-check "FAILED (shared value, see node-tags.txt)"; result=1; return
   fi
   step node-tags-check "ok ($count node VMs, one value each)"
+}
+check_step_node_tags() { # the node-tags step; $1 and $2: the node VMs before and after, from node_vm_ids
+  if [ -z "$2" ] || [ "$1" != "$2" ]; then
+    step node-tags-check "FAILED (node VMs changed or could not be listed)"; result=1
+    printf 'before:\n%s\nafter:\n%s\n' "$1" "$2" >>"$log_dir/node-tags.txt"; return
+  fi
+  check_node_tags node shared "$(printf '%s\n' "$2" | wc -l)"
 }
 count_floats() {
   # Listing NICs without read rights returns an empty list, not an error, so no node NICs at all
@@ -653,6 +840,90 @@ check_floats() { # $1 step label
   done
   step floats "FAILED after $1 ($got attached, want $want_floats)"; result=1; floats_failed=1
 }
+# --- Private endpoints and their DNS ---------------------------------------------------------------
+endpoint_rows() { # one line for each storage account, vault or store that has to have an endpoint, tab-separated:
+  # service, state, and with state Approved the endpoint's group and name, its host name and its address
+  local g targets="" endpoints="" nics=""
+  for g in "$rg" ${storage_rg:+"$storage_rg"}; do
+    targets+=$(az_short resource list -g "$g" --query "[?tags.ci_run=='$run_tag'].id" -o json) \
+      && endpoints+=$(az_short network private-endpoint list -g "$g" -o json) \
+      && nics+=$(az_short network nic list -g "$g" -o json) || return 1
+  done
+  # The NIC knows its name and address whoever writes the DNS records; the endpoint itself shows them
+  # only as long as it has no zone group. Azure's ids differ in case between listings.
+  # An endpoint of this run whose target is not listed means that the first listing lags behind.
+  # shellcheck disable=SC2016  # a jq program
+  jq -nr --arg t "$run_tag" --slurpfile targets <(echo "$targets") --slurpfile endpoints <(echo "$endpoints") --slurpfile nics <(echo "$nics") '
+    def service: split("/") | if length != 9 then empty else {
+      "microsoft.storage/storageaccounts": "storage", "microsoft.keyvault/vaults": "keyvault",
+      "microsoft.appconfiguration/configurationstores": "appconfig"}[.[6:8] | join("/")] // empty end;
+    def target: .privateLinkServiceConnections[0].privateLinkServiceId // "" | ascii_downcase;
+    ($targets | add | map(ascii_downcase | {id: ., service: service}) | map(select(.service | IN($ARGS.positional[])))) as $want
+    | ($endpoints | add) as $all
+    | ($want[] | . as $w | [$all[] | select(target == $w.id)]
+        | if length != 1 then [$w.service, "\(length) endpoints"]
+          elif .[0].privateLinkServiceConnections[0].privateLinkServiceConnectionState.status != "Approved" then [$w.service, "not approved"]
+          else .[0] as $e
+          | [$nics | add | .[] | select((.id | ascii_downcase) == ($e.networkInterfaces[0].id // "" | ascii_downcase))
+             | .ipConfigurations[] | select((.privateIPAddressVersion // "IPv4") == "IPv4")] as $ip
+          | [$w.service, "Approved", ($e.id | split("/")[4]), $e.name,
+             $ip[0].privateLinkConnectionProperties.fqdns[0] // "-", $ip[0].privateIPAddress // "-"]
+          end),
+      ($all[] | select(.tags.ci_run == $t and (target | IN($want[].id) | not)) | ["unknown", "target not listed"])
+    | @tsv' --args "${pe_services[@]}" 2>>"$log_dir/$az_log"
+}
+private_dns_state() { # sets why, empty when all is well, and count, the number of endpoints
+  local rows service state g endpoint fqdn ip zone groups got ready=1
+  why="could not be read"
+  rows=$(endpoint_rows) || return
+  { date -u +%H:%M:%S; printf '%s\n' "$rows"; } >>"$log_dir/private-dns.txt"
+  # A listing without read rights comes back empty, so each service must show something, and each
+  # endpoint its NIC.
+  for service in "${pe_services[@]}"; do grep -q "^$service"$'\t' <<<"$rows" || return; done
+  ! grep -q $'\t-\(\t\|$\)' <<<"$rows" || return
+  count=$(wc -l <<<"$rows")
+  why="an endpoint is missing or not approved"
+  [ "$(cut -f2 <<<"$rows" | sort -u)" = Approved ] || return
+  while IFS=$'\t' read -r service state g endpoint fqdn ip; do
+    # In these zones the provider has Azure write the record, through a zone group on the endpoint.
+    zone=$(tfvar "private_link_${service}_dns_zone_id")
+    [ -n "$zone" ] || continue
+    why="could not be read"
+    groups=$(az_short network private-endpoint dns-zone-group list -g "$g" --endpoint-name "$endpoint" -o json </dev/null) || return
+    why="a DNS zone group is missing or not ready"
+    # shellcheck disable=SC2016  # a jq program
+    jq -e --arg z "$zone" 'any(.[]; .provisioningState == "Succeeded"
+      and any(.privateDnsZoneConfigs[]?; (.privateDnsZoneId | ascii_downcase) == ($z | ascii_downcase)))' <<<"$groups" >/dev/null 2>>"$log_dir/$az_log" || return
+  done <<<"$rows"
+  why=""
+  [ "$auth" = msi ] || return 0   # a GitHub-hosted runner isn't on the virtual network
+  while IFS=$'\t' read -r service state g endpoint fqdn ip; do
+    got=$(timeout -k 5 10 getent ahostsv4 "$fqdn" </dev/null | awk '{ print $1 }' | sort -u | paste -s -d ' ')
+    echo "$fqdn: ${got:-no answer}, want $ip" >>"$log_dir/private-dns.txt"
+    [ "$got" = "$ip" ] || ready=0
+  done <<<"$rows"
+  [ "$ready" = 1 ] || why=$unresolved
+}
+check_private_dns() { # $1 step label
+  local az_log=private-dns.stderr unresolved="a name does not resolve to its endpoint" why count end tries=0 names="names resolve to them"
+  [ "${#pe_services[@]}" -gt 0 ] || return 0
+  # Azure's lists lag, so give them 2 minutes. A name gets 10 minutes, all in all: its record and link
+  # take time to work, and the runner may have kept an earlier answer.
+  end=$(( $(date +%s) + 600 ))
+  while :; do
+    az_fresh
+    private_dns_state
+    if [ -z "$why" ]; then
+      [ "$auth" = msi ] || names="names not checked"
+      step private-dns "ok ($count endpoints approved, $names, after $1)"; return
+    fi
+    echo "$why" >>"$log_dir/private-dns.txt"
+    if [ "$why" = "$unresolved" ]; then tries=0; else tries=$((tries + 1)); fi
+    [ "$tries" -lt 7 ] && [ "$(date +%s)" -lt "$end" ] || break
+    sleep 20
+  done
+  step private-dns "FAILED after $1 ($why; see private-dns.txt)"; result=1
+}
 hold_floats() { # $1 minutes
   local end got low="$want_floats" errors=0
   end=$(( $(date +%s) + $1 * 60 ))
@@ -699,7 +970,7 @@ float_reattach() {
 # --- The apply lock -----------------------------------------------------------------------------
 # The renewer keeps its own az login (its own config directory), so it never races the script's
 # own az calls and can log in again on its own schedule.
-lease_id="" renewer="" lock_lost="$work/lock.lost"
+lease_id="" renewer="" lock_lost="$work/lock.lost" cleaning_up="$work/cleaning-up"
 lock_az() { # az storage blob <args> against ci-lock in the backend's account, as the renewer's login
   AZURE_CONFIG_DIR="$work/azure-lock" timeout 60 az storage blob "$@" \
     --account-name "$lock_account" --container-name ci-lock --auth-mode login --only-show-errors
@@ -740,8 +1011,9 @@ acquire_lock() {
       elif [ $(( $(date +%s) - last_ok )) -ge 45 ]; then
         echo "$(date -u +%H:%M:%S) lost" ; : >"$lock_lost"
         # Stop the apply or plan in progress (a direct child of the script); the script then sees the
-        # flag and destroys. The cleanup destroy runs under setsid, so it is never a direct child.
-        pkill -INT -P "$parent" -x terraform
+        # flag and destroys. The cleanup's own destroy must go on. It is a direct child too: setsid
+        # does not fork here, Terraform just takes its place. So finish leaves a file to say so.
+        [ -f "$cleaning_up" ] || pkill -INT -P "$parent" -x terraform
         exit 0
       fi
     done ) </dev/null >>"$log_dir/lock.log" 2>&1 &
@@ -783,6 +1055,9 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+[ -z "$start_nodes" ] || { az_fresh; check_node_tags start start-shared "$start_nodes"; }
+[ "$protect" = 0 ] || check_locked create
+check_private_dns create
 check_network_access
 check_tools
 
@@ -797,6 +1072,7 @@ esac
 write_vars 'ci_step      = "tag-edit"'
 if tf tagedit apply -no-color -auto-approve "${vars[@]}"; then
   step tag-edit ok
+  check_private_dns tag-edit
 else
   step tag-edit FAILED; result=1
 fi
@@ -822,6 +1098,11 @@ for st in "${steps[@]}"; do
       sed -i '/^node_replacement_when_changed *=/d' "$work/step.tfvars"
       echo "node_replacement_when_changed = \"$run_tag-$i\"" >>"$work/step.tfvars" ;;
     rotate-ssh-key)
+      # A new key replaces the NeuralSearch VM, and the provider refuses that while the VM is protected.
+      if [ "$protect" = 1 ] && [ -n "$search_rg" ]; then
+        protection_off "$log-protection-off"
+        [ "$unlocked" = 1 ] || break
+      fi
       az_fresh
       vms_before=$(node_vm_ids)
       sed -i '/^ssh_public_key_id *=/d' "$work/step.tfvars"
@@ -829,10 +1110,10 @@ for st in "${steps[@]}"; do
     node-tags)
       az_fresh
       vms_before=$(node_vm_ids)
-      # The list covers the largest cluster, so a later nodes= step needs no longer one.
-      write_vars 'ci_window    = "shared"'
+      window=shared
+      write_vars ""
       sed -i '/^node_tags *=/d' "$work/step.tfvars"
-      echo "node_tags = { ci_window = [$(seq -s ', ' -f '"node-%g"' 1 24)] }" >>"$work/step.tfvars" ;;
+      node_tags_line node >>"$work/step.tfvars" ;;
     vm-type=*)
       az_fresh
       vms_before=$(vm_sizes "$rg" -node-)
@@ -859,6 +1140,13 @@ for st in "${steps[@]}"; do
     tf_plan "$log-replan" -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
+    check_private_dns "$n"
+    if [ "$unlocked" = 1 ]; then   # it was turned off for this step
+      unlocked=0
+      if set_protection true "$log-protection-on"; then check_locked "$n"
+      else step protection "FAILED (could not be turned on again after $n)"; result=1; fi
+    elif [ "$protect" = 1 ]; then check_locked "$n"
+    fi
     case "$st" in
       vm-type=*)
         az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$rg" -node-)"
@@ -873,7 +1161,7 @@ for st in "${steps[@]}"; do
         fi ;;
       ns-vm-type=*) az_fresh; check_resize "$st" "$vms_before" "$(vm_sizes "$search_rg" -search)" "$nodes_before" "$(vm_sizes "$rg" -node-)" ;;
     esac
-    [ "$st" != node-tags ] || { az_fresh; check_node_tags "$vms_before" "$(node_vm_ids)"; }
+    [ "$st" != node-tags ] || { az_fresh; check_step_node_tags "$vms_before" "$(node_vm_ids)"; }
     if [ "$st" = rotate-ssh-key ]; then
       az_fresh
       vms_after=$(node_vm_ids)
@@ -888,6 +1176,10 @@ for st in "${steps[@]}"; do
     step "$n" FAILED; result=1
   fi
 done
+
+# Protection goes off with an apply of its own, as the wrapper's README tells people to do it. Only when
+# all went well: after a failure this apply would try the failed change again, so finish deletes the locks.
+[ "$protect" = 0 ] || [ "$result" != 0 ] || protection_off protection-off
 
 completed=1
 exit  # the EXIT trap destroys, checks for leftovers and reports
