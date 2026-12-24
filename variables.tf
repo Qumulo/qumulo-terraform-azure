@@ -344,6 +344,18 @@ variable "disable_public_network_access_post_deploy" {
   }
 }
 
+variable "disk_encryption_set_id" {
+  description = "OPTIONAL: Resource ID of the disk encryption set that encrypts every node disk and the provisioner's disk with the key in key_vault_key_id. Required with that key, and set only with it. It cannot be added or changed after the first apply. tools/least-privilege makes the set and prints its ID. See the README."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.disk_encryption_set_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/diskEncryptionSets/[^/]+$", var.disk_encryption_set_id))
+    error_message = "disk_encryption_set_id must be a disk encryption set resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/diskEncryptionSets/<name>."
+  }
+}
+
 variable "floating_ip_count" {
   description = "OPTIONAL: Number of floating IPs to assign to the cluster. Must be 0 (disabled) or between 3 and 100. Requires networking_mode \"host_managed\". Once a count has been applied, omitting this attribute keeps the previous value -- set it to 0 explicitly to remove floating IPs."
   type        = number
@@ -382,7 +394,7 @@ variable "key_vault_id" {
 }
 
 variable "key_vault_key_id" {
-  description = "OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave it null or set the legacy key without its version. Separate from key_vault_id, the vault that holds the cluster's secrets. See the README."
+  description = "OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it together with disk_encryption_set_id and storage_encryption_identity_id, before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave all three null. Separate from key_vault_id, the vault that holds the cluster's secrets. See the README."
   type        = string
   default     = null
   nullable    = true
@@ -390,6 +402,14 @@ variable "key_vault_key_id" {
   validation {
     condition     = var.key_vault_key_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/keys/[^/]+$", var.key_vault_key_id))
     error_message = "key_vault_key_id must be a Key Vault key resource ID without a key version: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.KeyVault/vaults/<vault>/keys/<key>."
+  }
+
+  validation {
+    condition = (
+      (var.key_vault_key_id == null) == (var.disk_encryption_set_id == null) &&
+      (var.key_vault_key_id == null) == (var.storage_encryption_identity_id == null)
+    )
+    error_message = "Set key_vault_key_id, disk_encryption_set_id, and storage_encryption_identity_id together, or leave all three null. To use your own key, take all three from the wrapper_tfvars output of tools/least-privilege, or make the set and the identity by hand as its PERMISSIONS.md describes. For a cluster adopted from azure-terraform-cnq, leave all three null."
   }
 }
 
@@ -757,6 +777,18 @@ variable "storage_class" {
   type        = string
   default     = null
   nullable    = true
+}
+
+variable "storage_encryption_identity_id" {
+  description = "OPTIONAL: Resource ID of the user-assigned managed identity that the cluster's storage accounts use to reach the key in key_vault_key_id. Required with that key, and set only with it. It cannot be added or changed after the first apply. tools/least-privilege makes the identity and prints its ID. See the README."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.storage_encryption_identity_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.storage_encryption_identity_id))
+    error_message = "storage_encryption_identity_id must be a user-assigned managed identity resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>."
+  }
 }
 
 variable "storage_replication_type" {

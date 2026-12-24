@@ -156,6 +156,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   create_storage_private_endpoint         = var.create_storage_private_endpoint
   disable_appconfig_public_network_access = var.disable_appconfig_public_network_access
   disable_keyvault_public_network_access  = var.disable_keyvault_public_network_access
+  disk_encryption_set_id                  = var.disk_encryption_set_id
   floating_ip_count                       = var.floating_ip_count
   key_vault_id                            = var.key_vault_id
   key_vault_key_id                        = var.key_vault_key_id
@@ -179,6 +180,7 @@ resource "qumulo_filesystem_azure" "cluster" {
   soft_capacity_limit_tb                  = var.soft_capacity_limit_tb
   ssh_public_key                          = local.ssh_public_key
   storage_class                           = var.storage_class
+  storage_encryption_identity_id          = var.storage_encryption_identity_id
   storage_replication_type                = var.storage_replication_type
   subnet_id                               = var.subnet_id
   tags                                    = var.tags

@@ -19,14 +19,16 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Deployer Network` | cluster virtual network | deployer principal |
 | Custom role `Qumulo CNQ Deployer Storage` (optional) | persistent-storage resource group | deployer principal |
 | Custom role `Qumulo CNQ Deployer Capacity Reservation` (optional) | capacity reservation group | deployer principal |
-| Custom role `Qumulo CNQ Deployer Encryption` (optional) | deployment resource group | deployer principal |
 | Custom role `Qumulo CNQ Deployer Encryption Key` (optional) | vault of the encryption key | deployer principal |
+| Custom role `Qumulo CNQ Deployer Encryption` (adopted clusters only) | deployment resource group | deployer principal |
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | Custom role `Qumulo CNQ Operator` (when there are operators) | deployment resource group | operators |
 | User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
 | User-assigned identity `<rg>-provisioner` + grants | resource group | provisioner VM |
 | User-assigned identity `<rg>-deployer` (optional) | resource group | terraform runner VM |
+| User-assigned identity `<rg>-storage-encryption` + grant on the key's vault (optional) | resource group | storage accounts |
+| Disk encryption set `<rg>-disk-encryption` + grants on the key's vault (optional) | resource group | node and provisioner disks |
 
 The node and provisioner identity outputs plug into the wrapper's
 `cluster_node_identity_id` and `provisioner_identity_id`. Supplying both makes
@@ -49,8 +51,8 @@ it is never a tfvars value.
 | `Qumulo CNQ Deployer Network` | cluster virtual network | deployer | -- |
 | `Qumulo CNQ Deployer Storage` (only with `persistent_storage_resource_group`) | persistent-storage resource group | deployer | -- |
 | `Qumulo CNQ Deployer Capacity Reservation` (only with `capacity_reservation_group_id`) | capacity reservation group | deployer | -- |
-| `Qumulo CNQ Deployer Encryption` (only with `key_vault_key_id`) | deployment resource group | deployer | -- |
 | `Qumulo CNQ Deployer Encryption Key` (only with `key_vault_key_id`) | vault of the encryption key | deployer | -- |
+| `Qumulo CNQ Deployer Encryption` (only with `adopted_encryption`) | deployment resource group | deployer | -- |
 | `Qumulo CNQ Cluster Node` | deployment resource group | node identity `<rg>-node` | `cluster_node_identity_id` |
 | `Qumulo CNQ Subnet Join` | cluster virtual network | node identity `<rg>-node` | `cluster_node_identity_id` |
 | `Qumulo CNQ Operator` (when there are operators) | deployment resource group | each operator | -- (people, not tfvars) |
@@ -59,23 +61,18 @@ The `Deployer` roles (the optional ones only when their setting is used)
 belong together on the one principal that runs `terraform`. None of
 them goes on the node or provisioner identity.
 
-With `key_vault_key_id`, use a separate vault for each cluster's key.
-`Qumulo CNQ Deployer Encryption Key` can remove any cluster's access to a key in
-that vault, and a cluster without its key stops. `Qumulo CNQ Deployer Encryption`
-can delete any user-assigned identity in the deployment resource group. See
-**Encryption with your own key** in
-[PERMISSIONS.md](PERMISSIONS.md#optional-grants).
-
 Built-in roles complete each identity:
 
 | Identity | Built-in roles (deployment resource group unless noted) | Wrapper tfvars |
 |---|---|---|
 | node `<rg>-node` | Key Vault Secrets User (or a Get/List access policy on an access-policy vault); Storage Blob Data Reader (on the persistent-storage resource group when that is set) | `cluster_node_identity_id` |
 | provisioner `<rg>-provisioner` | App Configuration Data Owner; Reader; Key Vault Secrets User (or a Get/List access policy) | `provisioner_identity_id` |
+| storage `<rg>-storage-encryption` (only with `key_vault_key_id`) | Key Vault Crypto Service Encryption User, on the key's vault | `storage_encryption_identity_id` |
+| the disk encryption set's own identity (only with `key_vault_key_id`) | Key Vault Crypto Service Encryption User and Reader, on the key's vault | `disk_encryption_set_id` (the set) |
 
 The provisioner has no custom role; it needs only those built-ins.
 
-The `wrapper_tfvars` output prints the two identity IDs. Copy them into the wrapper:
+The `wrapper_tfvars` output prints the IDs. Copy the node and provisioner ones into the wrapper:
 
 ```hcl
 cluster_node_identity_id = "<output cluster_node_identity_id>"   # <rg>-node
@@ -150,6 +147,39 @@ az ad sp show --id <appId> --query id -o tsv                     # service princ
 az identity show -g <rg> -n <name> --query principalId -o tsv    # managed identity
 ```
 
+## Encrypting with your own key
+
+With `key_vault_key_id` set, this module makes the cluster's disk encryption set
+and storage identity, and gives both access to the key. The deployer can only
+read the vault and the key, so it cannot give or take away access to them. The
+machine that runs this needs no network access to the vault. The wrapper's
+[README](../../README.md#encrypting-with-your-own-key-optional) lists what the
+vault and the key must meet.
+
+1. Set `key_vault_key_id` in the wrapper's `terraform.tfvars` and apply this
+   module.
+2. Copy `disk_encryption_set_id` and `storage_encryption_identity_id` from the
+   `wrapper_tfvars` output into the wrapper's `terraform.tfvars`, before the
+   first apply of the wrapper.
+3. Wait about 10 minutes before that first apply. Azure needs time to honour the
+   set's and the identity's access to the key, and nothing checks it: a clean
+   `terraform plan` does not show it. If the create fails because Azure refuses
+   access to the key, apply again later.
+
+**While the cluster exists, do not change or remove `key_vault_key_id` here, set
+`adopted_encryption`, or destroy this module.** Each can take away the cluster's
+access to its key, and the cluster then stops. Destroy the cluster first.
+
+**Clusters adopted from azure-terraform-cnq with their own key.** Leave all three
+values null in the wrapper, and set `adopted_encryption = true` in this
+directory's `terraform.tfvars`. The provider goes on managing the cluster's disk
+encryption set, so this module makes no set, identity, or grants for the key, and
+the deployer can change and delete the set. Destroy leaves the set's role
+assignments on the vault, because the deployer cannot remove them, and the
+provider logs a warning, visible with `TF_LOG=WARN`. Remove them by hand. The
+import itself needs one more right; see
+[PERMISSIONS.md](PERMISSIONS.md#optional-grants).
+
 ## Sharing one set of roles across deployments
 
 By default each run of this module creates its own copy of the custom roles,
@@ -179,7 +209,8 @@ role_definitions = {
   deployer_storage      = "<id>"   # when persistent_storage_resource_group is set
   operator              = "<id>"   # when there are operators (the default)
   # deployer_capacity_reservation when capacity_reservation_group_id is set;
-  # deployer_encryption and deployer_encryption_key when key_vault_key_id is set
+  # deployer_encryption_key when key_vault_key_id is set;
+  # deployer_encryption instead of it when adopted_encryption is true
 }
 ```
 

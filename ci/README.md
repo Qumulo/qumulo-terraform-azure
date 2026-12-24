@@ -31,7 +31,12 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   lane only on runners nobody else uses (GitHub-hosted or ephemeral).
 - **Inputs:** run it under `env -i` with only:
   - `LP_TFVARS`, and `LP_BACKEND`, which may set only `storage_account_name`, `container_name` and
-    `resource_group_name` (`use_azuread_auth = true` is accepted and ignored);
+    `resource_group_name` (`use_azuread_auth = true` is accepted and ignored). To test encryption with
+    your own key, `LP_TFVARS` sets `key_vault_key_id`, `disk_encryption_set_id` and
+    `storage_encryption_identity_id`; all three come from the `wrapper_tfvars` output of
+    `tools/least-privilege`. The check after the destroy reads role assignments, so give the deployer
+    `Microsoft.Authorization/roleAssignments/read` on the key's vault for the test. The module does not
+    grant it, because a deployment does not need it;
   - the deployer's `ARM_CLIENT_ID`, `ARM_TENANT_ID` and `ARM_SUBSCRIPTION_ID`;
   - in the oidc lane, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (nothing
     the script starts inherits them);
@@ -209,7 +214,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
   | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment` |
   | `encryption-key` | only with `key_vault_key_id`: `ok (<n> disks, <n> storage accounts)`, `FAILED (disks, see encryption-key.txt)`, `FAILED (storage accounts, see encryption-key.txt)`, `FAILED (could not be read)` |
-  | `key-grants` | only with `key_vault_key_id`: `ok (none left)`, `FAILED (<n> left, see key-grants.txt)`, `FAILED (<n> of 2 identities found)`, `FAILED (could not be read)`; after a failed create also `not checked (1 of 2 identities found)` and `not checked (no identities found)` |
+  | `key-grants` | only with `key_vault_key_id`: `ok (supplied set and identity kept, nothing else left)`, or one or more of `FAILED (<n> left, see key-grants.txt)`, `FAILED (supplied set, identity or role gone, see key-grants.txt)`, `FAILED (could not be read)` |
 
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to
@@ -283,9 +288,10 @@ ci/tests/test-nexus-retry.sh
 
 ## `tests/test-encryption-key.sh`
 
-Offline tests of the two checks that run when the inputs set `key_vault_key_id`: after the create and
-after each step, every disk and storage account uses the key, and after the destroy, the provider's
-role assignments on the key's vault are gone.
+Offline tests of the two checks that run when the inputs set `key_vault_key_id`. After the create and
+after each step, every disk uses the supplied disk encryption set, and every storage account uses the
+key through the supplied identity. After the destroy, the set, the identity and their role assignments
+on the key's vault are still there, and no identity that the cluster made holds a role on it.
 
 ```sh
 ci/tests/test-encryption-key.sh

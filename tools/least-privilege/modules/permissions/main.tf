@@ -41,7 +41,8 @@ locals {
           #delete it when found (provider 1.4.32+); without read they log a misleading warning.
           "Microsoft.Compute/proximityPlacementGroups/read",
           "Microsoft.Compute/proximityPlacementGroups/delete",
-          #Destroy, rollback, and tag updates look up the cluster's disk encryption set.
+          #Create and every later change read the disk encryption set in disk_encryption_set_id. Without
+          #one, destroy, rollback, and tag updates look for a set of the cluster's own.
           "Microsoft.Compute/diskEncryptionSets/read",
           #The wrapper's apply-side hook watch (tools/hooks/apply-hook-watch.sh/.ps1) reads each
           #deployment VM's boot-diagnostics serial log as the deployer; without it every read is
@@ -296,29 +297,23 @@ locals {
 
     deployer_encryption = {
       name        = "Qumulo CNQ Deployer Encryption"
-      description = "Manage the disk encryption set of a CNQ cluster encrypted with a customer-managed key, and delete its storage identity. Use with the Deployer role."
+      description = "Manage the disk encryption set of a CNQ cluster adopted from azure-terraform-cnq with its own key. Use with the Deployer role."
 
       actions = [
         "Microsoft.Compute/diskEncryptionSets/read",
         "Microsoft.Compute/diskEncryptionSets/write",
         "Microsoft.Compute/diskEncryptionSets/delete",
-        #Delete only: the Deployer role, always assigned to the same principal at the same scope, reads,
-        #creates, and assigns the storage identity.
-        "Microsoft.ManagedIdentity/userAssignedIdentities/delete",
       ]
       data_actions = []
     }
 
     deployer_encryption_key = {
       name        = "Qumulo CNQ Deployer Encryption Key"
-      description = "Check the customer-managed key of a CNQ cluster, and give the cluster's encryption identities access to it."
+      description = "Check the customer-managed key of a CNQ cluster and its vault."
 
       actions = [
         "Microsoft.KeyVault/vaults/read",
         "Microsoft.KeyVault/vaults/keys/read",
-        "Microsoft.Authorization/roleAssignments/read",
-        "Microsoft.Authorization/roleAssignments/write",
-        "Microsoft.Authorization/roleAssignments/delete",
       ]
       data_actions = []
     }

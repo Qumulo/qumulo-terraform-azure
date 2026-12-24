@@ -48,6 +48,18 @@ run "lock_actions_always_present" {
   }
 }
 
+run "only_the_deployer_role_can_assign_roles" {
+  command = plan
+
+  assert {
+    condition = [
+      for k, r in output.permissions : k
+      if anytrue([for a in r.actions : strcontains(lower(a), "roleassignments/write") || strcontains(lower(a), "roleassignments/delete") || strcontains(a, "*")])
+    ] == ["deployer"]
+    error_message = "No role but Deployer, whose assignment carries a condition, may grant or remove access."
+  }
+}
+
 run "management_group_scope_refused" {
   command = plan
 

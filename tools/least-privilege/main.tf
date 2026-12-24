@@ -177,7 +177,8 @@ locals {
     ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
     var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
     var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
-    var.key_vault_key_id == null ? [] : ["deployer_encryption", "deployer_encryption_key"],
+    var.adopted_encryption ? ["deployer_encryption"] : [],
+    local.create_encryption ? ["deployer_encryption_key"] : [],
     length(local.operator_ids) == 0 ? [] : ["operator"],
   )
 
@@ -608,49 +609,86 @@ resource "azurerm_role_assignment" "deployer_capacity_reservation" {
 # Customer-managed encryption key (key_vault_key_id)
 #=======================================================================================
 
-#The provider creates a disk encryption set in the deployment resource group and a storage identity
-#beside the storage accounts, then gives both access to the key with role assignments on its vault.
+#The cluster gets a finished disk encryption set and storage identity, so the deployer never needs
+#role-assignment rights on the key's vault. The provider manages the set of an adopted cluster.
 locals {
-  #Rebuilt in Azure's own letter case: correcting the case of key_vault_key_id must not replace the
-  #role definition and its assignment.
-  encryption_key_parts   = var.key_vault_key_id == null ? null : regex("(?i)^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\\.KeyVault/vaults/([^/]+)/keys/[^/]+$", var.key_vault_key_id)
-  encryption_vault_rg_id = var.key_vault_key_id == null ? null : "/subscriptions/${lower(local.encryption_key_parts[0])}/resourceGroups/${local.encryption_key_parts[1]}"
-  encryption_vault_id    = var.key_vault_key_id == null ? null : "${local.encryption_vault_rg_id}/providers/Microsoft.KeyVault/vaults/${local.encryption_key_parts[2]}"
+  create_encryption = var.key_vault_key_id != null && !var.adopted_encryption
 
-  key_vault_crypto_service_encryption_user_role_id = "e147488a-f6f5-4113-8e2d-b22465e65bf6"
-  reader_role_id                                   = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
+  #Rebuilt in one letter case: correcting the case of key_vault_key_id must not replace any
+  #assignment on the vault, which would cut a running cluster off from its key. Azure returns a scope
+  #in the letter case it was created with.
+  encryption_key_parts   = var.key_vault_key_id == null ? null : regex("(?i)^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\\.KeyVault/vaults/([^/]+)/keys/([^/]+)$", var.key_vault_key_id)
+  encryption_vault_rg_id = var.key_vault_key_id == null ? null : "/subscriptions/${lower(local.encryption_key_parts[0])}/resourceGroups/${lower(local.encryption_key_parts[1])}"
+  encryption_vault_id    = var.key_vault_key_id == null ? null : "${local.encryption_vault_rg_id}/providers/Microsoft.KeyVault/vaults/${lower(local.encryption_key_parts[2])}"
 
-  #The identities get their object IDs during the wrapper's apply, so the condition can only name the
-  #roles and the principal type.
-  encryption_key_role_assignment_condition = <<-EOT
-    (
-     (
-      !(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})
-     )
-     OR
-     (
-      @Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.key_vault_crypto_service_encryption_user_role_id}, ${local.reader_role_id}}
-      AND
-      @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
-     )
-    )
-    AND
-    (
-     (
-      !(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})
-     )
-     OR
-     (
-      @Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.key_vault_crypto_service_encryption_user_role_id}, ${local.reader_role_id}}
-      AND
-      @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
-     )
-    )
-  EOT
+  #Azure allows 80 letters, digits, underscores, and hyphens here, fewer than in a resource group name.
+  disk_encryption_set_name = "${substr(replace(var.resource_group_name, "/[^A-Za-z0-9_-]/", "-"), 0, 64)}-disk-encryption"
+}
+
+resource "azurerm_user_assigned_identity" "storage_encryption" {
+  count = local.create_encryption ? 1 : 0
+
+  name                = "${var.resource_group_name}-storage-encryption"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  tags                = var.tags
+
+  depends_on = [azurerm_resource_group.deployment]
+}
+
+#azapi, because azurerm_disk_encryption_set and azurerm_key_vault_key read the key from the vault
+#itself, and the vault's firewall may refuse the machine that runs this.
+data "azapi_resource" "encryption_key" {
+  count = local.create_encryption ? 1 : 0
+
+  type                   = "Microsoft.KeyVault/vaults/keys@2023-07-01"
+  resource_id            = "${local.encryption_vault_id}/keys/${local.encryption_key_parts[3]}"
+  response_export_values = { versioned_url = "properties.keyUriWithVersion" }
+}
+
+resource "azapi_resource" "disk_encryption_set" {
+  count = local.create_encryption ? 1 : 0
+
+  type      = "Microsoft.Compute/diskEncryptionSets@2023-10-02"
+  name      = local.disk_encryption_set_name
+  parent_id = local.resource_group_id
+  location  = var.location
+  tags      = var.tags
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  body = {
+    properties = {
+      encryptionType                    = "EncryptionAtRestWithCustomerKey"
+      rotationToLatestKeyVersionEnabled = true
+      #Azure requires a version here, even though it moves the set to each new one.
+      activeKey = { keyUrl = data.azapi_resource.encryption_key[0].output.versioned_url }
+    }
+  }
+}
+
+resource "azurerm_role_assignment" "storage_encryption_key" {
+  count = local.create_encryption ? 1 : 0
+
+  scope                            = local.encryption_vault_id
+  role_definition_name             = "Key Vault Crypto Service Encryption User"
+  principal_id                     = azurerm_user_assigned_identity.storage_encryption[0].principal_id
+  skip_service_principal_aad_check = true
+}
+
+resource "azurerm_role_assignment" "disk_encryption_set_key" {
+  for_each = local.create_encryption ? toset(["Key Vault Crypto Service Encryption User", "Reader"]) : toset([])
+
+  scope                            = local.encryption_vault_id
+  role_definition_name             = each.value
+  principal_id                     = azapi_resource.disk_encryption_set[0].identity[0].principal_id
+  skip_service_principal_aad_check = true
 }
 
 resource "azurerm_role_definition" "deployer_encryption" {
-  count = local.create_role_definitions && var.key_vault_key_id != null ? 1 : 0
+  count = local.create_role_definitions && var.adopted_encryption ? 1 : 0
 
   name        = "${local.role_permissions.deployer_encryption.name} (${local.suffix})"
   scope       = local.resource_group_id
@@ -666,7 +704,7 @@ resource "azurerm_role_definition" "deployer_encryption" {
 
 #Defined on the vault's resource group and assigned on the vault; see deployer_capacity_reservation.
 resource "azurerm_role_definition" "deployer_encryption_key" {
-  count = local.create_role_definitions && var.key_vault_key_id != null ? 1 : 0
+  count = local.create_role_definitions && local.create_encryption ? 1 : 0
 
   name        = "${local.role_permissions.deployer_encryption_key.name} (${local.suffix})"
   scope       = local.encryption_vault_rg_id
@@ -681,7 +719,7 @@ resource "azurerm_role_definition" "deployer_encryption_key" {
 }
 
 resource "azurerm_role_assignment" "deployer_encryption" {
-  count = var.key_vault_key_id == null ? 0 : 1
+  count = var.adopted_encryption ? 1 : 0
 
   scope                            = local.resource_group_id
   role_definition_id               = local.role_definition_ids.deployer_encryption
@@ -696,17 +734,13 @@ resource "azurerm_role_assignment" "deployer_encryption" {
 }
 
 resource "azurerm_role_assignment" "deployer_encryption_key" {
-  count = var.key_vault_key_id == null ? 0 : 1
+  count = local.create_encryption ? 1 : 0
 
   scope                            = local.encryption_vault_id
   role_definition_id               = local.role_definition_ids.deployer_encryption_key
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
-
-  #Not subject to constrain_deployer_role_assignments: no feature needs other assignments on this vault.
-  condition         = local.encryption_key_role_assignment_condition
-  condition_version = "2.0"
 
   #Create the replacement first; see deployer_resource_group.
   lifecycle {

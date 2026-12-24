@@ -224,10 +224,12 @@ Why each block:
   and the automatic rollback after a failed create look for a proximity
   placement group left by clusters adopted from the older azure-terraform-cnq
   module, and delete it when they find one (provider 1.4.32 and later). They
-  also look up the cluster's disk encryption set. Both checks run for every
-  cluster. Without read, Azure answers 403 before it answers "not found", and
-  the provider logs a warning that a placement group "was left in place" even
-  though none ever existed. Delete is used only when the group exists.
+  also look up a disk encryption set of the cluster's own. Both checks run for
+  every cluster. Without read, Azure answers 403 before it answers "not found",
+  and the provider logs a warning that a placement group "was left in place" even
+  though none ever existed. Delete is used only when the group exists. A cluster
+  with the wrapper's `disk_encryption_set_id` skips the second check. Its create
+  and every later change read the set in that ID instead.
 - **Boot-diagnostics read.** The wrapper's apply-side hook watch
   (`tools/hooks/apply-hook-watch.sh` / `.ps1`) runs as the deployer and reads
   each deployment VM's boot-diagnostics serial log to show hook progress
@@ -681,38 +683,60 @@ executor automatically; in the Portal, add yourself here.)
   `assignableScopes` of the step 3 role, and assign the role to the deployer
   there too, with the same condition as on the deployment resource group. The
   deployer cannot create the group itself.
-- **Encryption with your own key** (wrapper `key_vault_key_id`): the provider
-  creates a disk encryption set in the deployment resource group and an
-  identity for the storage accounts, then gives both access to the key. Two
-  more roles for the deployer:
-  - On the **deployment resource group**: `Microsoft.Compute/diskEncryptionSets`
-    `/read`, `/write`, and `/delete`, and
-    `Microsoft.ManagedIdentity/userAssignedIdentities/delete`. The step 3 role
-    already lets the deployer read, create, and assign identities there. The
-    delete right covers every user-assigned identity in the group, because the
-    storage identity does not exist yet when the role is assigned. That includes
-    the node and provisioner identities, and the deployer's own if it is in
-    this group. A running cluster needs its node identity.
-  - On the **key's vault**: `Microsoft.KeyVault/vaults/read` and
-    `Microsoft.KeyVault/vaults/keys/read`, which the provider uses to check the
-    vault and the key before it creates anything, and
-    `Microsoft.Authorization/roleAssignments` `/read`, `/write`, and `/delete`.
-    Put a condition on this assignment that allows only the roles **Key Vault
-    Crypto Service Encryption User** and **Reader**, and only principals of type
-    service principal (managed identities count as such). The Terraform here sets
-    it. The deployer cannot be limited to the two identities by object ID, since
-    they do not exist yet.
+- **Encryption with your own key** (wrapper `key_vault_key_id`): make a disk
+  encryption set and an identity for the storage accounts, and give both access
+  to the key. The vault must use Azure role-based access control. You need the
+  right to assign roles on it; the deployer does not.
+  1. **Managed Identities → Create**, in the deployment resource group and the
+     cluster's region, for example `<rg>-storage-encryption`.
+  2. **Disk Encryption Sets → Create**, in the same group and region, for
+     example `<rg>-disk-encryption`. Choose **Encryption at-rest with a
+     customer-managed key**, your vault and key, **Auto key rotation** on, and a
+     system-assigned identity. Without auto rotation, the disks stay on the key
+     version you pick here.
+  3. On the **key's vault**, under **Access control (IAM)**, assign:
 
-  **Use a separate vault for each cluster's key.** The condition limits which
-  roles the deployer can grant and remove on the vault, but not whose. On a
-  shared vault, one cluster's deployer can remove another cluster's access to its
-  key, and that cluster then stops. A separate key in the same vault does not
-  help, because the role assignments are on the vault.
+     | Role | Assign to | Why |
+     |---|---|---|
+     | Key Vault Crypto Service Encryption User (built-in) | storage identity | the storage accounts reach the key |
+     | Key Vault Crypto Service Encryption User (built-in) | disk encryption set | the disks reach the key |
+     | Reader (built-in) | disk encryption set | the set reads the vault's settings |
+     | custom role with `Microsoft.KeyVault/vaults/read` and `Microsoft.KeyVault/vaults/keys/read` | deployer | the provider checks the vault and the key before it creates anything |
 
-  The vault must use Azure role-based access control. Importing an existing
-  cluster that uses its own key also needs `Microsoft.KeyVault/vaults/read` on
-  the subscription, to find the vault by name. This setup does not grant that;
-  grant it to the deployer for the import.
+     For the custom role, use the vault's resource group as its assignable scope.
+  4. Set `key_vault_key_id`, `disk_encryption_set_id`, and
+     `storage_encryption_identity_id` in the wrapper to the three resource IDs.
+  5. Wait about 10 minutes before the first apply of the wrapper. Azure needs
+     time to honour the set's and the identity's access to the key, and nothing
+     checks it: a clean `terraform plan` does not show it. If the create fails
+     because Azure refuses access to the key, apply again later.
+
+  The step 3 role already lets the deployer read the set and read and assign the
+  identity. If they are in another resource group, give the deployer
+  `Microsoft.Compute/diskEncryptionSets/read` on the set, and
+  `Microsoft.ManagedIdentity/userAssignedIdentities/read` and `/assign/action`
+  on the identity. Don't use a group that another cluster's apply created:
+  destroying that cluster deletes the group with everything in it.
+
+  The provider never changes or deletes the set, the identity, or their role
+  assignments. Keep them as long as the cluster exists; without them it loses
+  access to its data.
+
+  Importing the cluster, for example after its state was lost, finds the vault by
+  name. That needs `Microsoft.KeyVault/vaults/read` on the subscription, which
+  this setup does not grant; grant it to the deployer for the import. If the
+  import cannot find the vault, it leaves all three values empty, and the plan
+  then refuses them.
+- **A cluster adopted from azure-terraform-cnq with its own key**: skip the steps
+  above. The provider goes on managing the cluster's disk encryption set, so the
+  deployer needs one more role on the deployment resource group:
+  `Microsoft.Compute/diskEncryptionSets` `/read`, `/write`, and `/delete`.
+  - The import finds the key's vault by name, which needs
+    `Microsoft.KeyVault/vaults/read` on the subscription. This setup does not
+    grant that; grant it to the deployer for the import.
+  - Destroy deletes the set, but the deployer cannot remove the set's role
+    assignments on the vault. The provider logs a warning, visible with
+    `TF_LOG=WARN`, and leaves them. Remove them by hand.
 - **Capacity reservation group** (wrapper `capacity_reservation_group_id`):
   the provider places every new node VM in the group, which Azure authorizes
   as `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group.
@@ -747,8 +771,9 @@ cluster_node_identity_id = "/subscriptions/<subscription-id>/resourceGroups/<res
 provisioner_identity_id  = "/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<rg>-provisioner"
 ```
 
-Only the node and provisioner identities appear in tfvars. The
-`Qumulo CNQ Deployer*` roles stay on the deployer principal, which is whoever
+Of the principals in this document, only the node and provisioner identities
+appear in tfvars, plus the storage identity when you encrypt with your own key.
+The `Qumulo CNQ Deployer*` roles stay on the deployer principal, which is whoever
 runs terraform. The provider attaches the node identity to every cluster node
 VM and the provisioner identity to each provisioner VM, so attach neither by
 hand. The runner VM, if any, carries only the deployer identity. The full

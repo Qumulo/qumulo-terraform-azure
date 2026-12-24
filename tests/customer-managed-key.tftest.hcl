@@ -1,5 +1,6 @@
-#Plan-only tests of key_vault_key_id, which passes straight to the cluster resource. Every provider is
-#mocked, so no credentials or network access are needed.
+#Plan-only tests of key_vault_key_id, disk_encryption_set_id, and storage_encryption_identity_id, which
+#pass straight to the cluster resource. Every provider is mocked, so no credentials or network access
+#are needed.
 
 mock_provider "azurerm" {}
 
@@ -56,38 +57,115 @@ run "unset_by_default" {
   command = plan
 
   assert {
-    #The provider computes the attribute when it is unset, so the mock fills it in.
-    condition     = var.key_vault_key_id == null && qumulo_filesystem_azure.cluster.key_vault_key_id != ""
-    error_message = "key_vault_key_id must default to null, not to an empty string."
+    #The provider computes the attributes when they are unset, so the mock fills them in.
+    condition = (
+      var.key_vault_key_id == null && var.disk_encryption_set_id == null && var.storage_encryption_identity_id == null &&
+      qumulo_filesystem_azure.cluster.key_vault_key_id != "" && qumulo_filesystem_azure.cluster.disk_encryption_set_id != "" && qumulo_filesystem_azure.cluster.storage_encryption_identity_id != ""
+    )
+    error_message = "The three values must default to null, not to an empty string."
   }
 }
 
-run "key_reaches_the_cluster" {
+run "all_three_reach_the_cluster" {
+  command = plan
+
+  variables {
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+  }
+
+  assert {
+    condition = (
+      qumulo_filesystem_azure.cluster.key_vault_key_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key" &&
+      qumulo_filesystem_azure.cluster.disk_encryption_set_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set" &&
+      qumulo_filesystem_azure.cluster.storage_encryption_identity_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity" &&
+      qumulo_filesystem_azure.cluster.key_vault_id == null
+    )
+    error_message = "The three values must reach the cluster unchanged, and must not touch key_vault_id."
+  }
+}
+
+run "ids_in_another_letter_case_are_accepted" {
+  command = plan
+
+  variables {
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/my-keys-rg/providers/microsoft.keyvault/vaults/my-vault/keys/my-key"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-qumulo-test/providers/microsoft.compute/diskencryptionsets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-qumulo-test/providers/microsoft.managedidentity/userassignedidentities/my-storage-identity"
+  }
+}
+
+run "key_alone_is_refused" {
   command = plan
 
   variables {
     key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
   }
 
-  assert {
-    condition     = qumulo_filesystem_azure.cluster.key_vault_key_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key" && qumulo_filesystem_azure.cluster.key_vault_id == null
-    error_message = "key_vault_key_id must reach the cluster unchanged, and must not touch key_vault_id."
-  }
+  expect_failures = [var.key_vault_key_id]
 }
 
-run "id_in_another_letter_case_is_accepted" {
+run "key_without_the_identity_is_refused" {
   command = plan
 
   variables {
-    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/my-keys-rg/providers/microsoft.keyvault/vaults/my-vault/keys/my-key"
+    key_vault_key_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    disk_encryption_set_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
   }
+
+  expect_failures = [var.key_vault_key_id]
+}
+
+run "key_without_the_set_is_refused" {
+  command = plan
+
+  variables {
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+  }
+
+  expect_failures = [var.key_vault_key_id]
+}
+
+run "set_and_identity_without_the_key_are_refused" {
+  command = plan
+
+  variables {
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+  }
+
+  expect_failures = [var.key_vault_key_id]
+}
+
+run "set_alone_is_refused" {
+  command = plan
+
+  variables {
+    disk_encryption_set_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+  }
+
+  expect_failures = [var.key_vault_key_id]
+}
+
+run "identity_alone_is_refused" {
+  command = plan
+
+  variables {
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+  }
+
+  expect_failures = [var.key_vault_key_id]
 }
 
 run "key_version_is_refused" {
   command = plan
 
   variables {
-    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key/0123456789abcdef0123456789abcdef"
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key/0123456789abcdef0123456789abcdef"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
   }
 
   expect_failures = [var.key_vault_key_id]
@@ -97,7 +175,9 @@ run "key_url_is_refused" {
   command = plan
 
   variables {
-    key_vault_key_id = "https://my-vault.vault.azure.net/keys/my-key"
+    key_vault_key_id               = "https://my-vault.vault.azure.net/keys/my-key"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
   }
 
   expect_failures = [var.key_vault_key_id]
@@ -107,8 +187,34 @@ run "vault_id_is_refused" {
   command = plan
 
   variables {
-    key_vault_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault"
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
   }
 
   expect_failures = [var.key_vault_key_id]
+}
+
+run "another_resource_as_the_set_is_refused" {
+  command = plan
+
+  variables {
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+  }
+
+  expect_failures = [var.disk_encryption_set_id]
+}
+
+run "another_resource_as_the_identity_is_refused" {
+  command = plan
+
+  variables {
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+  }
+
+  expect_failures = [var.storage_encryption_identity_id]
 }
