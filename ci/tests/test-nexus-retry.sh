@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Tests for the second try of a plan in ci/lifecycle.sh, when Nexus did not answer.
+# Tests for the second try of a plan or a create in ci/lifecycle.sh, when Nexus did not answer.
 #
 # Each case runs the whole script with fakes of az, git, terraform, setsid, sleep and date on PATH.
 # The fake terraform numbers its plans. Plan <n> prints the text of the case's file plan.<n>, if there
-# is one, to stderr and ends with the status in that file's first line; any other command passes.
+# is one, to stderr and ends with the status in that file's first line. Applies do the same with
+# apply.<n>; any other command passes.
 #
 # Usage: ci/tests/test-nexus-retry.sh
 # Needs only bash, coreutils, grep, sed, awk, pkill, curl and jq. Exit 0 when every check passes, 1 otherwise.
@@ -44,8 +45,9 @@ cat >"$fakebin/terraform" <<'EOF'
 #!/usr/bin/env bash
 echo "$1" >>"$CASE/terraform"
 echo "terraform_data.hook_watch[0] (local-exec): node VMs: 1 created"
-[ "$1" = plan ] || exit 0
-file="$CASE/plan.$(grep -c -x plan "$CASE/terraform")"
+[ "$1" = apply ] && echo "$*" >>"$CASE/applies"
+[[ "$1" =~ ^(plan|apply)$ ]] || exit 0
+file="$CASE/$1.$(grep -c -x "$1" "$CASE/terraform")"
 [ -f "$file" ] || exit 0
 echo "provider log" >"$TF_LOG_PATH"
 tail -n +2 "$file" >&2
@@ -68,6 +70,7 @@ check() { # $1 what, $2 want, $3 got
 }
 new_case() { case_name=$1; CASE="$work/$1"; mkdir -p "$CASE/tmp"; : >"$CASE/sleeps"; }
 plan() { printf '%s\n' "$2" "${@:3}" >"$CASE/plan.$1"; } # $1 which plan, $2 its status, rest: stderr
+apply() { printf '%s\n' "$2" "${@:3}" >"$CASE/apply.$1"; } # the same for an apply
 run() { # $@ extra arguments; sets out (stdout, one space between label and status) and rc
   local id=00000000-0000-4000-8000-000000000000
   env -i PATH="$fakebin:$PATH" CASE="$CASE" TMPDIR="$CASE/tmp" \
@@ -76,7 +79,7 @@ run() { # $@ extra arguments; sets out (stdout, one space between label and stat
     bash "$script" --auth msi --ref "$(printf 'a%.0s' {1..40})" --run-id 123 --attempt 1 \
     --log-dir "$CASE/log" --owner tester "$@" >"$CASE/out" 2>"$CASE/err"
   rc=$?
-  out=$(sed -E 's/ +/ /' "$CASE/out" | grep -E '^(plan|replan|zones-1|RESULT) ')
+  out=$(sed -E 's/ +/ /' "$CASE/out" | grep -E '^(plan|apply FAILED|replan|zones-1|RESULT)( |$)')
 }
 calls() { paste -s -d ' ' "$CASE/terraform"; }
 retries() { find "$CASE/log" -name 'nexus-retry-*' -printf '%f\n' | sort | paste -s -d ' '; }
@@ -140,6 +143,37 @@ new_case changes-are-not-retried
 plan 2 2 "$nexus"
 run
 check stdout $'plan ok\nreplan FAILED (changes after a fresh apply)\nRESULT fail' "$out"; check retries "" "$(retries)"
+
+# What the provider prints when the registration of a new cluster fails; $1 is the HTTP status.
+register() { printf '%s\n' '' 'Error: Could not register cluster with Nexus' '' \
+  '  with qumulo_filesystem_azure.cluster,' '  on main.tf line 137, in resource "qumulo_filesystem_azure" "cluster":' '' \
+  'The provider could not get a Nexus registration key for the cluster: register' \
+  'cluster 00000000-0000-4000-8000-000000000000 in Nexus account 1: nexus API' "error (HTTP $1): <html>" '</html>' ''; }
+unchanged=$'Nothing was changed. Re-run `terraform apply` once the underlying issue is\nresolved.'
+
+new_case create-retried
+apply 1 1 "$(register 502)" "$unchanged"
+run
+check stdout "$good" "$out"; check exit 0 "$rc"; check calls "init plan apply apply plan apply destroy" "$(calls)"
+check retries "nexus-retry-apply.stderr nexus-retry-apply.stdout nexus-retry-apply.tf.log" "$(retries)"
+check waits 60 "$(cat "$CASE/sleeps")"
+check "first try used the saved plan" 1 "$(sed -n 1p "$CASE/applies" | grep -c 'create.tfplan$')"
+check "second try used the inputs" 1 "$(sed -n 2p "$CASE/applies" | grep -c -e '-var-file=.*ci.tfvars -var-file=.*step.tfvars$')"
+check "logs in the manifest" 3 "$(grep -c ' nexus-retry-apply' "$CASE/log/MANIFEST.sha256")"
+
+new_case create-retried-once
+apply 1 1 "$(register 503)" "$unchanged"; apply 2 1 "$(register 503)" "$unchanged"
+run
+check stdout $'plan ok\napply FAILED\nRESULT fail' "$out"; check exit 1 "$rc"; check calls "init plan apply apply destroy" "$(calls)"
+
+for create in "refused $(register 403)|$unchanged" "changed $(register 502)|The cluster was created." \
+  "two-errors $(register 502)|$unchanged"$'\n\nError: Another one' "other-error Error: Quota exceeded (HTTP 500)|$unchanged"; do
+  new_case "create-not-retried-${create%% *}"
+  create=${create#* }
+  apply 1 1 "${create%|*}" "${create##*|}"
+  run
+  check stdout $'plan ok\napply FAILED\nRESULT fail' "$out"; check exit 1 "$rc"; check calls "init plan apply destroy" "$(calls)"; check retries "" "$(retries)"
+done
 
 echo "nexus retry tests: $pass passed, $fail failed"
 if [ "$fail" -ne 0 ]; then
