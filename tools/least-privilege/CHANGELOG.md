@@ -19,6 +19,15 @@ when you upgrade.
 
 ## Unreleased
 
+**Changed: secrets given as a Key Vault URI**
+- `admin_password_key_vault_id` and `nexus_key_vault_id` are no longer required
+  beside a secret URI. The module finds the vault by name in
+  `azure_subscription_id` and grants the deployer read access to that one
+  secret. Set them only when it can't find the vault.
+- Existing users: nothing changes while they stay set. If you remove one, the
+  plan replaces a grant on the whole vault with one on the secret. Azure can
+  take a few minutes to apply that, so don't run the wrapper right after.
+
 Brings the grants in line with qumulo provider 1.4.39. Everything below was
 checked by a full create, update and destroy of a new cluster as a deployer
 holding only these grants, with no refused calls. The persistent-storage,

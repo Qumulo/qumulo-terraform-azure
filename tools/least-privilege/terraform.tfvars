@@ -13,14 +13,17 @@
 #
 # Inherited from ../../terraform.tfvars: azure_subscription_id, location,
 # resource_group_name, subnet_id, tags, key_vault_id, admin_pwd_or_keyvault_secret_id,
+# nexus_api_token_or_keyvault_secret_id, ssh_public_key_id,
 # deletion_protection, persistent_storage_resource_group, ns_provision, ns_resource_group_name,
 # custom_image_id (also supplies the provisioner's image), blob_/keyvault_/appconfig_private_dns_zone_id,
 # private_link_keyvault_dns_zone_id, private_link_appconfig_dns_zone_id.
 #
 # This file holds only what the wrapper does not know:
 # admin_password_key_vault_id     - (OPTIONAL) Resource ID of the vault holding the cluster admin password,
-#                                    only when admin_pwd_or_keyvault_secret_id is a secret URI (the URI
-#                                    does not name the vault's resource group). Default = null.
+#                                    only when admin_pwd_or_keyvault_secret_id is a secret URI and the
+#                                    module can't find its vault by name. Default = null.
+# nexus_key_vault_id              - (OPTIONAL) The same for the vault holding the Nexus API token
+#                                    (nexus_api_token_or_keyvault_secret_id). Default = null.
 # deployer_principal_id           - (OPTIONAL) Object ID of an existing principal to deploy as (a user,
 #                                    service principal, or runner-VM managed identity). Default = null:
 #                                    a user-assigned managed identity named <rg>-deployer is created
@@ -55,6 +58,7 @@
 
 #------------OPTIONAL------------------
 admin_password_key_vault_id    = null
+nexus_key_vault_id             = null
 deployer_principal_id          = null
 deployer_principal_type        = "User"
 operator_principal_ids         = {}
