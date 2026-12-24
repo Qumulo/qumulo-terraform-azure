@@ -588,6 +588,8 @@ finish() {
   # process tree, or SIGKILL, can stop it; the scheduled sweep covers that.
   trap '' INT TERM HUP PIPE
   trap - EXIT
+  # The signal may have come inside a function, whose az_log would still hold here.
+  local az_log=locks.stderr
   [ "$completed" = 1 ] || [ "$result" != 0 ] || result=3
   if [ "$applied" = 1 ]; then
     tf_session=1

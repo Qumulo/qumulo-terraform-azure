@@ -7,6 +7,7 @@
 # destroy leaves there). dns holds what the runner's resolver knows, "<name> <address>" a line. A file
 # <name>.after replaces <name> once the clock has reached the time in the file "later". A file
 # fail holds text; every az call with that text in it fails, up to the time in "later" if there is one.
+# The script gets TERM once the clock has reached the time in the file "stop".
 #
 # Usage: ci/tests/test-private-dns.sh
 # Needs only bash, coreutils, grep, sed, awk, pkill and jq. Exit 0 when every check passes, 1 otherwise.
@@ -75,6 +76,8 @@ cat >"$fakebin/sleep" <<'EOF'
 case "$1" in 15 | 240) exec /bin/sleep "$1" ;; esac
 echo "$1" >>"$CASE/sleeps"
 echo $(( $(cat "$CASE/clock") + $1 )) >"$CASE/clock"
+# TERM, because a script started in the background ignores INT.
+if [ -f "$CASE/stop" ] && [ "$(cat "$CASE/clock")" -ge "$(cat "$CASE/stop")" ]; then rm "$CASE/stop"; kill -TERM "$PPID"; fi
 EOF
 cat >"$fakebin/date" <<'EOF'
 #!/usr/bin/env bash
@@ -209,6 +212,14 @@ new_case answer-comes-later
 cp "$CASE/dns" "$CASE/dns.after"; sed -i '/vault/d; s/10.240.0.32/192.0.2.7/' "$CASE/dns"; echo 1000400 >"$CASE/later"
 run "$wrapper"
 check stdout "$passed" "$out"; check waited 400 "$(waited)"
+
+new_case stopped-while-it-waits   # the locks can't be read: two minutes for check_locked, then this check waits for a name
+sed -i 's/10.240.0.31/10.240.0.99/' "$CASE/dns"; echo 'lock list' >"$CASE/fail"; echo 1000200 >"$CASE/stop"
+run "$wrapper" --step deletion-protection
+check stdout "$clean"$'\nRESULT not-tested' "$out"; check exit 3 "$rc"
+check "the cleanup points at locks.stderr" 1 "$(grep -c '^protection-off  *not complete (see locks.stderr)$' "$CASE/out")"
+check "every refused lock call is in it" "$(calls 'lock list')" "$(grep -c refused "$CASE/log/locks.stderr")"
+check "the errors of this check hold none" "" "$(cat "$CASE/log/private-dns.stderr")"
 
 for text in 'resource list -g main --query [?tags.ci_run=='"'123-1-m'"'].id' 'private-endpoint list' 'dns-zone-group list'; do
   new_case "read-fails-${text%% *}"

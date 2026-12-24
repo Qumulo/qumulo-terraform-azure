@@ -168,6 +168,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `create_keyvault_private_endpoint` or `create_appconfig_private_endpoint`, the script checks after the
   create, after the tag edit and after every step that changes the cluster, and prints one `private-dns`
   line each time. With all three off it checks nothing and prints nothing.
+  A commit whose `lifecycle.sh` has no `check_private_dns` can't be tested with endpoints: its floating-IP
+  count stops at the network interface of an endpoint.
   - Every storage account of the run, its vault and its store has exactly one endpoint, as switched on,
     and the connection is `Approved`.
   - Where the provider writes the DNS record (`private_link_keyvault_dns_zone_id`,
