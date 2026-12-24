@@ -408,7 +408,7 @@ tf() { # $1 log name (unique per run), rest: terraform arguments
 lock_error() { grep -q -F 'Error acquiring the state lock' "$log_dir/$1.stderr" "$log_dir/nexus-retry-$1.stderr" 2>/dev/null; }
 # A plan that failed only because Nexus did not answer while the provider started says nothing about
 # the wrapper, so it is made once more. The second try has its own logs, nexus-retry-<name>, and its
-# result counts whatever it is. Only for plans: they change nothing.
+# result counts whatever it is.
 tf_plan() { # $1 log name, rest: terraform plan arguments
   local s=$1 rc; shift
   tf "$s" plan "$@"; rc=$?
@@ -417,6 +417,13 @@ tf_plan() { # $1 log name, rest: terraform plan arguments
     tf "nexus-retry-$s" plan "$@"; rc=$?
   fi
   return "$rc"
+}
+# The create registers the cluster with Nexus before it makes anything. When that one call ends in a
+# server error of Nexus and the provider says that nothing was changed, the create is made once more.
+nexus_refused_create() {
+  local text; text=$(tr -s '[:space:]' ' ' <"$log_dir/apply.stderr")
+  [[ "$text" == *"Error: Could not register cluster with Nexus "*"(HTTP 5"[0-9][0-9]")"*" Nothing was changed."* ]] \
+    && [ "$(grep -c '^Error: ' "$log_dir/apply.stderr")" = 1 ]
 }
 vars=(-var-file="$work/ci.tfvars")
 # Optional steps change one setting each through a second file, which outranks the first.
@@ -877,7 +884,8 @@ check_network_access() {
 check_tools() {
   local vms vm ws n=0 try f found=0 start
   az_fresh
-  if grep -q -E '\(local-exec\):.*(node VMs: [0-9]+ created|provisioner VM created|provisioner: )' "$log_dir/apply.stdout"; then
+  # The second file is there only when the create was made twice.
+  if grep -q -s -E '\(local-exec\):.*(node VMs: [0-9]+ created|provisioner VM created|provisioner: )' "$log_dir"/{,nexus-retry-}apply.stdout; then
     step apply-watch ok
   else
     step apply-watch "FAILED (no VM or provisioner line)"; result=1
@@ -1155,7 +1163,10 @@ step plan ok
 
 applied=1
 if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
-  step apply FAILED; result=1; exit
+  # Not the saved plan again: the apply may have written state, and then Terraform calls it stale.
+  if ! nexus_refused_create || ! { sleep 60; tf nexus-retry-apply apply -no-color -auto-approve "${vars[@]}"; }; then
+    step apply FAILED; result=1; exit
+  fi
 fi
 step apply ok
 check_floats create
