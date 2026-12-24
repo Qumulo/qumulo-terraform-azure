@@ -56,9 +56,39 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   `ci-lock`), and no `listKeys` on the account: an account key would give full control of every
   container in it.
 - **Presets:** `ci/presets/<name>` holds a named step list, one `--step` value per line, which
-  workflows pass instead of free-form steps. `basic`, which every pull
-  request runs, resizes the NeuralSearch VM; `topology` is the full sequence below and resizes the
-  cluster's nodes at its end.
+  workflows pass instead of free-form steps. A `#` starts a comment. `basic`, which every pull
+  request runs, starts with 3 nodes and deletion protection and resizes the NeuralSearch VM; `topology` starts the same
+  way and is the full sequence below; `default` has no steps, so its cluster has the one node of the
+  inputs and its run ends after the tag edit with the destroy and the leftovers check.
+- **The start of the cluster:** `--step start-nodes=N`, which must come first, is part of the create
+  and no change after it. The cluster is created with N nodes (3-24) in place of the inputs'
+  `node_count`, a made-up `cluster_fqdn` (left out when the inputs ask for no floating IPs), and
+  `node_tags` for the tag `ci_window`. After the create the script checks that each node VM has its own
+  value, and that every NIC, disk and the NeuralSearch VM has the shared one. The count is in the
+  preset, so it belongs to the commit under test: a branch with an older preset starts as it always did.
+- **Deletion protection:** `--step deletion-protection`, first or right after `start-nodes=N`, creates the
+  cluster with `deletion_protection = true`, whatever the inputs say. `basic` and `topology` have it,
+  `default` does not. The provider then puts a `CanNotDelete` lock on each node VM, each storage account
+  and the NeuralSearch VM. The script checks after the create and after every step that exactly these have
+  one, so a node that a step adds must be locked too. `rotate-ssh-key` is the exception: a new key
+  replaces the NeuralSearch VM, which the provider refuses while the VM is protected, so the script turns
+  protection off before that step and on again after it. As its last change it applies
+  `deletion_protection = false` and checks that no lock is left. The switch and the way back are in the
+  same script on purpose: leave `deletion_protection` false in the inputs, because a commit with an older
+  script would not turn it off.
+- **When a run ends with protection on:** the provider refuses a destroy while the state says
+  `deletion_protection = true`. After a failure, a signal or a time limit the script makes no apply,
+  because on a half-made cluster that would first go on with the change that failed. It deletes the locks
+  on this run's own VMs and storage accounts, with 3 minutes of tries, and the destroy's refresh then
+  finds protection off. When that refresh can't read the locks, it keeps the old value and the destroy is
+  refused. The script then writes `false` into the state itself and destroys without a refresh. The
+  provider removes each lock before it deletes the resource, so this works with locks still there.
+  `locks.stderr` and `locks.txt` in the log directory have the details.
+- **vCPUs of a preset:** the Azure test keeps a fixed number of node vCPUs free for a run: 24 for
+  `basic` (3 nodes of 8) and 48 for `topology`. A replacement or a new node size builds all new nodes
+  before the old ones go, so both count. `tests/test-presets.sh` adds this up for every step. The
+  Azure test refuses a `basic` that has `start-nodes` with more than 3 nodes, or with a step that adds
+  or replaces nodes.
 - **Safety:**
   - Inputs are validated before any login, and the resource group names stay off stdout.
   - Variable files that come with the ref are removed, and tool configuration stays in a private
@@ -71,7 +101,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   destroy short; the scheduled sweep catches that. In a workflow, mark the job and the step that
   runs the script `always()` so a cancel does not signal it, and stop it at a deadline with
   `timeout --preserve-status --signal=INT`: the script then destroys and its exit code comes through.
-- **Optional steps** (`--step`, repeatable, run in order after the tag edit): each applies one
+- **Optional steps** (every other `--step`, repeatable, run in order after the tag edit): each applies one
   change, re-plans (no changes allowed) and recounts the floating IPs.
   - `nodes=N`: change `node_count` in place, a scale up or down.
   - `zones=1,2,3`: change `availability_zones`, which the provider always does as a full
@@ -79,13 +109,14 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   - `nodes=N,zones=Z`: both in one apply, one replacement.
   - `replace`: the wrapper's replace trigger.
   - `rotate-ssh-key`: point `ssh_public_key_id` at `$LP_ROTATE_SSH_KEY_ID`; fails if any node VM is
-    replaced. The deployer needs Reader on the new key first.
+    replaced. The deployer needs Reader on the new key first. With `deletion-protection` and
+    NeuralSearch it takes three applies: protection off, the new key, protection on.
   - `vm-type=S`: change `vm_type` to another L-series size, which the provider does as a full
     replacement; fails unless every node VM is a new one of that size and the
     NeuralSearch VM, if there is one, is untouched.
   - `ns-vm-type=S`: change `ns_vm_type` to another D-series size; fails unless the NeuralSearch
     appliance is still the same VM, in that size, and no node VM changed. Skipped when the inputs leave `ns_provision` off.
-  - `node-tags`: set `node_tags` for the tag `ci_window`, and give the same tag a shared value in
+  - `node-tags`: set `node_tags` for the tag `ci_window` (to other values than `start-nodes` did), and give the same tag a shared value in
     `tags`; fails unless each node VM has its own value, every NIC, disk and the NeuralSearch VM
     has the shared one, and no node VM was replaced. The NeuralSearch OS disk is only listed: the
     provider does not update its tags yet. It fails on fewer than 3 nodes. It needs no rights beyond the tag edit's.
@@ -108,17 +139,27 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   Run this when the module's roles or assignments change, not on every run; the plan check below
   runs every time.
 
-  The full topology sequence (`ci/presets/topology`) covers scale up, scale down, replacement in both
-  directions and a larger node size. Its last step is `--step vm-type=Standard_L16s_v4`, which replaces
-  the one node that is left with one of twice the size. The steps before it:
+  The full topology sequence (`ci/presets/topology`) covers replacement in both directions, scale down,
+  a larger node size and scale up:
 
   ```
-  --step nodes=3 --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 --step nodes=1
+  --step start-nodes=3 --step deletion-protection --step rotate-ssh-key --step node-tags --step zones=1,2,3 --step zones=1 \
+    --step nodes=1 --step vm-type=Standard_L16s_v4 --step nodes=3
   ```
 
-  That is 1 node in one zone → 3 nodes (scale up) → key rotation in place → one tag value per node → 3 nodes across zones
-  (replacement) → 3 nodes in one zone (replacement) → 1 node (scale down). The cross-zone step needs VM capacity in every zone
-  used.
+  | Step | Cluster after it | Most node vCPUs during it |
+  |---|---|---|
+  | `start-nodes=3` | 3 nodes of 8 vCPUs in one zone | 24 |
+  | `rotate-ssh-key` | the same nodes with the new key | 24 |
+  | `node-tags` | the same nodes with new tag values | 24 |
+  | `zones=1,2,3` | 3 new nodes across zones | 48 |
+  | `zones=1` | 3 new nodes in one zone | 48 |
+  | `nodes=1` | 1 node (scale down) | 24 |
+  | `vm-type=Standard_L16s_v4` | 1 new node of 16 vCPUs | 24 |
+  | `nodes=3` | 3 nodes of 16 vCPUs (scale up) | 48 |
+
+  The scale up comes last on purpose: a resize of 3 nodes would need 72 vCPUs. The cross-zone step needs
+  VM capacity in every zone used.
 - **Floating IPs:** after create and after every step, the floating IPs attached to the node NICs
   (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
@@ -139,7 +180,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   to 14 columns, one space, the status), except the `RESULT` lines. This is the complete list; a
   public log filter may pass exactly these and withhold anything else, so a change here is a change
   to that filter. `<n>` is a decimal number; `<step>` is a `--step` value with `=` and `,` turned
-  into `-` (for example `nodes-3-zones-1-2-3`); `<hex12>` is the first 12 hex digits of the commit.
+  into `-` (for example `nodes-3-zones-1-2-3`), and `start-nodes=N` and `deletion-protection` print no such line; `<hex12>` is the first 12 hex digits of the commit.
 
   | label | status |
   |---|---|
@@ -160,7 +201,9 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `resize` | `ok (<n> node VMs replaced, all <size>)`, `ok (same VM, now <size>)`, `FAILED (see resize-vms.txt)` |
   | `search-vm` | `ok (untouched by <step>)`, `FAILED (see resize-vms.txt)` |
   | `rotation` | `ok (no node replaced: <n> VMs unchanged)`, `FAILED (node VMs changed or could not be listed)` |
-  | `node-tags-check` | `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)`, `FAILED (needs at least 3 nodes)`, `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
+  | `node-tags-check` | after the create with `start-nodes=N`, and after the step `node-tags`: `ok (<n> node VMs, one value each)`, `FAILED (node VMs changed or could not be listed)` (the step only), `FAILED (needs at least 3 nodes)` (the step only), `FAILED (tags could not be read)`, `FAILED (node values, see node-tags.txt)`, `FAILED (shared value, see node-tags.txt)` |
+  | `protection` | with `deletion-protection`: `ok (<n> node VMs, <n> storage accounts, <n> NeuralSearch VMs locked after create)`, `FAILED after create (see locks.txt)`, the same two with `<step>` for `create`; after protection was turned off `ok (no locks left)`, `FAILED (locks left or not readable, see locks.txt)`; `FAILED (could not be turned on again after rotate-ssh-key)` |
+  | `protection-off` | with `deletion-protection`: `ok`, `FAILED` for the apply that turns it off; `ok (no locks left before the destroy)`, `not complete (see locks.stderr)` when the script deleted the locks itself |
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
@@ -265,6 +308,33 @@ Tests the `apply-watch`, `boot-logs`, and `provisioner-log` checks, with fakes o
 ci/tests/test-tool-rights.sh
 ```
 
+## `tests/test-node-tags.sh`
+
+Tests the `node-tags` step and `start-nodes`, with fakes of every tool:
+
+```
+ci/tests/test-node-tags.sh
+```
+
+## `tests/test-protection.sh`
+
+Tests `deletion-protection`, with fakes of every tool that act as the provider's source says: a run that
+passes, and runs that fail or are interrupted at each apply. Every case must end with the cluster and its
+locks gone:
+
+```
+ci/tests/test-protection.sh
+```
+
+## `tests/test-presets.sh`
+
+Checks that `lifecycle.sh` accepts every line of `ci/presets/`, and that no step of a preset has more node
+vCPUs at once than the Azure test keeps free:
+
+```
+ci/tests/test-presets.sh
+```
+
 ## `tests/test-leftovers.sh`
 
 Tests `lifecycle.sh`'s leftovers check with no cloud access: it runs the whole script with fake `az`,
@@ -299,15 +369,23 @@ Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there 
 | Workflow | Starts | Tests | Result |
 |---|---|---|---|
 | `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
-| `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation | the commit status `azure / topology` |
+| `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation; beside it, a deployment of one node without NeuralSearch and without optional steps | the commit status `azure / topology` |
 
 - **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
   Without a version it takes the newest provider release. The branch must contain the workflow.
 - **One at a time:** a second topology run waits for the first. GitHub keeps one waiting run: starting a
   third cancels the one that waits.
-- **The status** is `success` only for a full pass. `failure` means that the tested code failed, and `error`
-  that nothing was tested or the run was cancelled. It names the provider version and links the run. A
-  version that cannot be found fails the run and leaves the commit's status as it was.
+- **Two parts side by side:** the jobs `topology` and `default_deploy` call `azure.yml` with the presets
+  `topology` and `default`. Each starts a private run of its own, waits for a place by itself, and cleans up
+  after itself. When one part ends early, the other goes on: a part that a newer push replaced, or whose role
+  change waits for approval, fails and does not cancel the run, as `azure / test` does. "Re-run failed jobs"
+  repeats the part that failed.
+- **The status** is one for both parts. It is `success` only when both passed. `failure` means that the tested
+  code failed in one of them, and `error` that none failed and at least one was not tested or was cancelled.
+  The text names the part that decided and says in a word how the other ended, for example
+  `default deploy: failure: apply FAILED (private run 12); topology passed; provider 1.5.1`. It links the
+  run, whose jobs show both results in full. A version that cannot be found fails the run and leaves the
+  commit's status as it was.
 - **For a gate that reads the status:** any writer can post a status of this name. Take only those that
   `github-actions[bot]` created.
 
@@ -326,6 +404,19 @@ unfinished:
    topology run with that release began on `main` that evening, when one began on this commit that day, or
    when this commit already has a result with it. So a commit that failed is not tested again by itself: start
    it by hand, for example after an outage. One that ended without a test is tried again the next evening.
+   A `failure` counts as a result even when the other part was not tested, which its text then says: "Re-run
+   failed jobs" runs both again. A topology run that ended during the day because a role change waited for
+   approval counts as begun on this commit that day: re-run it once the change is approved, or it is tried
+   again a day later.
+
+   It is also skipped when only documentation changed since the last commit on `main` that passed or failed
+   with that release. So a merge of documentation costs no test, and does not repeat one that failed. The log
+   of the pass names that commit. A `failure` whose other part was not tested does not count here: the test
+   runs, unless an earlier commit has a result of both parts and only documentation changed since. When the
+   changes cannot be read in full, the test runs: for example when `main` was rewritten, or when 300 files or
+   more changed. What counts as documentation is the rule of the step `docs` in `azure.yml`. `azure-watch.sh`
+   holds a copy of it: change both together. This does not apply to a new provider release or to a start by
+   hand.
 
 After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
 workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.
@@ -335,7 +426,8 @@ by hand there:
 
 - When the newest run of either workflow fails, it opens the issue, or adds a comment to the open one.
 - A cancelled run for a named provider version is reported too, when that version has no other result: it is
-  not started again. Re-run it, for example once a role change is approved.
+  not started again. Re-run it, for example once a role change is approved. (A topology run that waits for
+  that approval fails, and is reported as a failed one.)
 - It closes the issue when the newest run of both has passed, and not while that run is being run again.
 - A push that changed only documentation does not count, nor does a run with an older provider version than one
   already tested.

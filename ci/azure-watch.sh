@@ -6,7 +6,8 @@
 #   azure-watch.sh newest           the provider version to test: the one IN_PROVIDER_VERSION names,
 #                                   or the newest release. Writes version=X.Y.Z to GITHUB_OUTPUT.
 #   azure-watch.sh status pending   posts the commit status "azure / topology" on GITHUB_SHA
-#   azure-watch.sh status final     the same with the result: RESULT (of the job), CODE, and TEXT
+#   azure-watch.sh status final     the same with the result of both parts: RESULT (of the job), CODE, and TEXT
+#                                   of topology, DEFAULT_RESULT, DEFAULT_CODE, and DEFAULT_TEXT of the default deploy
 #   azure-watch.sh pass             one pass of the watch on main: keeps the issue about failed runs,
 #                                   and starts at most one run
 #
@@ -18,7 +19,9 @@
 #      newest hand start without a version has a result with it: azure-topology.yml with that version;
 #   3. in the evening, US Pacific time: azure-topology.yml with the newest release, unless one with it began on
 #      main this evening, or the head commit has passed or failed with it, or a run with it began on the
-#      commit today. A commit that was not tested, status error, is tried again the next evening.
+#      commit today. A commit that was not tested, status error, is tried again the next evening. Nor does it
+#      start when an earlier commit has passed or failed with that release and only documentation changed since.
+#      When that is not certain, it starts. A failure whose other part was not tested does not count for this.
 # A run counts as a start whatever its end, so a cancelled one is not started again; the issue names it.
 # The run titles and the commit statuses are the only memory. A list that cannot be read starts nothing.
 #
@@ -43,6 +46,7 @@ readonly DAILY_STARTS_MAX=3          # DAILY_STARTS_MAX, runs: of one workflow o
 readonly REGISTRY='https://qumulo-terraform-registry.s3.us-east-1.amazonaws.com/v1/providers/qumulo/qumulo'
 readonly VERSION_RE='^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$'
 readonly CONTEXT='azure / topology'
+readonly STATUS_TEXT_MAX=140 # characters: GitHub's limit for the text of a status
 readonly BOT='github-actions[bot]'
 readonly ZONE='America/Los_Angeles'
 readonly ISSUE_TITLE='Azure tests failed on main'
@@ -206,44 +210,85 @@ command_newest() {
 # The commit status
 # ---------------------------------------------------------------------------
 
-# command_status pending|final. A success needs both the job's success and the code pass: a result that is
-# missing, skipped, or cancelled is an error.
+# read_part <result> <code> <text>: PART_STATE and PART_TEXT of one part. A success needs both the job's success and
+# the code pass: a result that is missing, skipped, or cancelled is an error.
+PART_STATE='' PART_TEXT=''
+read_part() {
+  PART_STATE=error
+  PART_TEXT=$3
+  case $2 in
+    pass) if [[ "$1" == success ]]; then PART_STATE=success; else PART_TEXT=''; fi ;;
+    fail | refused-calls | leak | deadline | killed) PART_STATE=failure ;;
+    *) ;;
+  esac
+  # The text is one of azure.yml's own; anything else is not shown.
+  if [[ ! "$PART_TEXT" =~ ^[A-Za-z0-9\ :\;,/?().-]{1,100}$ ]]; then PART_TEXT='not tested: no result'; fi
+}
+
+# in_a_word <state>
+in_a_word() {
+  case $1 in
+    success) printf 'passed' ;;
+    failure) printf 'failed' ;;
+    *) printf 'not tested' ;;
+  esac
+}
+
+# both_parts <the longest text>: STATE and STATUS_TEXT of the two parts together. A part that failed makes a failure,
+# otherwise one that was not tested an error. The text is that of the part that decided, topology's when both are
+# the same, then the other's state in a word. A text that is too long loses its private run number, then its end.
+STATE='' STATUS_TEXT=''
+both_parts() {
+  local state text name='topology: ' rest most
+  read_part "${RESULT-}" "${CODE-}" "${TEXT-}"
+  state=$PART_STATE text=$PART_TEXT
+  read_part "${DEFAULT_RESULT-}" "${DEFAULT_CODE-}" "${DEFAULT_TEXT-}"
+  rest="; default deploy $(in_a_word "$PART_STATE")"
+  if [[ "$state" != failure && "$PART_STATE" == failure ]] || [[ "$state" == success && "$PART_STATE" == error ]]; then
+    rest="; topology $(in_a_word "$state")"
+    name='default deploy: ' state=$PART_STATE text=$PART_TEXT
+  fi
+  most=$(($1 - ${#name} - ${#rest}))
+  if ((${#text} > most)); then text=${text% (private run *)}; fi
+  STATE=$state
+  STATUS_TEXT=$name${text:0:most}$rest
+}
+
+# command_status pending|final
 command_status() {
-  local state=pending text='running' body
+  local state=pending text='running' tail body
   if [[ ! "${VERSION-}" =~ $VERSION_RE || ! "${GITHUB_SHA-}" =~ ^[0-9a-f]{40}$ || ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]{0,19}$ ]]; then
     problem 'no version, commit, or run to post a status for'
     return 0
   fi
+  tail="; provider $VERSION"
   if [[ "$1" == final ]]; then
-    state=error
-    text=${TEXT-}
-    case ${CODE-} in
-      pass) if [[ "${RESULT-}" == success ]]; then state=success; else text=''; fi ;;
-      fail | refused-calls | leak | deadline | killed) state=failure ;;
-      *) ;;
-    esac
-    # The text is one of azure.yml's own; anything else is not shown.
-    if [[ ! "$text" =~ ^[A-Za-z0-9\ :\;,/?().-]{1,100}$ ]]; then text='not tested: no result'; fi
+    both_parts "$((STATUS_TEXT_MAX - ${#tail}))"
+    state=$STATE text=$STATUS_TEXT
   fi
-  body=$(jq -cn --arg state "$state" --arg context "$CONTEXT" --arg text "$text; provider $VERSION" \
+  body=$(jq -cn --arg state "$state" --arg context "$CONTEXT" --arg text "$text$tail" \
     --arg url "$WEB/$REPO/actions/runs/$GITHUB_RUN_ID" '{state: $state, context: $context, description: $text, target_url: $url}')
   call "$STATUS_READ_TRIES" POST "/statuses/$GITHUB_SHA" "$body"
   if [[ "$CODE_HTTP" == 201 ]]; then
-    say "$CONTEXT: $state, $text; provider $VERSION"
+    say "$CONTEXT: $state, $text$tail"
   else
     problem "the status could not be posted (HTTP $CODE_HTTP)"
   fi
 }
 
 # read_status <commit> <version>: STATUS, the state of the newest final status of that commit and version, or none.
+# HALF is 1 when its text says, in the words of both_parts, that the other part was not tested, otherwise 0.
 # Return 1 when the statuses could not be read.
-STATUS=none
+STATUS=none HALF=0
 read_status() {
+  local answer
   list "/commits/$1/statuses" '' "$WORK/statuses" || return 1
-  STATUS=$(jq -r --arg context "$CONTEXT" --arg bot "$BOT" --arg tail "; provider $2" '
+  answer=$(jq -r --arg context "$CONTEXT" --arg bot "$BOT" --arg tail "; provider $2" '
     [.[] | select(.context == $context and .creator.login == $bot and .state != "pending")
-         | select(.description | strings | endswith($tail))] | sort_by(.id) | last | .state // "none"' \
-    "$WORK/statuses" 2>/dev/null)
+         | select(.description | strings | endswith($tail))] | sort_by(.id) | last
+    | if . == null then "none 0" else "\(.state) \(if .description | endswith(" not tested" + $tail) then 1 else 0 end)" end' \
+    "$WORK/statuses" 2>/dev/null) || return 1
+  read -r STATUS HALF <<<"$answer"
 }
 
 # ---------------------------------------------------------------------------
@@ -310,6 +355,72 @@ evening() {
   TZ=$ZONE date -d "$day $DAILY_FROM_HOUR:00" +%s
 }
 
+# tested_before <head> <version>: BEFORE, the commit of the newest topology run on main that has passed or failed with
+# that version on another commit, and STATUS, its result. A failure whose other part was not tested is passed over:
+# nothing else would test that part. Looks at ten commits. Return 1 for none, or when the statuses of one could not
+# be read.
+BEFORE=''
+tested_before() {
+  local commits
+  commits=$(jq -r --arg head "$1" --arg version "$2" '
+    [.[] | select(.branch == "main" and .sha != $head and (.title | IN("azure-topology newest", "azure-topology " + $version)))
+         | .sha | strings | select(test("^[0-9a-f]{40}$"))]
+    | reduce .[] as $sha ([]; if any(.[]; . == $sha) then . else . + [$sha] end) | .[:10][]' "$WORK/azure-topology.yml") || return 1
+  # Not a pipe: BEFORE and STATUS must outlive the loop.
+  while read -r BEFORE; do
+    [[ -n "$BEFORE" ]] || return 1
+    if ! read_status "$BEFORE" "$2"; then
+      problem "the statuses of $BEFORE could not be read (HTTP $CODE_HTTP); it does not count as tested"
+      return 1
+    fi
+    if [[ "$STATUS" == success || "$STATUS" == failure ]] && ((!HALF)); then return 0; fi
+  done <<<"$commits"
+  return 1
+}
+
+# is_documentation <path>: the rule of azure.yml's step "docs", with its list of exceptions. That step must not read a
+# file of the tested commit, so the rule is there and here: change both together.
+exclude=()
+is_documentation() {
+  local path=$1 item
+  # Hook files are sent to the nodes: never documentation.
+  [[ "$path" != hooks/* ]] || return 1
+  for item in "${exclude[@]}"; do
+    [[ "$path" != "$item" ]] || return 1
+  done
+  case $path in
+    *.md | docs/* | images/* | LICENSE | .gitignore | .config/.terraform-docs.yml) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# only_documentation_since <from> <to>: return 0 when <to> is ahead of <from> and every path changed between them is
+# documentation, the old name of a renamed file too. Return 1 otherwise, and whenever it is not certain.
+only_documentation_since() {
+  local state base count path
+  local -a paths
+  # The page is one of commits. The files are all on the first one, but GitHub lists no more than 300.
+  call "$STATUS_READ_TRIES" GET "/compare/$1...$2?per_page=1&page=1"
+  # A line break in a name becomes a "?", which changes nothing for the patterns.
+  if [[ "$CODE_HTTP" != 200 ]] || ! jq -e -r '
+    def text: if type == "string" then gsub("\n"; "?") else error("no text") end;
+    "\(.files | if type == "array" then length else error("no list") end) \(.status | text) \(.merge_base_commit.sha | text)",
+    (.files[] | (.filename | text), (if .status == "renamed" or .previous_filename != null then .previous_filename | text else empty end))' \
+    "$WORK/answer" >"$WORK/changed" 2>/dev/null; then
+    problem "the changes since $1 could not be read (HTTP $CODE_HTTP); they count as more than documentation"
+    return 1
+  fi
+  mapfile -t paths <"$WORK/changed"
+  read -r count state base <<<"${paths[0]}"
+  if [[ "$state" != ahead || "$base" != "$1" ]] || ((count == 0 || count >= 300)); then
+    say "the changes since $1 are not certain ($state, $count files): they count as more than documentation"
+    return 1
+  fi
+  for path in "${paths[@]:1}"; do
+    is_documentation "$path" || return 1
+  done
+}
+
 # start_one <CUT of azure.yml's list> <CUT of azure-topology.yml's>: the pass's one start, by the rules at the top.
 start_one() {
   local basic_cut=$1 topology_cut=$2 head release tested tried other rc=0 since
@@ -371,6 +482,8 @@ start_one() {
     --argjson day "$((since - (DAILY_FROM_HOUR - DAILY_UNTIL_HOUR) * 3600))"; then
     # The day of a commit begins where the window of the evening before ended.
     say "nothing to start: topology with provider $AVAILABLE began this evening, or on this commit today"
+  elif tested_before "$head" "$AVAILABLE" && only_documentation_since "$BEFORE" "$head"; then
+    say "nothing to start: only documentation changed since $BEFORE, which has a topology result with provider $AVAILABLE: $STATUS"
   else
     start azure-topology.yml "$AVAILABLE"
   fi
