@@ -169,11 +169,36 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   (non-primary IP configurations) must equal `floating_ip_count` (the wrapper's default, 3, when the inputs leave it out). Qumulo
   Core moves them at run time using the node identity, so a missing Cluster Node grant shows up here,
   not in Terraform's logs.
+- **Private endpoints and DNS:** when `LP_TFVARS` turns on `create_storage_private_endpoint`,
+  `create_keyvault_private_endpoint` or `create_appconfig_private_endpoint`, the script checks after the
+  create, after the tag edit and after every step that changes the cluster, and prints one `private-dns`
+  line each time. With all three off it checks nothing and prints nothing.
+  A commit whose `lifecycle.sh` has no `check_private_dns` can't be tested with endpoints: its floating-IP
+  count stops at the network interface of an endpoint.
+  - Every storage account of the run, its vault and its store has exactly one endpoint, as switched on,
+    and the connection is `Approved`.
+  - Where the provider writes the DNS record (`private_link_keyvault_dns_zone_id`,
+    `private_link_appconfig_dns_zone_id`), the endpoint has a DNS zone group in state `Succeeded` for that zone.
+  - The name of each endpoint resolves on the runner to the endpoint's private address and nothing else.
+    So every service with an endpoint needs its zone in the inputs. With `--auth oidc` the runner isn't on
+    the virtual network, so names are not checked, and the line says so.
+
+  Azure's lists lag and a read can fail, so those are tried for 2 minutes. Names get 10 minutes in all,
+  because a record and a zone link take time to work and the runner can hold an earlier answer. A read that
+  still fails, or that shows nothing, fails the check. `private-dns.txt` in the log directory has each try with
+  its time, `private-dns.stderr` the errors.
+
+  After the destroy, the private DNS zones named in `LP_TFVARS` must hold no record but the `SOA` and no
+  virtual network link but `ci-prelink`. The Azure test makes that link itself before the run, because a zone
+  the provider writes to must be linked already. A zone the wrapper writes to must not be: it makes
+  its own link, and Azure allows one for each zone and network. The zones must be the run's own, since anything
+  else in them counts as left behind.
 - **Leftovers check:** after the destroy, anything in the run's resource groups that carries its
   `ci_run` tag or its deployment name was left behind. Azure's resource list lags behind deletes, so
   while it shows something the script lists again every 30 s, for about 3 minutes over all the
   groups; what the last listing shows is a leak. A listing that fails is `UNKNOWN`, also a leak;
-  `leftovers.tsv` then holds what the listing before it showed, if anything.
+  `leftovers.tsv` then holds what the listing before it showed, if anything. The DNS zones share the 3
+  minutes; a listing of a zone that fails is made again until they are over.
 - **Exit codes:** `0` pass, `1` fail, `3` not tested, `4` something was left behind, or the
   leftovers check could not run.
 - **Nexus:** a plan that fails with `Could not contact Nexus` is made once more after 30 s, and the
@@ -196,6 +221,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `plan` | `ok`, `FAILED`, `FAILED (state locked)` |
   | `apply` | `ok`, `FAILED` |
   | `floats` | `ok (<n> attached after create)`, `ok (<n> attached after <step>)`, `FAILED after create (<n> attached, want <n>)`, `FAILED after <step> (<n> attached, want <n>)`, with `error` in place of the first `<n>` when the count could not be read |
+  | `private-dns` | with a `create_*_private_endpoint` on: `ok (<n> endpoints approved, names resolve to them, after create)`, with `--auth oidc` `ok (<n> endpoints approved, names not checked, after create)`; `FAILED after create (could not be read; see private-dns.txt)`, `FAILED after create (an endpoint is missing or not approved; see private-dns.txt)`, `FAILED after create (a DNS zone group is missing or not ready; see private-dns.txt)`, `FAILED after create (a name does not resolve to its endpoint; see private-dns.txt)`; the same with `tag-edit` or `<step>` for `create` |
   | `network-access` | only with `--auth msi`: `ok (reachable from outside allow_cidrs, as documented)`, `FAILED (no connection)`, `FAILED (the runner is inside allow_cidrs)`, `FAILED (could not be read)` |
   | `apply-watch` | `ok`, `FAILED (no VM or provisioner line)` |
   | `boot-logs` | `ok (<n> node VMs)`, `FAILED (see boot-logs.stderr)` |
@@ -212,7 +238,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `hold` | `ok (<n> min, <n> floating IPs throughout)`, `FAILED (lowest count <n>, <n> failed reads; see hold.log)` |
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
-  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment` |
+  | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment`; with private endpoints also `none in the DNS zones`, `FOUND <n> in the DNS zones (see leftovers.tsv)`, `UNKNOWN in the DNS zones (listing failed)` |
   | `encryption-key` | only with `key_vault_key_id`: `ok (<n> disks, <n> storage accounts)`, `FAILED (disks, see encryption-key.txt)`, `FAILED (storage accounts, see encryption-key.txt)`, `FAILED (could not be read)` |
   | `key-grants` | only with `key_vault_key_id`: `ok (supplied set and identity kept, nothing else left)`, or one or more of `FAILED (<n> left, see key-grants.txt)`, `FAILED (supplied set, identity or role gone, see key-grants.txt)`, `FAILED (could not be read)` |
 
@@ -330,6 +356,15 @@ locks gone:
 
 ```
 ci/tests/test-protection.sh
+```
+
+## `tests/test-private-dns.sh`
+
+Tests the `private-dns` check and the leftovers check of the DNS zones, with fakes of every tool and of the
+resolver. It takes a minute or more:
+
+```
+ci/tests/test-private-dns.sh
 ```
 
 ## `tests/test-presets.sh`
