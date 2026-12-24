@@ -403,18 +403,27 @@ check_group() { # $1 resource group: anything tagged with this run attempt, or n
     step leftovers "none in the $label group"
   fi
 }
-key_principals="" key_principals_read=0
+key_principals="" key_principals_read=0 deployed=0
 record_key_principals() { # the object IDs of the two identities that hold rights on the key's vault
+  # The provider puts a random suffix between the deployment name and the end of each name.
   local set store
-  set=$(timeout 300 az disk-encryption-set list -g "$rg" --query "[?name=='$name-disk-encryption-set'].identity.principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
-    && store=$(timeout 300 az identity list -g "$rg" --query "[?name=='$name-storage-cmk'].principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
+  set=$(timeout 300 az disk-encryption-set list -g "$rg" --query "[?starts_with(name, '$name-') && ends_with(name, '-disk-encryption-set')].identity.principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
+    && store=$(timeout 300 az identity list -g "$rg" --query "[?starts_with(name, '$name-') && ends_with(name, '-storage-cmk')].principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
     || return 1
   key_principals=$(printf '%s\n%s\n' "$set" "$store" | grep . | sort -u)
   key_principals_read=1
 }
 check_key_grants() { # the provider's role assignments on the key's vault must go with the cluster
-  local id left try found unread=0
+  local id left try found unread=0 known
   [ "$key_principals_read" = 1 ] || { step key-grants "FAILED (could not be read)"; leak=1; return; }
+  known=$(printf '%s' "$key_principals" | grep -c .)
+  # A finished deployment has both identities. A failed create may have stopped before it made them, or
+  # its rollback may have deleted them.
+  if [ "$known" = 0 ]; then
+    if [ "$deployed" = 1 ]; then step key-grants "FAILED (0 of 2 identities found)"; leak=1
+    else step key-grants "not checked (no identities found)"; fi
+    return
+  fi
   # Azure can list a deleted assignment for a while.
   for try in 1 2 3 4 5 6 7; do
     [ "$try" = 1 ] || sleep 30
@@ -427,7 +436,11 @@ check_key_grants() { # the provider's role assignments on the key's vault must g
         unread=1
       fi
     done
-    [ "$unread" = 0 ] && [ -z "$left" ] && { step key-grants "ok (none left)"; return; }
+    [ "$unread" = 0 ] && [ -z "$left" ] || continue
+    if [ "$known" = 2 ]; then step key-grants "ok (none left)"
+    elif [ "$deployed" = 1 ]; then step key-grants "FAILED (1 of 2 identities found)"; leak=1
+    else step key-grants "not checked (1 of 2 identities found)"; fi
+    return
   done
   leak=1
   printf '%s' "$left" >"$log_dir/key-grants.txt"
@@ -526,7 +539,7 @@ check_encryption_key() { # $1 step label: every disk and storage account of the 
   key=${key_id##*/} vault=${key_id%/keys/*}; vault=${vault##*/}
   # The key's address in Azure, "https://<vault>.<suffix>/keys/<key>[/<version>]", in lower case.
   # The provider keeps Microsoft-managed keys on the package storage account of an air-gapped
-  # deployment, named after the deployment without its hyphens. The NeuralSearch disk, which has
+  # deployment, named after the deployment and its random suffix, without hyphens. The NeuralSearch disk, which has
   # them too, is in another resource group.
   nodes=$(node_vm_ids | grep -c .)
   if ! sets=$(timeout 300 az disk-encryption-set list -g "$rg" -o json 2>>"$log_dir/encryption-key.stderr" \
@@ -539,8 +552,8 @@ check_encryption_key() { # $1 step label: every disk and storage account of the 
           .[] | (.managedBy // "" | split("/") | last // "") as $vm | select($vm | startswith($p))
           | "\($vm) \(.name) \(.encryption.diskEncryptionSetId // "-" | ascii_downcase)"' 2>>"$log_dir/encryption-key.stderr") \
     || ! accounts=$(timeout 300 az storage account list -g "$rg" -o json 2>>"$log_dir/encryption-key.stderr" \
-      | jq -r --arg t "$run_tag" --arg skip "$(printf '%s' "${name//-/}stg" | cut -c1-24)" '
-          .[] | select(.tags.ci_run == $t and .name != $skip) | .encryption
+      | jq -r --arg t "$run_tag" --arg skip "^${name//-/}[a-z0-9]{6}stg$" '
+          .[] | select(.tags.ci_run == $t and (.name | test($skip) | not)) | .encryption
           | "\(.keySource // "-") \(.keyVaultProperties.keyVaultUri // "-") \(.keyVaultProperties.keyName // "-")" | ascii_downcase' 2>>"$log_dir/encryption-key.stderr") \
     || [ "$nodes" = 0 ] || [ -z "$accounts" ] \
     || [ "$(awk '$1 ~ /-node-/ { print $1 }' <<<"$disks" | sort -u | grep -c .)" != "$nodes" ]; then
@@ -859,6 +872,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
   step apply FAILED; result=1; exit
 fi
 step apply ok
+deployed=1
 check_floats create
 check_encryption_key create
 check_network_access

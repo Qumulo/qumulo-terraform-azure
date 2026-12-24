@@ -166,7 +166,7 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
   | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment` |
   | `encryption-key` | only with `key_vault_key_id`: `ok (<n> disks, <n> storage accounts)`, `FAILED (disks, see encryption-key.txt)`, `FAILED (storage accounts, see encryption-key.txt)`, `FAILED (could not be read)` |
-  | `key-grants` | only with `key_vault_key_id`: `ok (none left)`, `FAILED (<n> left, see key-grants.txt)`, `FAILED (could not be read)` |
+  | `key-grants` | only with `key_vault_key_id`: `ok (none left)`, `FAILED (<n> left, see key-grants.txt)`, `FAILED (<n> of 2 identities found)`, `FAILED (could not be read)`; after a failed create also `not checked (1 of 2 identities found)` and `not checked (no identities found)` |
 
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to

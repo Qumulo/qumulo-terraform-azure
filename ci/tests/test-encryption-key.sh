@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Tests for the encryption-key and key-grants checks of ci/lifecycle.sh.
 #
-# Each case runs the whole script with fakes of az, git, terraform, setsid, sleep and date on PATH. The
-# fake az answers from files in the case directory: ids, sets, disks, accounts, identities, and
+# Each case runs the whole script with fakes of az, curl, ip, git, terraform, setsid, sleep and date on
+# PATH. The fake az answers from files in the case directory: ids, sets, disks, accounts, identities, and
 # grants.<n> for the <n>th read of the role assignments, or the newest file below it. A file that says
 # FAIL fails the command.
 #
 # Usage: ci/tests/test-encryption-key.sh
-# Needs only bash, coreutils, grep, sed, awk, pkill, curl and jq. Exit 0 when every check passes, 1 otherwise.
+# Needs only bash, coreutils, grep, sed, awk, pkill and jq. Exit 0 when every check passes, 1 otherwise.
 set -uo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -22,20 +22,30 @@ cat >"$fakebin/az" <<'EOF'
 answer() { ! grep -q '^FAIL$' "$CASE/$1" || exit 1; cat "$CASE/$1"; }
 case "$*" in
   "vm list "*) answer ids ;;
-  "disk-encryption-set list "*principalId*) answer set-principal ;;
-  "disk-encryption-set list "*) answer sets ;;
+  "disk-encryption-set list "*"[?starts_with(name, 'lpm3f-1-') && ends_with(name, '-disk-encryption-set')].identity.principalId"*) answer set-principal ;;
+  "disk-encryption-set list "*"-o json") answer sets ;;
   "disk list "*) answer disks ;;
   "storage account list "*) answer accounts ;;
-  "identity list "*) answer identities ;;
-  "rest "*)
+  "identity list "*"[?starts_with(name, 'lpm3f-1-') && ends_with(name, '-storage-cmk')].principalId"*) answer identities ;;
+  "rest "*roleAssignments*)
     echo "$*" >>"$CASE/reads"
     n=$(grep -c . "$CASE/reads")
     while [ "$n" -ge 1 ]; do [ -f "$CASE/grants.$n" ] && { answer "grants.$n"; exit; }; n=$((n - 1)); done ;;
   "group exists "*) echo true ;;
+  # For the checks before the destroy that these cases do not test.
+  "network nsg list "*) echo '[{"name": "lpm3f-1-nsg", "securityRules": [{"name": "AllowRestAPI", "access": "Allow", "sourceAddressPrefixes": ["10.240.0.0/24"]}]}]' ;;
+  "network nic list "*) echo '[{"name": "lpm3f-1-node-1-nic", "virtualMachine": {"id": "/x/virtualMachines/lpm3f-1-node-1"}, "ipConfigurations": [{"primary": true, "privateIPAddress": "10.240.0.5"}]}]' ;;
+  "vm boot-diagnostics "*) echo https://boot.invalid/log ;;
+  "monitor log-analytics workspace list "*) echo 11111111-2222-3333-4444-555555555555 ;;
+  "rest "*api.loganalytics.io*) echo RawData ;;
   *"lease acquire"*) echo 11111111-1111-1111-1111-111111111111 ;;
 esac
 exit 0
 EOF
+# A runner outside the allowed range that can connect.
+# shellcheck disable=SC2016  # the fake expands this, not this script
+printf '#!/bin/sh\necho "$4 via 10.240.1.1 dev eth0 src 10.240.1.4 uid 1000"\n' >"$fakebin/ip"
+printf '#!/bin/sh\nexit 0\n' >"$fakebin/curl"
 cat >"$fakebin/git" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
@@ -45,7 +55,7 @@ esac
 exit 0
 EOF
 # shellcheck disable=SC2016  # the fakes expand these, not this script
-printf '#!/bin/sh\necho "$1" >>"$CASE/terraform"\n[ "$1" != apply ] || [ ! -f "$CASE/apply-fails" ]\n' >"$fakebin/terraform"
+printf '#!/bin/sh\necho "$1" >>"$CASE/terraform"\necho "terraform_data.hook_watch[0] (local-exec): node VMs: 1 created"\n[ "$1" != apply ] || [ ! -f "$CASE/apply-fails" ] || exit 1\n[ ! -f "$CASE/stop-at-apply-2" ] || [ "$(grep -c "^apply" "$CASE/terraform")" != 2 ] || [ "$1" != apply ] || kill -TERM "$PPID"\n' >"$fakebin/terraform"
 # shellcheck disable=SC2016  # the fakes expand these, not this script
 # Some installs of setsid reset PATH, which would run the real terraform.
 printf '#!/bin/sh\nshift\nexec "$@"\n' >"$fakebin/setsid"
@@ -71,7 +81,7 @@ check() { # $1 what, $2 want, $3 got
 d=lpm3f-1
 sub=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups
 key="$sub/keys-rg/providers/Microsoft.KeyVault/vaults/My-Vault/keys/my-key"
-set_id="$sub/main/providers/Microsoft.Compute/diskEncryptionSets/$d-disk-encryption-set"
+set_id="$sub/main/providers/Microsoft.Compute/diskEncryptionSets/$d-abc123-disk-encryption-set"
 sets() { jq -n --arg id "$set_id" --arg url "$1" '[{id: $id, activeKey: {keyUrl: $url}}]' >"$CASE/sets"; }
 disk() { jq -n --arg vm "$1" --arg n "$2" --arg s "$3" '{name: $n, managedBy: ("/x/virtualMachines/" + $vm), encryption: {diskEncryptionSetId: (if $s == "" then null else $s end)}}'; }
 account() { # $1 name, $2 key source, $3 key name, $4 run
@@ -150,7 +160,7 @@ check stdout "$(bad 'storage accounts, see encryption-key.txt')" "$out"
 
 # The package storage account of an air-gapped deployment, and another run's account.
 new_case accounts-not-checked
-{ account sta Microsoft.Keyvault my-key; account stb Microsoft.Keyvault my-key; account lpm3f1stg Microsoft.Storage ''
+{ account sta Microsoft.Keyvault my-key; account stb Microsoft.Keyvault my-key; account lpm3f1abc123stg Microsoft.Storage ''
   account other Microsoft.Storage '' 999-1-m; } | jq -s . >"$CASE/accounts"
 run
 check stdout "$created"$'\n'"$gone"$'\nRESULT pass' "$out"
@@ -187,11 +197,37 @@ echo FAIL >"$CASE/identities"
 run
 check stdout "$created"$'\nkey-grants FAILED (could not be read)\nRESULT pass\nRESULT leak' "$out"
 
-# A create that fails before the identities exist leaves nothing to look for.
+# A deployment that finished has both identities, so a listing without one says nothing about its grants.
+new_case both-identities-missing
+: >"$CASE/set-principal"; : >"$CASE/identities"
+run
+check stdout "$created"$'\nkey-grants FAILED (0 of 2 identities found)\nRESULT pass\nRESULT leak' "$out"; check exit 4 "$rc"
+for f in set-principal identities; do
+  new_case "$f-missing"; : >"$CASE/$f"
+  run
+  check stdout "$created"$'\nkey-grants FAILED (1 of 2 identities found)\nRESULT pass\nRESULT leak' "$out"; check exit 4 "$rc"
+  check "the other identity read" 1 "$(grep -c . "$CASE/reads")"
+done
+new_case stopped-after-the-create-with-both-missing
+: >"$CASE/stop-at-apply-2"; : >"$CASE/set-principal"; : >"$CASE/identities"
+run
+check stdout "$created"$'\nkey-grants FAILED (0 of 2 identities found)\nRESULT not-tested\nRESULT leak' "$out"; check exit 4 "$rc"
+new_case identity-missing-and-grant-left
+: >"$CASE/identities"; echo /x/roleAssignments/1 >"$CASE/grants.1"
+run
+check stdout "$created"$'\nkey-grants FAILED (1 left, see key-grants.txt)\nRESULT pass\nRESULT leak' "$out"; check exit 4 "$rc"
+
+# A create that fails may have stopped before the identities, or its rollback may have deleted them.
+new_case create-failed-between-identities
+: >"$CASE/apply-fails"; : >"$CASE/identities"
+run
+check stdout $'key-grants not checked (1 of 2 identities found)\nRESULT fail' "$out"; check exit 1 "$rc"
+
 new_case create-failed-early
 : >"$CASE/apply-fails"; : >"$CASE/set-principal"; : >"$CASE/identities"
 run
-check stdout "$gone"$'\nRESULT fail' "$out"; check exit 1 "$rc"
+check stdout $'key-grants not checked (no identities found)\nRESULT fail' "$out"; check exit 1 "$rc"
+check "no reads" "" "$(cat "$CASE/reads")"
 
 echo "encryption key tests: $pass passed, $fail failed"
 if [ "$fail" -ne 0 ]; then
