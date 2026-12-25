@@ -323,6 +323,45 @@ The subnet still needs to reach:
 
 The package storage account accepts requests from any network, and reading a package needs a signed link. NeuralSearch downloads its software from the internet at first boot, so it does not install in such a subnet.
 
+## Encrypting with your own key (optional)
+
+By default Azure encrypts the cluster's disks and storage accounts with Microsoft-managed keys. To use a key of your own, set three values:
+
+```hcl
+key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo/providers/Microsoft.Compute/diskEncryptionSets/rg-qumulo-disk-encryption"
+storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo/providers/Microsoft.ManagedIdentity/userAssignedIdentities/rg-qumulo-storage-encryption"
+```
+
+- `key_vault_key_id` is the key, without a key version.
+- `disk_encryption_set_id` is the disk encryption set that gives the disks access to the key.
+- `storage_encryption_identity_id` is the managed identity that gives the storage accounts access to the key.
+
+**Making the set and the identity.** Set `key_vault_key_id` and apply [`tools/least-privilege`](tools/least-privilege/README.md) before the wrapper. It makes both, gives them access to the key, and prints all three values in its `wrapper_tfvars` output. To make them yourself, follow **Encryption with your own key** in [PERMISSIONS.md](tools/least-privilege/PERMISSIONS.md#optional-grants).
+
+The key encrypts every node disk, the provisioner's disk, the disk of a NeuralSearch appliance, and the storage accounts that hold the cluster's data. The package storage account of an [air-gapped deployment](#restricted-networks-optional), which holds only Qumulo Core packages, keeps Microsoft-managed keys. This setting is separate from `key_vault_id`, the vault that holds the cluster's secrets; the two may name different vaults.
+
+> ⚠️ **Decide before the first apply.** The plan refuses to add any of the three values to an existing cluster or to change them. Removing the three lines later does not decrypt anything: the cluster keeps its key. Never delete or disable the key, its vault, the set, or the identity while the cluster exists, and never remove their access to the key: the cluster loses access to its data.
+
+The provider checks these requirements when the apply starts, and creates nothing if one is not met:
+
+- The vault uses Azure role-based access control, not access policies.
+- Soft delete and purge protection are on. Azure does not allow purge protection to be turned off again.
+- The vault is in the cluster's subscription and region.
+- A vault with a firewall allows trusted Microsoft services to bypass it. Neither the cluster's subnet nor the machine that runs Terraform needs access to this vault.
+- The key is enabled, and is an RSA or RSA-HSM key of 2048, 3072, or 4096 bits.
+- The set and the identity exist in the cluster's subscription. The set is in the cluster's region and uses the key.
+
+The provider does not check that the set and the identity have access to the key.
+
+**Permissions.** The identity that runs Terraform needs to read the vault, the key, and the set, and to read and assign the identity. It needs no right to assign roles on the vault. `tools/least-privilege` grants this.
+
+**Rotation.** Storage accounts follow the newest version of the key. Disks do too when the set has automatic key rotation on, as the one from `tools/least-privilege` does. Rotating the key in the vault needs no apply.
+
+**Destroy** leaves the set, the identity, their access to the key, the vault, and the key in place. If a cluster's apply created its resource group, destroying that cluster deletes the group with everything in it, so don't keep another cluster's set or identity there.
+
+**Clusters adopted from azure-terraform-cnq.** Leave all three values null. The import reads the key from the cluster's disks, and the provider goes on managing the cluster's own disk encryption set. A NeuralSearch appliance added to such a cluster keeps Microsoft-managed keys. If you deploy with `tools/least-privilege`, set `adopted_encryption = true` in its `terraform.tfvars`; without it, tag changes and destroy fail. Destroy deletes the set and keeps the legacy storage identity. Unless the identity that runs Terraform can also remove role assignments on the vault, the set's role assignments stay there, and the provider logs a warning, visible with `TF_LOG=WARN`. Remove them by hand.
+
 ## Staggering node maintenance windows (optional)
 
 A patching tool that selects VMs by tag, such as Azure Update Manager, reboots every VM with the same tag value in the same window. If all nodes share a value, the cluster loses quorum. `node_tags` gives each node VM its own value:
@@ -457,10 +496,12 @@ Password login is disabled. There are two ways in.
 | <a name="input_disable_appconfig_public_network_access"></a> [disable\_appconfig\_public\_network\_access](#input\_disable\_appconfig\_public\_network\_access) | OPTIONAL: Disable public network access to the App Configuration store the provider creates, while the cluster is being created. Requires `private_link_appconfig_dns_zone_id`. Not tested with a cluster create, and may fail there. Changing it on an existing cluster changes nothing in Azure -- see [Zones the provider registers](#zones-the-provider-registers). | `bool` | `null` | no |
 | <a name="input_disable_keyvault_public_network_access"></a> [disable\_keyvault\_public\_network\_access](#input\_disable\_keyvault\_public\_network\_access) | OPTIONAL: Disable public network access to the Key Vault the provider creates, while the cluster is being created. Requires `private_link_keyvault_dns_zone_id`. Terraform must then run from a network that reaches the Key Vault's private endpoint. Changing it on an existing cluster changes nothing in Azure -- see [Zones the provider registers](#zones-the-provider-registers). | `bool` | `null` | no |
 | <a name="input_disable_public_network_access_post_deploy"></a> [disable\_public\_network\_access\_post\_deploy](#input\_disable\_public\_network\_access\_post\_deploy) | OPTIONAL: Disable public access, as the last step of the apply, on each service whose `create_*_private_endpoint` flag is set. Azure DNS path only (each enabled service needs its zone ID); external-DNS callers lock down from their own tooling via the `private_endpoints` output. | `bool` | `false` | no |
+| <a name="input_disk_encryption_set_id"></a> [disk\_encryption\_set\_id](#input\_disk\_encryption\_set\_id) | OPTIONAL: Resource ID of the disk encryption set that encrypts every node disk, the provisioner's disk, and the NeuralSearch appliance's disk with the key in key\_vault\_key\_id. Required with that key, and set only with it. It cannot be added or changed after the first apply. tools/least-privilege makes the set and prints its ID. See the README. | `string` | `null` | no |
 | <a name="input_floating_ip_count"></a> [floating\_ip\_count](#input\_floating\_ip\_count) | OPTIONAL: Number of floating IPs to assign to the cluster. Must be 0 (disabled) or between 3 and 100. Requires networking\_mode "host\_managed". Once a count has been applied, omitting this attribute keeps the previous value -- set it to 0 explicitly to remove floating IPs. | `number` | `3` | no |
 | <a name="input_hooks_apply_watch"></a> [hooks\_apply\_watch](#input\_hooks\_apply\_watch) | OPTIONAL: Print progress during `terraform apply`: the VMs as they appear, the provisioner's status, and, while a hook is wired, the hooks' "[<hook\_name>] ..." lines from the VMs' boot-diagnostics serial logs. Needs the az CLI, logged in; the hook lines also need curl for the bash edition and the right to read boot diagnostics, which tools/least-privilege grants. See hooks-watch.tf. Set false to opt out. | `bool` | `true` | no |
 | <a name="input_hooks_watch_shell"></a> [hooks\_watch\_shell](#input\_hooks\_watch\_shell) | OPTIONAL: Which shell runs the apply-side progress watch (see hooks\_apply\_watch): `"bash"` on Linux and macOS, `"powershell"` (Windows PowerShell 5.1) or `"pwsh"` (PowerShell 7) on Windows. Null picks powershell when Terraform runs on Windows and bash otherwise. | `string` | `null` | no |
 | <a name="input_key_vault_id"></a> [key\_vault\_id](#input\_key\_vault\_id) | OPTIONAL: Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one. | `string` | `null` | no |
+| <a name="input_key_vault_key_id"></a> [key\_vault\_key\_id](#input\_key\_vault\_key\_id) | OPTIONAL: Resource ID of a Key Vault key, without a key version, that encrypts every node disk, the provisioner's disk, the NeuralSearch appliance's disk, and the storage accounts that hold the cluster's data. Null keeps Microsoft-managed keys. Set it together with disk\_encryption\_set\_id and storage\_encryption\_identity\_id, before the first apply: it cannot be added to an existing cluster or changed. For a cluster adopted from azure-terraform-cnq, leave all three null. Separate from key\_vault\_id, the vault that holds the cluster's secrets. See the README. | `string` | `null` | no |
 | <a name="input_keyvault_private_dns_zone_id"></a> [keyvault\_private\_dns\_zone\_id](#input\_keyvault\_private\_dns\_zone\_id) | OPTIONAL: Full resource ID of the `privatelink.vaultcore.azure.net` (public) / `privatelink.vaultcore.usgovcloudapi.net` (US Gov) private DNS zone; the wrapper creates the Key Vault endpoint's A record. Requires `create_keyvault_private_endpoint`; same subscription as the blob zone. Leave null on the external-DNS path. | `string` | `null` | no |
 | <a name="input_location"></a> [location](#input\_location) | Azure region for deployment | `string` | n/a | yes |
 | <a name="input_manage_dns_zone_vnet_links"></a> [manage\_dns\_zone\_vnet\_links](#input\_manage\_dns\_zone\_vnet\_links) | OPTIONAL: Link the supplied privatelink zones to the cluster VNet, after their records exist. Set false when the zones are already linked to this VNet (pre-linked hazard applies). | `bool` | `true` | no |
@@ -496,6 +537,7 @@ Password login is disabled. There are two ways in.
 | <a name="input_ssh_public_key_id"></a> [ssh\_public\_key\_id](#input\_ssh\_public\_key\_id) | REQUIRED unless the legacy `ssh_public_key_path` is set: Resource ID of the Azure SSH key (`Microsoft.Compute/sshPublicKeys`) whose public key is installed on the cluster nodes, e.g. `/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>`. This is the preferred way to supply the key. Create one with `az sshkey create`, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in `azure_subscription_id`. Exactly one of this and `ssh_public_key_path` must be set. See [SSH access to cluster nodes](#ssh-access-to-cluster-nodes). | `string` | `null` | no |
 | <a name="input_ssh_public_key_path"></a> [ssh\_public\_key\_path](#input\_ssh\_public\_key\_path) | LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. `"~/.ssh/id_rsa.pub"`, kept for configurations written before `ssh_public_key_id` existed. Prefer `ssh_public_key_id`; exactly one of the two must be set. The file's contents are read on the host running Terraform and passed to the provider; `~` is expanded to the home directory. Do not set this to the key content itself. | `string` | `null` | no |
 | <a name="input_storage_class"></a> [storage\_class](#input\_storage\_class) | OPTIONAL: Storage backing the cluster's persistent data. HOT supports STANDARD and INTELLIGENT\_TIERING. Defaults to the provider's built-in default for the chosen cluster\_product\_type. | `string` | `null` | no |
+| <a name="input_storage_encryption_identity_id"></a> [storage\_encryption\_identity\_id](#input\_storage\_encryption\_identity\_id) | OPTIONAL: Resource ID of the user-assigned managed identity that the cluster's storage accounts use to reach the key in key\_vault\_key\_id. Required with that key, and set only with it. It cannot be added or changed after the first apply. tools/least-privilege makes the identity and prints its ID. See the README. | `string` | `null` | no |
 | <a name="input_storage_replication_type"></a> [storage\_replication\_type](#input\_storage\_replication\_type) | OPTIONAL: Azure storage replication type (immutable after creation). LRS or ZRS. | `string` | `null` | no |
 | <a name="input_subnet_id"></a> [subnet\_id](#input\_subnet\_id) | Full Azure resource ID of the subnet. The cluster's storage accounts are restricted to this subnet. The subnet must have the Microsoft.KeyVault and Microsoft.Storage service endpoints enabled. | `string` | n/a | yes |
 | <a name="input_tags"></a> [tags](#input\_tags) | OPTIONAL: Tags to apply to all Azure resources created for this cluster. | `map(string)` | `null` | no |

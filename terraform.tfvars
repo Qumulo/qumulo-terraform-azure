@@ -17,11 +17,16 @@
 # cluster_node_identity_id      - (OPTIONAL) Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one.
 # custom_image_id               - (OPTIONAL) Custom VM image resource ID for cluster nodes. Also supplies the provisioner's image -- there is no
 #                                 separate provisioner_custom_image_id. If omitted, the default Qumulo image (Ubuntu) is used.
+# disk_encryption_set_id        - (REQUIRED with key_vault_key_id) Resource ID of the disk encryption set that uses that key. Leave null without the key.
 # key_vault_id                  - (OPTIONAL) Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one.
+# key_vault_key_id              - (OPTIONAL) Resource ID, without a key version, of a Key Vault key that encrypts the cluster's disks and storage accounts. Set it together with
+#                                 disk_encryption_set_id and storage_encryption_identity_id, before the first apply: none of the three can be added or changed later.
+#                                 See "Encrypting with your own key" in the README.
 # provisioner_identity_id       - (OPTIONAL) Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one.
 # provisioner_vm_type           - (OPTIONAL) Azure VM size for the provisioner instance (used during deploy operations). Defaults to the provider's built-in default.
 # ssh_public_key_id             - (REQUIRED unless ssh_public_key_path) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
 # ssh_public_key_path           - (LEGACY) Path to a local SSH public key file; prefer ssh_public_key_id. ie: "~/.ssh/id_rsa.pub"
+# storage_encryption_identity_id - (REQUIRED with key_vault_key_id) Resource ID of the managed identity that the storage accounts use to reach that key. Leave null without the key.
 # tags                          - (OPTIONAL) Tags to apply to all Azure resources created for this cluster.
 # node_tags                     - (OPTIONAL) Tag values that differ per node, to stagger patch windows. Each list needs at least node_count values, and the key should be in tags too. See "Staggering node maintenance windows" in the README. Example: { maintenanceWindow = ["sun-0200", "sun-0300", "sun-0400"] }
 #subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
@@ -43,7 +48,9 @@ availability_zones       = ["1", "2", "3"]
 azure_environment        = "public"
 cluster_node_identity_id = null
 custom_image_id          = null
+disk_encryption_set_id   = null
 key_vault_id             = null
+key_vault_key_id         = null
 provisioner_identity_id  = null
 provisioner_vm_type      = null
 tags = {
@@ -51,7 +58,8 @@ tags = {
   department = "it"
   purpose    = "prod"
 }
-node_tags = null
+node_tags                      = null
+storage_encryption_identity_id = null
 
 # ***** Qumulo Cluster Variables ******
 # admin_pwd_or_keyvault_secret_id - The password may be provided as text OR pulled from Azure Key Vault by referencing the secret's resource ID

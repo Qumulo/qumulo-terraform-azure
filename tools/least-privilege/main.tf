@@ -255,11 +255,13 @@ locals {
   create_role_definitions = var.role_definitions == null
   role_permissions        = module.permissions.roles
 
-  #The roles this deployment assigns. Storage, capacity reservation and operator only when used.
+  #The roles this deployment assigns. Storage, capacity reservation, encryption, and operator only when used.
   required_role_keys = concat(
     ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node"],
     var.persistent_storage_resource_group == null ? [] : ["deployer_storage"],
     var.capacity_reservation_group_id == null ? [] : ["deployer_capacity_reservation"],
+    var.adopted_encryption ? ["deployer_encryption"] : [],
+    local.create_encryption ? ["deployer_encryption_key"] : [],
     length(local.operator_ids) == 0 ? [] : ["operator"],
   )
 
@@ -277,6 +279,8 @@ locals {
     cluster_node                  = azurerm_role_definition.cluster_node[0].role_definition_resource_id
     deployer_storage              = try(azurerm_role_definition.deployer_storage[0].role_definition_resource_id, null)
     deployer_capacity_reservation = try(azurerm_role_definition.deployer_capacity_reservation[0].role_definition_resource_id, null)
+    deployer_encryption           = try(azurerm_role_definition.deployer_encryption[0].role_definition_resource_id, null)
+    deployer_encryption_key       = try(azurerm_role_definition.deployer_encryption_key[0].role_definition_resource_id, null)
     operator                      = try(azurerm_role_definition.operator[0].role_definition_resource_id, null)
     } : {
     for k in keys(module.permissions.roles) : k => (
@@ -679,6 +683,171 @@ resource "azurerm_role_assignment" "deployer_capacity_reservation" {
 
   scope                            = var.capacity_reservation_group_id
   role_definition_id               = local.role_definition_ids.deployer_capacity_reservation
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+#=======================================================================================
+# Customer-managed encryption key (key_vault_key_id)
+#=======================================================================================
+
+#The cluster gets a finished disk encryption set and storage identity, so the deployer never needs
+#role-assignment rights on the key's vault. The provider manages the set of an adopted cluster.
+locals {
+  create_encryption = var.key_vault_key_id != null && !var.adopted_encryption
+
+  #Rebuilt in one letter case: correcting the case of key_vault_key_id must not replace any
+  #assignment on the vault, which would cut a running cluster off from its key. Azure returns a scope
+  #in the letter case it was created with.
+  encryption_key_parts   = var.key_vault_key_id == null ? null : regex("(?i)^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\\.KeyVault/vaults/([^/]+)/keys/([^/]+)$", var.key_vault_key_id)
+  encryption_vault_rg_id = var.key_vault_key_id == null ? null : "/subscriptions/${lower(local.encryption_key_parts[0])}/resourceGroups/${lower(local.encryption_key_parts[1])}"
+  encryption_vault_id    = var.key_vault_key_id == null ? null : "${local.encryption_vault_rg_id}/providers/Microsoft.KeyVault/vaults/${lower(local.encryption_key_parts[2])}"
+
+  #Azure allows 80 letters, digits, underscores, and hyphens here, fewer than in a resource group name.
+  disk_encryption_set_name = "${substr(replace(var.resource_group_name, "/[^A-Za-z0-9_-]/", "-"), 0, 64)}-disk-encryption"
+}
+
+resource "azurerm_user_assigned_identity" "storage_encryption" {
+  count = local.create_encryption ? 1 : 0
+
+  name                = "${var.resource_group_name}-storage-encryption"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  tags                = var.tags
+
+  depends_on = [azurerm_resource_group.deployment]
+
+  #A cluster that loses this identity, the set, or their access to the key loses access to its data.
+  #So Terraform refuses every plan that deletes or replaces one of them, whatever caused it. Once the
+  #cluster is destroyed, allow_encryption_destroy.tf.example lifts this; see the README.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+#azapi, because azurerm_disk_encryption_set and azurerm_key_vault_key read the key from the vault
+#itself, and the vault's firewall may refuse the machine that runs this.
+data "azapi_resource" "encryption_key" {
+  count = local.create_encryption ? 1 : 0
+
+  type                   = "Microsoft.KeyVault/vaults/keys@2023-07-01"
+  resource_id            = "${local.encryption_vault_id}/keys/${local.encryption_key_parts[3]}"
+  response_export_values = { versioned_url = "properties.keyUriWithVersion" }
+}
+
+resource "azapi_resource" "disk_encryption_set" {
+  count = local.create_encryption ? 1 : 0
+
+  type      = "Microsoft.Compute/diskEncryptionSets@2023-10-02"
+  name      = local.disk_encryption_set_name
+  parent_id = local.resource_group_id
+  location  = var.location
+  tags      = var.tags
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  body = {
+    properties = {
+      encryptionType                    = "EncryptionAtRestWithCustomerKey"
+      rotationToLatestKeyVersionEnabled = true
+      #Azure requires a version here, even though it moves the set to each new one.
+      activeKey = { keyUrl = data.azapi_resource.encryption_key[0].output.versioned_url }
+    }
+  }
+
+  #A running cluster needs this; see storage_encryption.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_role_assignment" "storage_encryption_key" {
+  count = local.create_encryption ? 1 : 0
+
+  scope                            = local.encryption_vault_id
+  role_definition_name             = "Key Vault Crypto Service Encryption User"
+  principal_id                     = azurerm_user_assigned_identity.storage_encryption[0].principal_id
+  skip_service_principal_aad_check = true
+
+  #A running cluster needs this; see storage_encryption.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_role_assignment" "disk_encryption_set_key" {
+  for_each = local.create_encryption ? toset(["Key Vault Crypto Service Encryption User", "Reader"]) : toset([])
+
+  scope                            = local.encryption_vault_id
+  role_definition_name             = each.value
+  principal_id                     = azapi_resource.disk_encryption_set[0].identity[0].principal_id
+  skip_service_principal_aad_check = true
+
+  #A running cluster needs this; see storage_encryption.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_role_definition" "deployer_encryption" {
+  count = local.create_role_definitions && var.adopted_encryption ? 1 : 0
+
+  name        = "${local.role_permissions.deployer_encryption.name} (${local.suffix})"
+  scope       = local.resource_group_id
+  description = local.role_permissions.deployer_encryption.description
+
+  assignable_scopes = [local.resource_group_id]
+
+  permissions {
+    actions      = local.role_permissions.deployer_encryption.actions
+    data_actions = local.role_permissions.deployer_encryption.data_actions
+  }
+}
+
+#Defined on the vault's resource group and assigned on the vault; see deployer_capacity_reservation.
+resource "azurerm_role_definition" "deployer_encryption_key" {
+  count = local.create_role_definitions && local.create_encryption ? 1 : 0
+
+  name        = "${local.role_permissions.deployer_encryption_key.name} (${local.suffix})"
+  scope       = local.encryption_vault_rg_id
+  description = local.role_permissions.deployer_encryption_key.description
+
+  assignable_scopes = [local.encryption_vault_rg_id]
+
+  permissions {
+    actions      = local.role_permissions.deployer_encryption_key.actions
+    data_actions = local.role_permissions.deployer_encryption_key.data_actions
+  }
+}
+
+resource "azurerm_role_assignment" "deployer_encryption" {
+  count = var.adopted_encryption ? 1 : 0
+
+  scope                            = local.resource_group_id
+  role_definition_id               = local.role_definition_ids.deployer_encryption
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  #Create the replacement first; see deployer_resource_group.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "azurerm_role_assignment" "deployer_encryption_key" {
+  count = local.create_encryption ? 1 : 0
+
+  scope                            = local.encryption_vault_id
+  role_definition_id               = local.role_definition_ids.deployer_encryption_key
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity

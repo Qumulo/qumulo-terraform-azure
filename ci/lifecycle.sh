@@ -10,7 +10,11 @@
 #     [RUNNER_TRACKING_ID=...]  pass it through on Actions runners, so the runner can still find and
 #                               stop this script's processes when the job ends (not a secret)
 #     [TMPDIR=...]              where the private work directory goes (default /tmp)
-#     LP_TFVARS="..."     layer 1's runner_tfvars output (no secrets: the password is a vault reference)
+#     LP_TFVARS="..."     layer 1's runner_tfvars output (no secrets: the password is a vault reference).
+#                         To test encryption with your own key, it sets key_vault_key_id,
+#                         disk_encryption_set_id and storage_encryption_identity_id. The deployer then
+#                         also needs Microsoft.Authorization/roleAssignments/read on the key's vault,
+#                         for the check after the destroy only: tools/least-privilege does not grant it
 #     LP_BACKEND="..."    layer 1's runs_backend_hcl output: storage_account_name, container_name and
 #                         resource_group_name only (use_azuread_auth = true is accepted and ignored);
 #                         any other setting is refused. The script always sets use_azuread_auth, so
@@ -164,6 +168,9 @@ lock_account=$(printf '%s\n' "$LP_BACKEND" | sed -n 's/^[[:space:]]*storage_acco
 tfvar() { printf '%s\n' "$LP_TFVARS" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
 rg=$(tfvar resource_group_name)
 storage_rg=$(tfvar persistent_storage_resource_group)
+key_id=$(tfvar key_vault_key_id)   # empty: Microsoft-managed keys, and no key checks
+set_id=$(tfvar disk_encryption_set_id)
+storage_identity_id=$(tfvar storage_encryption_identity_id)
 # The NeuralSearch appliance is in ns_resource_group_name, by default <resource group>-search.
 search_rg=""
 tfvar_on() { printf '%s\n' "$LP_TFVARS" | grep -E "^[[:space:]]*$1[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?\$" >/dev/null; }
@@ -173,6 +180,10 @@ fi
 [[ "$rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has no valid resource_group_name"
 [ -z "$storage_rg" ] || [[ "$storage_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid persistent_storage_resource_group"
 [ -z "$search_rg" ] || [[ "$search_rg" =~ ^[A-Za-z0-9._()-]{1,90}$ ]] || die "LP_TFVARS has an invalid ns_resource_group_name"
+if [ -n "$key_id$set_id$storage_identity_id" ]; then
+  [ -n "$key_id" ] && [ -n "$set_id" ] && [ -n "$storage_identity_id" ] \
+    || die "LP_TFVARS must set key_vault_key_id, disk_encryption_set_id and storage_encryption_identity_id together"
+fi
 want_floats=$(printf '%s\n' "$LP_TFVARS" | sed -n 's/^[[:space:]]*floating_ip_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' | tail -1)
 want_floats=${want_floats:-3}   # the wrapper's default when the inputs leave it out
 # The services that get private endpoints, and the DNS zones that must be empty again after the destroy.
@@ -461,6 +472,59 @@ check_group() { # $1 resource group: anything tagged with this run attempt, or n
     step leftovers "none in the $label group"
   fi
 }
+key_principals="" key_principals_read=0
+record_key_principals() { # the object IDs of the identities that this cluster made; none may hold rights on the key's vault
+  local vms sets identities
+  vms=$(timeout 300 az vm list -g "$rg" --query "[?starts_with(name, '$name-')].identity.principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
+    && sets=$(timeout 300 az disk-encryption-set list -g "$rg" --query "[?starts_with(name, '$name-')].identity.principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
+    && identities=$(timeout 300 az identity list -g "$rg" --query "[?starts_with(name, '$name-')].principalId" -o tsv 2>>"$log_dir/key-grants.stderr") \
+    || return 1
+  key_principals=$(printf '%s\n' "$vms" "$sets" "$identities" | grep . | sort -u)
+  key_principals_read=1
+}
+vault_grants() { # $1 object ID: "<role definition ID> <assignment ID>" for each role it holds on the key's vault
+  timeout 300 az rest --method get --url "${key_id%/keys/*}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&\$filter=principalId%20eq%20'$1'" \
+    --query 'value[].[properties.roleDefinitionId, id]' -o tsv 2>>"$log_dir/key-grants.stderr"
+}
+supplied_principal() { # $@ an az command that prints an object ID: prints nothing when Azure says the resource is gone, and fails when it can't be read
+  timeout 300 az "$@" -o tsv 2>"$work/principal.stderr" && return
+  cat "$work/principal.stderr" >>"$log_dir/key-grants.stderr"
+  # Only these codes: a failed login can say "was not found" too.
+  grep -q -E 'Resource(Group)?NotFound' "$work/principal.stderr"
+}
+check_key_grants() { # the supplied set, identity and their role assignments must outlive the cluster, and it may leave none of its own
+  local crypto=e147488a-f6f5-4113-8e2d-b22465e65bf6 reader=acdd72a7-3385-48ef-bd42-f606fba81ae7
+  local pause try id left gone unread found set_principal identity_principal what principal role
+  # Azure can list a deleted role assignment for a while.
+  pause=$(( list_until - $(date +%s) ))
+  [ "$pause" -le 0 ] || sleep "$pause"
+  for try in 1 2 3 4 5 6 7; do
+    [ "$try" = 1 ] || sleep 30
+    left="" gone="" unread=0
+    [ "$key_principals_read" = 1 ] || unread=1
+    for id in $key_principals; do
+      if found=$(vault_grants "$id"); then [ -z "$found" ] || left+="$found"$'\n'; else unread=1; fi
+    done
+    set_principal=$(supplied_principal disk-encryption-set show --ids "$set_id" --query identity.principalId) || set_principal=unread
+    identity_principal=$(supplied_principal identity show --ids "$storage_identity_id" --query principalId) || identity_principal=unread
+    while read -r what role principal; do
+      if [ "$principal" = unread ]; then unread=1
+      elif [ -z "$principal" ]; then gone+="$what"$'\n'
+      elif ! found=$(vault_grants "$principal"); then unread=1
+      elif ! grep -q -i "/roleDefinitions/$role" <<<"$found"; then gone+="$what's role $role on the vault"$'\n'; fi
+    done <<<"disk-encryption-set $crypto $set_principal
+disk-encryption-set $reader $set_principal
+storage-identity $crypto $identity_principal"
+    [ "$unread" = 1 ] || [ -n "$left$gone" ] || { step key-grants "ok (supplied set and identity kept, nothing else left)"; return; }
+  done
+  [ -z "$left$gone" ] || {
+    printf 'left:\n%sgone:\n%s' "$left" "$gone" >"$log_dir/key-grants.txt"
+    (cd "$log_dir" && sha256sum key-grants.txt) >>"$log_dir/MANIFEST.sha256"
+  }
+  [ -z "$left" ] || { step key-grants "FAILED ($(printf '%s' "$left" | grep -c .) left, see key-grants.txt)"; leak=1; }
+  [ -z "$gone" ] || { step key-grants "FAILED (supplied set, identity or role gone, see key-grants.txt)"; result=1; }
+  [ "$unread" = 0 ] || { step key-grants "FAILED (could not be read)"; leak=1; }
+}
 check_zones() { # with private endpoints: only what Azure and the CI made themselves is left in the DNS zones
   local az_log=leftovers.stderr zone sub g n records links left unread
   [ "${#dns_zones[@]}" -gt 0 ] || return 0
@@ -602,6 +666,8 @@ finish() {
     tf_session=1
     : >"$cleaning_up"   # the renewer of the apply lock no longer stops Terraform
     az_fresh
+    [ -z "$key_id" ] || record_key_principals
+    [ ! -f "$log_dir/encryption-key.txt" ] || (cd "$log_dir" && sha256sum encryption-key.txt) >>"$log_dir/MANIFEST.sha256"
     [ "$protect" = 0 ] || [ "$unlocked" = 1 ] || drop_locks
     if tf destroy destroy -auto-approve -no-color "${vars[@]}"; then
       step destroy ok
@@ -619,6 +685,7 @@ finish() {
     [ -n "$storage_rg" ] && check_group "$storage_rg" storage
     [ -n "$search_rg" ] && check_group "$search_rg" search
     check_zones
+    [ -z "$key_id" ] || check_key_grants
   fi
   release_lock
   [ -n "$refresher" ] && kill "$refresher" 2>/dev/null
@@ -671,6 +738,47 @@ check_resize() { # $1 step, $2 VMs before, $3 VMs after; for ns-vm-type also $4 
   fi
   step resize "FAILED (see resize-vms.txt)"; result=1
   printf '%s\nbefore:\n%s\nafter:\n%s\nnodes before:\n%s\nnodes after:\n%s\n' "$1" "$2" "$3" "${4-}" "${5-}" >>"$log_dir/resize-vms.txt"
+}
+check_encryption_key() { # $1 step label: every disk uses the supplied set, and every storage account the key through the supplied identity
+  local vault key set group list disks='' accounts nodes read_disks=1 log="$log_dir/encryption-key.txt"
+  [ -n "$key_id" ] || return 0
+  az_fresh
+  key=${key_id##*/} vault=${key_id%/keys/*}; vault=${vault##*/}
+  # The key's address in Azure, "https://<vault>.<suffix>/keys/<key>[/<version>]", in lower case.
+  # The provider keeps Microsoft-managed keys on the package storage account of an air-gapped
+  # deployment, named after the deployment and its random suffix, without hyphens.
+  nodes=$(node_vm_ids | grep -c .)
+  for group in "$rg" ${search_rg:+"$search_rg"}; do # the NeuralSearch VM is in a group of its own
+    list=$(timeout 300 az disk list -g "$group" -o json 2>>"$log_dir/encryption-key.stderr" \
+      | jq -r --arg p "$name-" '
+          .[] | (.managedBy // "" | split("/") | last // "") as $vm | select($vm | startswith($p))
+          | "\($vm) \(.name) \(.encryption.diskEncryptionSetId // "-" | ascii_downcase)"' 2>>"$log_dir/encryption-key.stderr") \
+      && [ -n "$list" ] || read_disks=0
+    disks+=${disks:+$'\n'}$list
+  done
+  if [ "$read_disks" = 0 ] \
+    || ! set=$(timeout 300 az disk-encryption-set show --ids "$set_id" -o json 2>>"$log_dir/encryption-key.stderr" \
+      | jq -r --arg want "https://$vault." --arg key "/keys/$key" '
+          (.activeKey.keyUrl // "" | ascii_downcase) as $url
+          | select(($url | startswith($want | ascii_downcase)) and ($url + "/" | contains(($key | ascii_downcase) + "/")))
+          | .id | ascii_downcase' 2>>"$log_dir/encryption-key.stderr") \
+    || ! accounts=$(timeout 300 az storage account list -g "$rg" -o json 2>>"$log_dir/encryption-key.stderr" \
+      | jq -r --arg t "$run_tag" --arg skip "^${name//-/}[a-z0-9]{6}stg$" '
+          .[] | select(.tags.ci_run == $t and (.name | test($skip) | not)) | .encryption
+          | "\(.keySource // "-") \(.keyVaultProperties.keyVaultUri // "-") \(.keyVaultProperties.keyName // "-") \(.encryptionIdentity.encryptionUserAssignedIdentity // .identity.userAssignedIdentity // "-")" | ascii_downcase' 2>>"$log_dir/encryption-key.stderr") \
+    || [ "$nodes" = 0 ] || [ -z "$accounts" ] \
+    || [ "$(awk '$1 ~ /-node-/ { print $1 }' <<<"$disks" | sort -u | grep -c .)" != "$nodes" ]; then
+    step encryption-key "FAILED (could not be read)"; result=1; return
+  fi
+  printf 'after %s\nsupplied set, if it uses the key:\n%s\ndisks:\n%s\nstorage accounts:\n%s\n' "$1" "$set" "$disks" "$accounts" >>"$log"
+  if awk -v set="$set" '$3 != set { bad = 1 } END { exit !bad }' <<<"$disks"; then
+    step encryption-key "FAILED (disks, see encryption-key.txt)"; result=1; return
+  fi
+  if awk -v uri="https://${vault,,}." -v key="${key,,}" -v identity="${storage_identity_id,,}" '
+      !($1 == "microsoft.keyvault" && index($2, uri) == 1 && $3 == key && $4 == identity) { bad = 1 } END { exit !bad }' <<<"$accounts"; then
+    step encryption-key "FAILED (storage accounts, see encryption-key.txt)"; result=1; return
+  fi
+  step encryption-key "ok ($(grep -c . <<<"$disks") disks, $(grep -c . <<<"$accounts") storage accounts)"
 }
 tags_by_vm() { # $1 resource group: "<kind> <VM name> <ci_window value>" for this run's VMs and their NICs and disks
   local kind list
@@ -1066,6 +1174,7 @@ if ! tf apply apply -no-color -auto-approve "$work/create.tfplan"; then
 fi
 step apply ok
 check_floats create
+check_encryption_key create
 [ -z "$start_nodes" ] || { az_fresh; check_node_tags start start-shared "$start_nodes"; }
 [ "$protect" = 0 ] || check_locked create
 check_private_dns create
@@ -1151,6 +1260,7 @@ for st in "${steps[@]}"; do
     tf_plan "$log-replan" -no-color -detailed-exitcode "${vars[@]}"; rc=$?
     if [ "$rc" = 0 ]; then step replan "ok (no changes)"; else step replan "FAILED after $n"; result=1; fi
     check_floats "$n"
+    check_encryption_key "$n"
     check_private_dns "$n"
     if [ "$unlocked" = 1 ]; then   # it was turned off for this step
       unlocked=0

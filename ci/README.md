@@ -31,7 +31,12 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   lane only on runners nobody else uses (GitHub-hosted or ephemeral).
 - **Inputs:** run it under `env -i` with only:
   - `LP_TFVARS`, and `LP_BACKEND`, which may set only `storage_account_name`, `container_name` and
-    `resource_group_name` (`use_azuread_auth = true` is accepted and ignored);
+    `resource_group_name` (`use_azuread_auth = true` is accepted and ignored). To test encryption with
+    your own key, `LP_TFVARS` sets `key_vault_key_id`, `disk_encryption_set_id` and
+    `storage_encryption_identity_id`; all three come from the `wrapper_tfvars` output of
+    `tools/least-privilege`. The check after the destroy reads role assignments, so give the deployer
+    `Microsoft.Authorization/roleAssignments/read` on the key's vault for the test. The module does not
+    grant it, because a deployment does not need it;
   - the deployer's `ARM_CLIENT_ID`, `ARM_TENANT_ID` and `ARM_SUBSCRIPTION_ID`;
   - in the oidc lane, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (nothing
     the script starts inherits them);
@@ -235,6 +240,8 @@ and adds each log's digest to `MANIFEST.sha256` there as its step ends.
   | `float-reattach` | `ok (put back after <n> s)`, `skipped (no floating IPs)`, `FAILED (no floating IP found on this run's node NICs)`, `FAILED (could not delete a floating IP; see float-reattach.log)`, `FAILED (not put back within 20 min; <n> attached)` (or `error attached`) |
   | `destroy` | `ok`, `ok (retried without refresh)`, `FAILED` |
   | `leftovers` | `none in the deployment group`, `FOUND <n> in the deployment group (see leftovers.tsv)`, `UNKNOWN in the deployment group (listing failed)`, and the same three with `storage` or `search` for `deployment`; with private endpoints also `none in the DNS zones`, `FOUND <n> in the DNS zones (see leftovers.tsv)`, `UNKNOWN in the DNS zones (listing failed)` |
+  | `encryption-key` | only with `key_vault_key_id`: `ok (<n> disks, <n> storage accounts)`, `FAILED (disks, see encryption-key.txt)`, `FAILED (storage accounts, see encryption-key.txt)`, `FAILED (could not be read)` |
+  | `key-grants` | only with `key_vault_key_id`: `ok (supplied set and identity kept, nothing else left)`, or one or more of `FAILED (<n> left, see key-grants.txt)`, `FAILED (supplied set, identity or role gone, see key-grants.txt)`, `FAILED (could not be read)` |
 
   Then one or two of `RESULT pass`, `RESULT fail`, `RESULT not-tested`, `RESULT leak` (`leak`
   follows the other when something was left behind). Errors in the arguments or inputs go to
@@ -316,6 +323,27 @@ Tests for the second try of a plan or a create when Nexus did not answer, with f
 
 ```
 ci/tests/test-nexus-retry.sh
+```
+
+## `tests/test-encryption-key.sh`
+
+Offline tests of the two checks that run when the inputs set `key_vault_key_id`. After the create and
+after each step, every disk, the NeuralSearch VM's included, uses the supplied disk encryption set, and every storage account uses the
+key through the supplied identity. After the destroy, the set, the identity and their role assignments
+on the key's vault are still there, and no identity that the cluster made holds a role on it.
+
+```sh
+ci/tests/test-encryption-key.sh
+```
+
+## `tests/test-encryption-safeguard.sh`
+
+Tests that `tools/least-privilege` refuses to delete the disk encryption set, the storage identity, or
+their access to the key, and that `allow_encryption_destroy.tf.example` lifts the refusal. It needs
+Terraform and downloads the providers, which are mocked: no Azure access.
+
+```sh
+ci/tests/test-encryption-safeguard.sh
 ```
 
 ## `tests/test-network-access.sh`

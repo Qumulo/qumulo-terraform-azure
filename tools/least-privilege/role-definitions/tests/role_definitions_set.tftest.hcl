@@ -14,8 +14,8 @@ run "creates_every_role_with_known_ids" {
   command = plan
 
   assert {
-    condition     = length(azurerm_role_definition.this) == 8
-    error_message = "All eight roles must be created by default."
+    condition     = length(azurerm_role_definition.this) == 10
+    error_message = "All ten roles must be created by default."
   }
 
   assert {
@@ -45,6 +45,18 @@ run "lock_actions_always_present" {
   assert {
     condition     = contains(output.permissions["deployer"].actions, "Microsoft.Authorization/locks/write") && contains(output.permissions["deployer"].actions, "Microsoft.Authorization/locks/delete")
     error_message = "The lock write and delete actions are always granted."
+  }
+}
+
+run "only_the_deployer_role_can_assign_roles" {
+  command = plan
+
+  assert {
+    condition = [
+      for k, r in output.permissions : k
+      if anytrue([for a in r.actions : strcontains(lower(a), "roleassignments/write") || strcontains(lower(a), "roleassignments/delete") || strcontains(a, "*")])
+    ] == ["deployer"]
+    error_message = "No role but Deployer, whose assignment carries a condition, may grant or remove access."
   }
 }
 

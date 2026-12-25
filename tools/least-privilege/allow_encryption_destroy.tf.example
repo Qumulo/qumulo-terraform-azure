@@ -1,0 +1,30 @@
+#Lets Terraform delete the cluster's disk encryption set, its storage identity, and their access to
+#the key. A cluster that still exists loses access to its data.
+#
+#After the cluster is destroyed, copy this file to allow_encryption_destroy_override.tf in this
+#directory, run terraform destroy, then delete the copy. Terraform merges a file whose name ends in
+#_override.tf into the other files. See "Encrypting with your own key" in the README.
+
+resource "azurerm_user_assigned_identity" "storage_encryption" {
+  lifecycle {
+    prevent_destroy = false
+  }
+}
+
+resource "azapi_resource" "disk_encryption_set" {
+  lifecycle {
+    prevent_destroy = false
+  }
+}
+
+resource "azurerm_role_assignment" "storage_encryption_key" {
+  lifecycle {
+    prevent_destroy = false
+  }
+}
+
+resource "azurerm_role_assignment" "disk_encryption_set_key" {
+  lifecycle {
+    prevent_destroy = false
+  }
+}

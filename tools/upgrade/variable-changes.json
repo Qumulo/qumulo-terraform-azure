@@ -361,7 +361,10 @@
           "ns_resource_group_name": { "type": "string", "default": "null" },
           "ns_vm_type": { "type": "string", "default": "null" },
           "package_url": { "type": "string", "default": "null" },
-          "ssh_public_key_id": { "type": "string", "default": "null" }
+          "ssh_public_key_id": { "type": "string", "default": "null" },
+          "disk_encryption_set_id": { "type": "string", "default": "null" },
+          "key_vault_key_id": { "type": "string", "default": "null" },
+          "storage_encryption_identity_id": { "type": "string", "default": "null" }
         }
       },
       "tools/least-privilege": {
@@ -379,7 +382,9 @@
           "provisioner_identity_id": { "type": "string", "default": "null" },
           "private_link_appconfig_dns_zone_id": { "type": "string", "default": "null" },
           "private_link_keyvault_dns_zone_id": { "type": "string", "default": "null" },
-          "role_definitions": { "type": "map(string)", "default": "null" }
+          "role_definitions": { "type": "map(string)", "default": "null" },
+          "adopted_encryption": { "type": "bool", "default": "false" },
+          "key_vault_key_id": { "type": "string", "default": "null" }
         }
       }
     }

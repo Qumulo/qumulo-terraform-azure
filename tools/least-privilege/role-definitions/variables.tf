@@ -16,7 +16,7 @@ variable "name_suffix" {
 }
 
 variable "assignable_scopes" {
-  description = "OPTIONAL: Where the roles may be assigned: subscription or resource group IDs. Defaults to the subscription. Every deployment that uses this set must sit inside one of them, including its virtual network, persistent-storage group and capacity reservation group. Management groups are not supported: the Deployer roles carry data actions, which Azure does not allow in roles assignable at a management group."
+  description = "OPTIONAL: Where the roles may be assigned: subscription or resource group IDs. Defaults to the subscription. Every deployment that uses this set must sit inside one of them, including its virtual network, persistent-storage group, capacity reservation group, and encryption key vault. Management groups are not supported: the Deployer roles carry data actions, which Azure does not allow in roles assignable at a management group."
   type        = list(string)
   default     = null
 
@@ -35,10 +35,10 @@ variable "include_soft_delete_purge" {
 variable "roles" {
   description = "OPTIONAL: Which roles to create. Defaults to all of them."
   type        = set(string)
-  default     = ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "operator"]
+  default     = ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key", "operator"]
 
   validation {
-    condition     = length(setsubtract(var.roles, ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "operator"])) == 0
-    error_message = "roles may contain only: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation, operator."
+    condition     = length(setsubtract(var.roles, ["deployer", "deployer_subscription", "deployer_network", "subnet_join", "cluster_node", "deployer_storage", "deployer_capacity_reservation", "deployer_encryption", "deployer_encryption_key", "operator"])) == 0
+    error_message = "roles may contain only: deployer, deployer_subscription, deployer_network, subnet_join, cluster_node, deployer_storage, deployer_capacity_reservation, deployer_encryption, deployer_encryption_key, operator."
   }
 }

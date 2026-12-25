@@ -46,7 +46,8 @@ capacity-reservation and customer-vault grants were not part of that run.
   used only for clusters adopted from azure-terraform-cnq.
 - `Microsoft.Compute/diskEncryptionSets/read`. Destroy, rollback and tag
   updates look up the cluster's disk encryption set. Without it they log a
-  warning.
+  warning. With the wrapper's `disk_encryption_set_id`, create and every later
+  change read the set in that ID, and fail without this action.
 - `Microsoft.Authorization/locks/read`. Refresh and destroy read locks
   whether or not deletion protection is on. Without it they log warnings.
 - `Microsoft.Compute/virtualMachines/extensions/read`. The provider installs
@@ -110,6 +111,40 @@ only when `persistent_storage_resource_group` is set)
   wrapper, which added it in this release). It grants
   `Microsoft.Compute/capacityReservationGroups/read` and `/deploy/action` on
   the group. Without it, node VM creation fails.
+
+**Added: encryption with your own key** (new, optional)
+- With `key_vault_key_id` set (inherited from the wrapper, which added it in this
+  release), the module makes a storage identity and a disk encryption set in the
+  deployment resource group. On the key's vault, it gives both Key Vault Crypto
+  Service Encryption User, and the set Reader too. The new outputs
+  `disk_encryption_set_id` and `storage_encryption_identity_id` go into the
+  wrapper, and `wrapper_tfvars` includes them.
+- Terraform refuses to delete or replace the set, the identity, or their access to
+  the key, because a running cluster would lose access to its data. To destroy this
+  module after the cluster is gone, see **Encrypting with your own key** in the
+  README.
+- New role Qumulo CNQ Deployer Encryption Key, on the key's vault, with
+  `Microsoft.KeyVault/vaults/read` and `/vaults/keys/read`. The provider checks the
+  vault and the key before it creates anything. The deployer gets no
+  role-assignment rights on the vault.
+- New variable `adopted_encryption`, for a cluster adopted from
+  azure-terraform-cnq with its own key. The module then makes no identity, set, or
+  grants for the key. The deployer gets the new role Qumulo CNQ Deployer
+  Encryption, with `Microsoft.Compute/diskEncryptionSets/read`, `/write`, and
+  `/delete`, because the provider manages that cluster's set.
+- The module now also needs the azapi provider. Run `terraform init` again.
+- With shared roles (`role_definitions`), the `role-definitions` set gains the two
+  roles. Before you set `key_vault_key_id` or `adopted_encryption`, re-apply the
+  set, then add `deployer_encryption_key` or `deployer_encryption`.
+- The run described above did not cover these grants.
+
+**Changed: Qumulo CNQ Deployer Storage** (only with
+`persistent_storage_resource_group`)
+- Adds `Microsoft.ManagedIdentity/userAssignedIdentities/read` and
+  `/assign/action`. Without the read, a tag change fails, with or without an
+  encryption key.
+- With shared roles, re-apply the `role-definitions` set before this module.
+- The run described above did not cover these grants.
 
 **Changed: customer Key Vault with access policies**
 - The deployer's secret permissions add `Recover`.

@@ -146,3 +146,32 @@ run "an_invalid_resource_group_name_is_refused" {
 
   expect_failures = [var.ns_resource_group_name]
 }
+
+run "neuralsearch_uses_the_clusters_encryption_set" {
+  command = plan
+
+  variables {
+    ns_provision                   = true
+    key_vault_key_id               = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.KeyVault/vaults/my-vault/keys/my-key"
+    disk_encryption_set_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.Compute/diskEncryptionSets/my-set"
+    storage_encryption_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-qumulo-test/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-storage-identity"
+  }
+
+  assert {
+    condition     = qumulo_neuralsearch_azure.search[0].disk_encryption_set_id == qumulo_filesystem_azure.cluster.disk_encryption_set_id
+    error_message = "The appliance's disk must use the cluster's disk encryption set."
+  }
+}
+
+run "neuralsearch_without_a_key_sets_nothing" {
+  command = plan
+
+  variables {
+    ns_provision = true
+  }
+
+  assert {
+    condition     = qumulo_neuralsearch_azure.search[0].disk_encryption_set_id == null
+    error_message = "Without a key the appliance must keep Microsoft-managed keys."
+  }
+}

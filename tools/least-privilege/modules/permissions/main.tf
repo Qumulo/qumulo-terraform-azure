@@ -41,7 +41,8 @@ locals {
           #delete it when found (provider 1.4.32+); without read they log a misleading warning.
           "Microsoft.Compute/proximityPlacementGroups/read",
           "Microsoft.Compute/proximityPlacementGroups/delete",
-          #Destroy, rollback, and tag updates look up the cluster's disk encryption set.
+          #Create and every later change read the disk encryption set in disk_encryption_set_id. Without
+          #one, destroy, rollback, and tag updates look for a set of the cluster's own.
           "Microsoft.Compute/diskEncryptionSets/read",
           #The wrapper's apply-side hook watch (tools/hooks/apply-hook-watch.sh/.ps1) reads each
           #deployment VM's boot-diagnostics serial log as the deployer; without it every read is
@@ -204,6 +205,10 @@ locals {
       actions = concat(
         [
           "Microsoft.Resources/subscriptions/resourceGroups/read",
+          #Storage accounts encrypted with a customer's key use an identity in this group. Every tag
+          #change looks for it, with or without a key.
+          "Microsoft.ManagedIdentity/userAssignedIdentities/read",
+          "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
           "Microsoft.Storage/storageAccounts/read",
           "Microsoft.Storage/storageAccounts/write",
           "Microsoft.Storage/storageAccounts/delete",
@@ -286,6 +291,29 @@ locals {
       actions = [
         "Microsoft.Compute/capacityReservationGroups/read",
         "Microsoft.Compute/capacityReservationGroups/deploy/action",
+      ]
+      data_actions = []
+    }
+
+    deployer_encryption = {
+      name        = "Qumulo CNQ Deployer Encryption"
+      description = "Manage the disk encryption set of a CNQ cluster adopted from azure-terraform-cnq with its own key. Use with the Deployer role."
+
+      actions = [
+        "Microsoft.Compute/diskEncryptionSets/read",
+        "Microsoft.Compute/diskEncryptionSets/write",
+        "Microsoft.Compute/diskEncryptionSets/delete",
+      ]
+      data_actions = []
+    }
+
+    deployer_encryption_key = {
+      name        = "Qumulo CNQ Deployer Encryption Key"
+      description = "Check the customer-managed key of a CNQ cluster and its vault."
+
+      actions = [
+        "Microsoft.KeyVault/vaults/read",
+        "Microsoft.KeyVault/vaults/keys/read",
       ]
       data_actions = []
     }
