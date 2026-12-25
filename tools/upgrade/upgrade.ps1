@@ -1161,10 +1161,12 @@ function Invoke-UpgradeRoot([string]$ODir, [string]$NDir, [string]$Label, [strin
         $comments = New-JObj
         Add-ChangedDefaults $mapped $comments $oldDefs $nvtf $ODir $Pre
 
-        $hasKey = ($mapped.Contains('ssh_public_key_path') -or $mapped.Contains('ssh_public_key_id') -or
-            ($script:EnvOnly -ccontains 'ssh_public_key_path') -or ($script:EnvOnly -ccontains 'ssh_public_key_id'))
+        $hasKey = $false
+        foreach ($k in @('ssh_public_key_path', 'ssh_public_key_id', 'ssh_public_key_keyvault_secret_id')) {
+            if ($mapped.Contains($k) -or ($script:EnvOnly -ccontains $k)) { $hasKey = $true }
+        }
         if ([IO.File]::ReadAllText($nvtf).Contains('variable "ssh_public_key_id"') -and -not $hasKey -and $Rules -ceq 'root') {
-            warn "${Label}: neither ssh_public_key_path nor ssh_public_key_id is set; the new release needs exactly one."
+            warn "${Label}: no SSH public key is set; the new release needs exactly one of ssh_public_key_id, ssh_public_key_keyvault_secret_id, or ssh_public_key_path."
         }
 
         # The new release's own checks on the values, run where Terraform will run: a path that leaves the
@@ -2626,10 +2628,12 @@ function Invoke-InPlaceRoot([string]$Dir, [string]$Prefix, [string]$Label, [stri
             foreach ($k in @(Get-JKeys $rs.Defaults)) { if ($oldNames -ccontains $k) { $oldDefs[$k] = $rs.Defaults[$k] } }
             Add-ChangedDefaults $mapped $comments $oldDefs $vtf $Dir $Pre
         }
-        $hasKey = ($mapped.Contains('ssh_public_key_path') -or $mapped.Contains('ssh_public_key_id') -or
-            ($script:EnvOnly -ccontains 'ssh_public_key_path') -or ($script:EnvOnly -ccontains 'ssh_public_key_id'))
+        $hasKey = $false
+        foreach ($k in @('ssh_public_key_path', 'ssh_public_key_id', 'ssh_public_key_keyvault_secret_id')) {
+            if ($mapped.Contains($k) -or ($script:EnvOnly -ccontains $k)) { $hasKey = $true }
+        }
         if ([IO.File]::ReadAllText($vtf).Contains('variable "ssh_public_key_id"') -and $Rules -ceq 'root' -and -not $hasKey) {
-            warn "${Label}: neither ssh_public_key_path nor ssh_public_key_id is set; the release needs exactly one."
+            warn "${Label}: no SSH public key is set; the release needs exactly one of ssh_public_key_id, ssh_public_key_keyvault_secret_id, or ssh_public_key_path."
         }
         $check = New-TmpName 'mapped' '.json'
         Write-Utf8 $check (ConvertTo-JText $mapped)

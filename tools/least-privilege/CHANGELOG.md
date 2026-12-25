@@ -28,6 +28,12 @@ when you upgrade.
   plan replaces a grant on the whole vault with one on the secret. Azure can
   take a few minutes to apply that, so don't run the wrapper right after.
 
+**Added: SSH public key from Key Vault** (`ssh_public_key_keyvault_secret_id`)
+- Inherited from the wrapper's `terraform.tfvars`. The deployer gets read
+  access to that one secret and Reader on its vault.
+- Existing users: nothing changes until you set it. When you do, apply this
+  module before the wrapper: the wrapper's plan reads the secret.
+
 Brings the grants in line with qumulo provider 1.4.39. Everything below was
 checked by a full create, update and destroy of a new cluster as a deployer
 holding only these grants, with no refused calls. The persistent-storage,

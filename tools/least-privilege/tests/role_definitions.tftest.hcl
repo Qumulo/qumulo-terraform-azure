@@ -531,6 +531,85 @@ run "letter_case_does_not_double_a_vault" {
   }
 }
 
+run "ssh_public_key_secret_is_granted" {
+  command = plan
+
+  variables {
+    ssh_public_key_keyvault_secret_id = "https://secrets-kv.vault.azure.net/secrets/node-key/0123456789abcdef0123456789abcdef"
+  }
+
+  assert {
+    condition = (
+      azurerm_role_assignment.deployer_ssh_public_key_secret[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/node-key" &&
+      azurerm_role_assignment.deployer_ssh_public_key_secret[0].role_definition_name == "Key Vault Secrets User" &&
+      length(azurerm_key_vault_access_policy.deployer_ssh_public_key_secret) == 0 &&
+      keys(azurerm_role_assignment.deployer_secret_vault_reader) == ["/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv"]
+    )
+    error_message = "The deployer needs read access to the key's secret and Reader on its vault."
+  }
+
+  assert {
+    condition     = output.wrapper_tfvars.ssh_public_key_keyvault_secret_id == var.ssh_public_key_keyvault_secret_id
+    error_message = "The wrapper needs the same setting."
+  }
+}
+
+run "one_secret_for_all_is_granted_once" {
+  command = plan
+
+  variables {
+    admin_pwd_or_keyvault_secret_id   = "https://secrets-kv.vault.azure.net/secrets/shared"
+    ssh_public_key_keyvault_secret_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/Secrets-RG/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/shared"
+  }
+
+  assert {
+    condition     = length(azurerm_role_assignment.deployer_admin_password_secret) == 1 && length(azurerm_role_assignment.deployer_ssh_public_key_secret) == 0 && length(azurerm_role_assignment.deployer_secret_vault_reader) == 1
+    error_message = "Azure refuses a second identical role assignment."
+  }
+}
+
+run "ssh_public_key_vault_with_access_policies" {
+  command = plan
+
+  override_data {
+    target = data.azurerm_key_vault.ssh_public_key
+    values = { rbac_authorization_enabled = false }
+  }
+
+  variables {
+    ssh_public_key_keyvault_secret_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/node-key"
+  }
+
+  assert {
+    condition     = length(azurerm_key_vault_access_policy.deployer_ssh_public_key_secret) == 1 && length(azurerm_role_assignment.deployer_ssh_public_key_secret) == 0
+    error_message = "A vault with access policies needs a Get policy and no secret role."
+  }
+}
+
+run "ssh_public_key_in_the_cluster_vault_needs_no_second_policy" {
+  command = plan
+
+  override_data {
+    target = data.azurerm_key_vault.ssh_public_key
+    values = { rbac_authorization_enabled = false }
+  }
+
+  override_data {
+    target = data.azurerm_key_vault.customer
+    values = { rbac_authorization_enabled = false }
+  }
+
+  variables {
+    key_vault_id                      = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv"
+    ssh_public_key_keyvault_secret_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/node-key"
+  }
+
+  assert {
+    condition     = length(azurerm_key_vault_access_policy.deployer_customer_key_vault) == 1 && length(azurerm_key_vault_access_policy.deployer_ssh_public_key_secret) == 0
+    error_message = "A vault takes one access policy per principal, and the cluster vault's already grants Get."
+  }
+}
+
 run "provider_registered_zones_are_granted" {
   command = plan
 

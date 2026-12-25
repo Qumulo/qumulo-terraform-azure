@@ -705,6 +705,9 @@ executor automatically; in the Portal, add yourself here.)
   the node public key at plan time, so assign the deployer **Reader** on that
   SSH key, wherever it lives. Before rotating to a different key resource,
   assign Reader on the new key first; the plan fails without it.
+- **SSH public key in Key Vault** (wrapper `ssh_public_key_keyvault_secret_id`, instead
+  of an SSH key resource): the same grants as for the Nexus API token above, on
+  the secret that holds the public key and its vault.
 - **Private DNS zones** (wrapper `blob_`, `keyvault_`, and
   `appconfig_private_dns_zone_id`, and `private_link_*_dns_zone_id`): assign the
   deployer **Private DNS Zone Contributor** on each zone.

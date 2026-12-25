@@ -61,16 +61,27 @@ locals {
   nexus_vault_rbac      = local.nexus_vault_id == null ? true : data.azurerm_key_vault.nexus[0].rbac_authorization_enabled
   nexus_read_scope      = local.nexus_vault_id == null ? null : coalesce(local.nexus_named_secret_id, local.nexus_vault_id)
 
+  #The SSH public key in Key Vault. The reference is not sensitive and has no vault ID setting beside it.
+  ssh_secret_uri    = try(regex(local.secret_uri_pattern, var.ssh_public_key_keyvault_secret_id), null)
+  ssh_secret_id     = local.ssh_secret_uri == null ? var.ssh_public_key_keyvault_secret_id : "${data.azurerm_resources.secret_vault[lower(local.ssh_secret_uri.vault)].resources[0].id}/secrets/${local.ssh_secret_uri.secret}"
+  ssh_vault_id      = local.ssh_secret_id == null ? null : regex("^(.*)/secrets/[^/]+$", local.ssh_secret_id)[0]
+  ssh_vault_parts   = local.ssh_vault_id == null ? null : regex(local.key_vault_id_pattern, local.ssh_vault_id)
+  ssh_vault_rbac    = local.ssh_vault_id == null ? true : data.azurerm_key_vault.ssh_public_key[0].rbac_authorization_enabled
+  ssh_grant_missing = local.ssh_secret_id == null ? false : !contains([for s in compact([local.admin_password_read_scope, local.nexus_read_scope]) : lower(s)], lower(local.ssh_secret_id))
+  #A vault takes one access policy per principal, and each of these others already grants Get.
+  ssh_policy_missing = local.ssh_vault_id == null ? false : !contains([for v in compact([var.key_vault_id, local.admin_password_vault_id, local.nexus_vault_id]) : lower(v)], lower(local.ssh_vault_id))
+
   #The vaults to look up: those of secret URIs without a vault resource ID beside them.
   secret_vault_names = toset(compact([
     var.admin_password_key_vault_id == null ? try(lower(local.admin_secret_uri.vault), null) : null,
     var.nexus_key_vault_id == null ? try(lower(local.nexus_secret_uri.vault), null) : null,
+    try(lower(local.ssh_secret_uri.vault), null),
   ]))
 
   #The wrapper looks each referenced vault up (management plane) before reading the secret, so the
   #deployer needs Reader on the vault itself. The customer vault (key_vault_id) already has it.
   secret_vault_reader_scopes = toset([
-    for ids in values({ for v in compact([local.admin_password_vault_id, local.nexus_vault_id]) : lower(v) => v... }) : ids[0]
+    for ids in values({ for v in compact([local.admin_password_vault_id, local.nexus_vault_id, local.ssh_vault_id]) : lower(v) => v... }) : ids[0]
     if var.key_vault_id == null || lower(ids[0]) != lower(coalesce(var.key_vault_id, "-"))
   ])
 
@@ -714,7 +725,7 @@ data "azurerm_resources" "secret_vault" {
   lifecycle {
     postcondition {
       condition     = length(self.resources) == 1
-      error_message = "Key Vault ${each.value}, named in a secret URI, was not found in azure_subscription_id, or you can't read it. Give the secret as a resource ID, or set admin_password_key_vault_id or nexus_key_vault_id to the vault's resource ID."
+      error_message = "Key Vault ${each.value}, named in a secret URI, was not found in azure_subscription_id, or you can't read it. Give the secret as a resource ID. For the admin password or Nexus token you can instead set admin_password_key_vault_id or nexus_key_vault_id to the vault's resource ID."
     }
   }
 }
@@ -769,6 +780,33 @@ resource "azurerm_key_vault_access_policy" "deployer_nexus_secret" {
   count = local.nexus_vault_id != null && !local.nexus_vault_rbac && lower(coalesce(local.nexus_vault_id, "-")) != lower(coalesce(local.admin_password_vault_id, "-")) ? 1 : 0
 
   key_vault_id = local.nexus_vault_id
+  tenant_id    = data.azurerm_client_config.current.tenant_id
+  object_id    = local.deployer_principal_id
+
+  secret_permissions = ["Get"]
+}
+
+data "azurerm_key_vault" "ssh_public_key" {
+  count = local.ssh_vault_id == null ? 0 : 1
+
+  name                = local.ssh_vault_parts.name
+  resource_group_name = local.ssh_vault_parts.resource_group
+}
+
+resource "azurerm_role_assignment" "deployer_ssh_public_key_secret" {
+  count = local.ssh_grant_missing && local.ssh_vault_rbac ? 1 : 0
+
+  scope                            = local.ssh_secret_id
+  role_definition_name             = "Key Vault Secrets User"
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+}
+
+resource "azurerm_key_vault_access_policy" "deployer_ssh_public_key_secret" {
+  count = local.ssh_policy_missing && !local.ssh_vault_rbac ? 1 : 0
+
+  key_vault_id = local.ssh_vault_id
   tenant_id    = data.azurerm_client_config.current.tenant_id
   object_id    = local.deployer_principal_id
 

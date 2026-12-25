@@ -20,13 +20,16 @@
 #OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #SOFTWARE.
 
-# This module resolves TWO independent secrets the same way: the cluster admin password
+# This module resolves two independent secrets the same way: the cluster admin password
 # (admin_pwd_or_keyvault_secret_id, always required) and the Nexus API token
 # (nexus_api_token_or_keyvault_secret_id; null only when QUMULO_NEXUS_API_TOKEN supplies it). Each gets its
 # own parallel set of locals/data sources (pwd_* / token_*) rather than a shared parameterized
 # block, since the two differ in the JSON key they unwrap ("password" vs "token") and in whether
 # null is a valid input. can(regex(...)) safely evaluates to false (not an error) when the
 # underlying variable is null, so the token_* locals below are null-safe throughout.
+#
+# It also reads the SSH public key (ssh_*) when that is kept in Key Vault. That input is always a
+# reference, never the key itself.
 
 locals {
   # ---- Admin password (admin_pwd_or_keyvault_secret_id) ----
@@ -110,6 +113,26 @@ locals {
 
   # Null passes straight through, so the provider can take the token from QUMULO_NEXUS_API_TOKEN.
   final_token = local.token_is_keyvault_ref ? local.token_parsed_keyvault_secret : var.nexus_api_token_or_keyvault_secret_id
+
+  # ---- SSH public key (ssh_public_key_keyvault_secret_id) ----
+
+  ssh_arm_ref_parts = try(regex(
+    "^(?P<key_vault_id>/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+)/secrets/(?P<secret_name>[^/]+)$",
+    var.ssh_public_key_keyvault_secret_id
+  ), null)
+
+  ssh_uri_ref_parts = try(regex(
+    "^https://(?P<vault_name>[a-zA-Z0-9-]+)\\.vault\\.(?:azure\\.net|usgovcloudapi\\.net)/secrets/(?P<secret_name>[a-zA-Z0-9-]+)(?:/[a-zA-Z0-9]+)?/?$",
+    var.ssh_public_key_keyvault_secret_id
+  ), null)
+
+  ssh_keyvault_secret_name = local.ssh_arm_ref_parts != null ? local.ssh_arm_ref_parts.secret_name : (local.ssh_uri_ref_parts != null ? local.ssh_uri_ref_parts.secret_name : null)
+  ssh_keyvault_id          = local.ssh_arm_ref_parts != null ? local.ssh_arm_ref_parts.key_vault_id : (local.ssh_uri_ref_parts != null ? data.azurerm_resources.by_vault_name_ssh[0].resources[0].id : null)
+
+  # The data source has checked that this is a public key, so it can show in a plan like the other
+  # two key inputs. It passes through unchanged, final newline included, as a key file does: any
+  # difference in the text replaces the NeuralSearch appliance.
+  final_ssh_public_key = var.ssh_public_key_keyvault_secret_id == null ? null : nonsensitive(data.azurerm_key_vault_secret.ssh_public_key[0].value)
 }
 
 # Resolves a Key Vault URI reference's vault name to its resource ID (admin password path).
@@ -172,4 +195,37 @@ data "azurerm_key_vault_secret" "token" {
   count        = local.token_is_keyvault_ref ? 1 : 0
   name         = local.token_keyvault_secret_name
   key_vault_id = local.token_keyvault_id
+}
+
+# Resolves a Key Vault URI reference's vault name to its resource ID (SSH public key path).
+data "azurerm_resources" "by_vault_name_ssh" {
+  count = local.ssh_uri_ref_parts == null ? 0 : 1
+  type  = "Microsoft.KeyVault/vaults"
+  name  = local.ssh_uri_ref_parts.vault_name
+
+  lifecycle {
+    postcondition {
+      condition     = length(self.resources) == 1
+      error_message = "The Key Vault named in ssh_public_key_keyvault_secret_id was not found in azure_subscription_id, or the identity running Terraform can't read it."
+    }
+  }
+}
+
+# The SSH public key, always the secret's current version. Teams also keep private keys in Key
+# Vault, so the check refuses anything but one public key of a type Azure accepts for a VM.
+data "azurerm_key_vault_secret" "ssh_public_key" {
+  count        = var.ssh_public_key_keyvault_secret_id == null ? 0 : 1
+  name         = local.ssh_keyvault_secret_name
+  key_vault_id = local.ssh_keyvault_id
+
+  lifecycle {
+    postcondition {
+      # Every key of a type starts with the same characters: the type, encoded again.
+      condition = (
+        can(regex("^(ssh-rsa AAAAB3NzaC1yc2E|ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI)[A-Za-z0-9+/]+=*( [^\r\n]*)?$", trimspace(self.value))) &&
+        !strcontains(self.value, "PRIVATE KEY")
+      )
+      error_message = "The secret named in ssh_public_key_keyvault_secret_id must hold one SSH public key in OpenSSH format, starting with ssh-rsa or ssh-ed25519. If it holds a private key, store the matching public key in another secret and name that one."
+    }
+  }
 }

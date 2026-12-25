@@ -187,7 +187,8 @@ them.
 
 The shared deployment values -- subscription, subnet, resource group, location,
 tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`,
-`nexus_api_token_or_keyvault_secret_id`, `deletion_protection`,
+`nexus_api_token_or_keyvault_secret_id`,
+`ssh_public_key_keyvault_secret_id`, `deletion_protection`,
 `persistent_storage_resource_group`, `ns_provision`,
 `ns_resource_group_name`, `custom_image_id`
 (which also supplies the provisioner's image), `ssh_public_key_id`,
@@ -336,7 +337,7 @@ it. Always pass both identity outputs to the wrapper.
 
 ## Key Vault grants
 
-Up to three vaults can come from outside the deployment. Each is read at plan
+Up to four vaults can come from outside the deployment. Each is read at plan
 time to pick the grant form their permission model needs:
 
 - `key_vault_id` (customer-managed cluster vault): RBAC model -- the deployer
@@ -345,20 +346,21 @@ time to pick the grant form their permission model needs:
   gets Reader on the vault plus an access policy (secrets Get/List/Set/Delete,
   storage Get/List/Set/Delete/GetSAS/ListSAS/SetSAS/DeleteSAS), the node and
   provisioner identities a secrets Get/List policy.
-- The vaults holding `admin_pwd_or_keyvault_secret_id` and
-  `nexus_api_token_or_keyvault_secret_id`, when those are secret references:
+- The vaults holding `admin_pwd_or_keyvault_secret_id`,
+  `nexus_api_token_or_keyvault_secret_id`, and
+  `ssh_public_key_keyvault_secret_id`, when those are secret references:
   the deployer gets Reader on the vault, and Key Vault Secrets User on the
   secret (RBAC) or a secrets Get policy (access policies). A password or token
   given as plain text needs no grant.
 
 For a secret given as a URI (`https://<vault>.vault.azure.net/secrets/...`),
 the module looks the vault up by name in the deployment's subscription. If it
-can't find the vault, use the secret's resource ID, or set
-`admin_password_key_vault_id` or `nexus_key_vault_id`. With one of those two and
+can't find the vault, use the secret's resource ID. For the password or token
+you can instead set `admin_password_key_vault_id` or `nexus_key_vault_id`. With one of those two and
 a URI, an RBAC grant covers every secret in that vault, not only the one named.
 
-The SSH public key is not a vault secret: `ssh_public_key_id` names an Azure SSH
-key resource, and the deployer gets Reader on it.
+With `ssh_public_key_id` the SSH public key is not in a vault: that names an
+Azure SSH key resource, and the deployer gets Reader on it.
 
 All these vaults must be in the deployment's subscription (the azurerm provider
 here is configured for that subscription only).
