@@ -748,7 +748,7 @@ resource "azurerm_role_assignment" "deployer_admin_password_secret" {
 }
 
 resource "azurerm_key_vault_access_policy" "deployer_admin_password_secret" {
-  count = local.admin_password_vault_id != null && !local.admin_password_vault_rbac ? 1 : 0
+  count = local.admin_password_vault_id != null && !local.admin_password_vault_rbac && lower(coalesce(local.admin_password_vault_id, "-")) != lower(coalesce(var.key_vault_id, "-")) ? 1 : 0
 
   key_vault_id = local.admin_password_vault_id
   tenant_id    = data.azurerm_client_config.current.tenant_id
@@ -774,10 +774,10 @@ resource "azurerm_role_assignment" "deployer_nexus_secret" {
   skip_service_principal_aad_check = local.create_deployer_identity
 }
 
-#One access policy per principal and vault: when both secrets share a vault, the admin-password
-#policy already grants Get.
+#One access policy per principal and vault: when the secrets share a vault, or it is key_vault_id,
+#the other policy already grants Get.
 resource "azurerm_key_vault_access_policy" "deployer_nexus_secret" {
-  count = local.nexus_vault_id != null && !local.nexus_vault_rbac && lower(coalesce(local.nexus_vault_id, "-")) != lower(coalesce(local.admin_password_vault_id, "-")) ? 1 : 0
+  count = local.nexus_vault_id != null && !local.nexus_vault_rbac && !contains([for v in compact([var.key_vault_id, local.admin_password_vault_id]) : lower(v)], lower(coalesce(local.nexus_vault_id, "-"))) ? 1 : 0
 
   key_vault_id = local.nexus_vault_id
   tenant_id    = data.azurerm_client_config.current.tenant_id

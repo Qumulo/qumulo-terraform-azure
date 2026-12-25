@@ -610,6 +610,38 @@ run "ssh_public_key_in_the_cluster_vault_needs_no_second_policy" {
   }
 }
 
+run "secrets_in_the_cluster_vault_need_no_second_policy" {
+  command = plan
+
+  override_data {
+    target = data.azurerm_key_vault.customer
+    values = { rbac_authorization_enabled = false }
+  }
+  override_data {
+    target = data.azurerm_key_vault.admin_password
+    values = { rbac_authorization_enabled = false }
+  }
+  override_data {
+    target = data.azurerm_key_vault.nexus
+    values = { rbac_authorization_enabled = false }
+  }
+
+  variables {
+    key_vault_id                          = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv"
+    admin_pwd_or_keyvault_secret_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/admin"
+    nexus_api_token_or_keyvault_secret_id = "https://Secrets-KV.vault.azure.net/secrets/nexus"
+  }
+
+  assert {
+    condition = (
+      length(azurerm_key_vault_access_policy.deployer_customer_key_vault) == 1 &&
+      length(azurerm_key_vault_access_policy.deployer_admin_password_secret) == 0 &&
+      length(azurerm_key_vault_access_policy.deployer_nexus_secret) == 0
+    )
+    error_message = "Azure allows one access policy per principal and vault, and the cluster vault's already grants Get."
+  }
+}
+
 run "provider_registered_zones_are_granted" {
   command = plan
 
