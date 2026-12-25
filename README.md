@@ -119,6 +119,13 @@ Import turns on local authentication (access keys) in the cluster's App Configur
 
 Never run `terraform destroy` in the legacy checkout afterwards: its state still lists this cluster's resources, so it would delete them, Key Vault included. Once a plan in the new checkout shows no changes, move the legacy state, and that of `persistent-storage/`, to an archive outside the legacy checkout.
 
+`terraform destroy` in the new checkout deletes the cluster and its storage accounts, but leaves some of what the legacy module made. Check for these afterwards, and delete them by hand if nothing else uses them:
+
+- **The Key Vault.** The wrapper uses it through `key_vault_id`, and the provider never deletes a vault it was given. If the vault holds only this cluster's secrets, delete it.
+- **Private endpoints**, if the legacy deployment had them: `cnq-storage-endpoint-<n>` and `cnq-storage-vault-endpoint` in the persistent storage resource group, and `cnq-appconfig-endpoint` in the cluster's. The provider looks for other names. Deleting an endpoint also deletes its network interface.
+- **Two custom roles and their assignments:** `Qumulo Modify Cluster NICs - <deployment unique name>` and `Qumulo Join Subscription Subnets - <deployment unique name>`. If the legacy deployment set `skip_rbac_role_creation`, you made the roles yourself, and the legacy README suggested the names `Qumulo Modify Cluster NICs` and `Qumulo Join Subnets`.
+- **The resource groups**, which an imported cluster's destroy never deletes.
+
 ## Following a deployment
 
 While `terraform apply` creates or changes the cluster, the wrapper prints the VMs as they appear, the provisioner's status, and the lines of any hook you wired. It needs the az CLI, logged in. Set `hooks_apply_watch = false` to turn it off.
