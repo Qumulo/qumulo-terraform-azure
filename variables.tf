@@ -176,7 +176,7 @@ variable "cluster_name" {
 }
 
 variable "cluster_node_identity_id" {
-  description = "OPTIONAL: Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one."
+  description = "OPTIONAL: Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one. tools/least-privilege grants it the roles it needs."
   type        = string
   default     = null
   nullable    = true
@@ -687,7 +687,7 @@ variable "provisioner_hooks_files" {
 }
 
 variable "provisioner_identity_id" {
-  description = "OPTIONAL: Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one."
+  description = "OPTIONAL: Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one. tools/least-privilege grants it the roles it needs."
   type        = string
   default     = null
   nullable    = true

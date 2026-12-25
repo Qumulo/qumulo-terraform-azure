@@ -5,12 +5,12 @@ output "resource_group_name" {
 
 output "cluster_node_identity_id" {
   description = "Pass to the wrapper's cluster_node_identity_id."
-  value       = azurerm_user_assigned_identity.cluster_node.id
+  value       = coalesce(var.cluster_node_identity_id, one(azurerm_user_assigned_identity.cluster_node[*].id))
 }
 
 output "provisioner_identity_id" {
   description = "Pass to the wrapper's provisioner_identity_id."
-  value       = azurerm_user_assigned_identity.provisioner.id
+  value       = coalesce(var.provisioner_identity_id, one(azurerm_user_assigned_identity.provisioner[*].id))
 }
 
 output "disk_encryption_set_id" {
@@ -58,8 +58,8 @@ output "wrapper_tfvars" {
       subnet_id           = var.subnet_id
     },
     {
-      cluster_node_identity_id = azurerm_user_assigned_identity.cluster_node.id
-      provisioner_identity_id  = azurerm_user_assigned_identity.provisioner.id
+      cluster_node_identity_id = coalesce(var.cluster_node_identity_id, one(azurerm_user_assigned_identity.cluster_node[*].id))
+      provisioner_identity_id  = coalesce(var.provisioner_identity_id, one(azurerm_user_assigned_identity.provisioner[*].id))
     },
     var.key_vault_id == null ? {} : { key_vault_id = var.key_vault_id },
     !local.create_encryption ? {} : {

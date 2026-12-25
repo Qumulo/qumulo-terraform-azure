@@ -24,6 +24,20 @@ checked by a full create, update and destroy of a new cluster as a deployer
 holding only these grants, with no refused calls. The persistent-storage,
 capacity-reservation and customer-vault grants were not part of that run.
 
+**Added: use identities you already have** (`cluster_node_identity_id`,
+`provisioner_identity_id`)
+- The module now reads these two from the wrapper's `terraform.tfvars`. It gives
+  the identity you name the node or provisioner roles and creates none in its
+  place. Before, it ignored them and granted its own.
+- If they hold the IDs this module created, or are unset, nothing changes: the
+  plan only says that the two identities moved to `[0]`.
+- **If they name other identities, the next apply moves the roles to those and
+  deletes `<rg>-node` or `<rg>-provisioner`**, which the cluster doesn't use.
+  First read "Using identities you already have" in the README: roles your
+  identity already holds must be imported.
+- An identity outside the deployment resource group also gives the deployer
+  Managed Identity Operator on it. No custom role changed.
+
 **Added: Qumulo CNQ Deployer** (deployment resource group)
 - `Microsoft.Compute/proximityPlacementGroups/read` and `/delete`. Since
   provider 1.4.32, destroy and failed-create rollback look for a legacy

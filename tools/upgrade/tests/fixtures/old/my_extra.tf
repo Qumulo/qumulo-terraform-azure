@@ -1,0 +1,1 @@
+provider "azurerm" { alias = "extra" }
