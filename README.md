@@ -84,6 +84,41 @@ output "outputs_cloud_native_qumulo" {
 
 ---
 
+## Moving to a new release
+
+`tools/upgrade` carries your settings from an older release (v1.4.3 or later) into a new one: the variables you set, `backend.tf`, local state, and `tools/least-privilege`. Unpack the new release next to your current checkout, then run this in the new one:
+
+```bash
+tools/upgrade/upgrade.sh --from ../<old checkout> --dry-run   # reports, writes nothing
+tools/upgrade/upgrade.sh --from ../<old checkout>
+```
+
+On Windows, use `tools/upgrade/upgrade.ps1 -From ..\<old checkout>`, which works in the PowerShell 5.1 built into Windows. If you update a git clone instead, use `--in-place` (`-InPlace`).
+
+The scripts change nothing in Azure and never run `init`, `plan`, or `apply`. Run `terraform init` and `terraform plan` yourself, and read the plan before you apply. `upgrade.sh --help` lists every option.
+
+### From the legacy azure-terraform-cnq module
+
+For a cluster built with azure-terraform-cnq v1.0.0 to v1.3.3, point the script at that checkout and give the Qumulo Core version the cluster runs now:
+
+```bash
+tools/upgrade/upgrade.sh --from ../<legacy checkout> --core-version <x.y.z>
+```
+
+It writes `terraform.tfvars`, then prints these steps with your cluster's import ID. Without the import, a plan proposes a second cluster.
+
+1. In `backend.tf`, give the new checkout an empty state of its own, never the legacy one.
+2. Set the Nexus API token, which every command below needs: `nexus_api_token_or_keyvault_secret_id` in `terraform.tfvars`, or `QUMULO_NEXUS_API_TOKEN` in the environment.
+3. `terraform init`. If you deploy with `tools/least-privilege`, apply it now (see [Using identities you already have](tools/least-privilege/README.md#using-identities-you-already-have)). The nodes' identity can't change after the import, nor `provisioner_identity_id` once it is set.
+4. `terraform import qumulo_filesystem_azure.cluster "<subscription ID>/<resource group>/<deployment unique name>"`
+5. Check the cluster's capacity limit (`qq capacity_clamp_get`, or `GET /v1/capacity/clamp`) and set `soft_capacity_limit_tb` to it, in TB (decimal; the cluster may report slightly less than the round number). The first apply records your value without comparing it, and the wrapper can never lower it later. To raise the limit, change the value in a separate apply after this one.
+6. `terraform plan`. A normal first plan updates the cluster in place, destroys nothing, and may add `terraform_data` resources for the hook watch. Many settings go from unset to a value. IP addresses show as "known after apply", which by itself does not mean that they change. Stop if it destroys anything, or creates or replaces the cluster. Stop too if it changes `vm_type`, `node_count`, `availability_zones`, or the image: that rebuilds or removes nodes, even though the plan calls it an in-place update.
+7. `terraform apply`
+
+Import turns on local authentication (access keys) in the cluster's App Configuration store if it was off. The first apply registers the cluster with Nexus if it isn't registered yet, and can start a provisioner VM. If it does, it first deletes the legacy module's provisioner VM with its disk and network interface, and it creates a Log Analytics workspace, a data collection endpoint, and a data collection rule for the provisioner's log. The plan shows neither, and still says 0 to destroy. The cluster can pause for several seconds near the end of the first apply (about 10 in one test).
+
+Never run `terraform destroy` in the legacy checkout afterwards: its state still lists this cluster's resources, so it would delete them, Key Vault included. Once a plan in the new checkout shows no changes, move the legacy state, and that of `persistent-storage/`, to an archive outside the legacy checkout.
+
 ## Following a deployment
 
 While `terraform apply` creates or changes the cluster, the wrapper prints the VMs as they appear, the provisioner's status, and the lines of any hook you wired. It needs the az CLI, logged in. Set `hooks_apply_watch = false` to turn it off.
@@ -408,7 +443,7 @@ Password login is disabled. There are two ways in.
 | <a name="input_capacity_reservation_group_id"></a> [capacity\_reservation\_group\_id](#input\_capacity\_reservation\_group\_id) | OPTIONAL: Full resource ID of an Azure capacity reservation group (`/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/capacityReservationGroups/<name>`, case-insensitive). Every node VM the provider creates after this is set -- cluster create, scale-out, and node replacement -- is associated with the group, and Azure matches each to the group's reservation for its VM size and availability zone. Existing nodes are never re-associated, so adding, changing, or removing this is an in-place change that only affects node VMs created later. The group needs a reservation for the cluster's `vm_type` in each availability zone the cluster uses, and changing `vm_type` needs a reservation for the new size first. The provisioner VM never uses the group. The deploying identity needs `Microsoft.Compute/capacityReservationGroups/deploy/action` on the group. Requires provider 1.4.26 or later. | `string` | `null` | no |
 | <a name="input_cluster_fqdn"></a> [cluster\_fqdn](#input\_cluster\_fqdn) | OPTIONAL: Fully qualified domain name for Qumulo Core authoritative DNS. When set, the cluster answers DNS queries with floating IPs. | `string` | `null` | no |
 | <a name="input_cluster_name"></a> [cluster\_name](#input\_cluster\_name) | Name of the Qumulo cluster as it appears in qfsd and the UI (2-15 characters; case preserved; dash allowed if not first or last character). | `string` | n/a | yes |
-| <a name="input_cluster_node_identity_id"></a> [cluster\_node\_identity\_id](#input\_cluster\_node\_identity\_id) | OPTIONAL: Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one. | `string` | `null` | no |
+| <a name="input_cluster_node_identity_id"></a> [cluster\_node\_identity\_id](#input\_cluster\_node\_identity\_id) | OPTIONAL: Resource ID of a user-assigned managed identity for cluster nodes. If omitted, the provider creates one. `tools/least-privilege` grants it the roles it needs. | `string` | `null` | no |
 | <a name="input_cluster_product_type"></a> [cluster\_product\_type](#input\_cluster\_product\_type) | Cluster storage product type (immutable after creation). HOT: Optimized for frequently accessed data. COLD: Optimized for archival/infrequently accessed data. | `string` | n/a | yes |
 | <a name="input_cluster_stall_window"></a> [cluster\_stall\_window](#input\_cluster\_stall\_window) | OPTIONAL: How long the provisioner lets the cluster report no change at all before it gives up on a node addition, removal, or replacement -- a duration such as `"20m"`, `"45m"` or `"2h"`. Passed to the qumulo provider's cluster\_stall\_window; null keeps the provider default of 20m. This bounds silence, not work: while quorum, membership, or the restriper keep changing, the operation runs for as long as it needs, so there is no overall maximum. Raise it for clusters whose membership changes settle slowly. The provider refuses values under 1m and warns under 5m: a short window can abandon an apply partway through an operation that was still progressing, leaving the cluster mid-change. Requires provider 1.4.14 or later. | `string` | `null` | no |
 | <a name="input_cluster_uuid"></a> [cluster\_uuid](#input\_cluster\_uuid) | OPTIONAL: UUID of an existing Qumulo cluster to import/adopt, for the rare case where the cluster's UUID cannot be auto-recovered. Leave null for new deployments. | `string` | `null` | no |
@@ -452,7 +487,7 @@ Password login is disabled. There are two ways in.
 | <a name="input_provider_timeout_minutes"></a> [provider\_timeout\_minutes](#input\_provider\_timeout\_minutes) | The default timeout (in minutes) applied to any of create/update/delete not individually overridden by provider\_create\_timeout\_minutes / provider\_update\_timeout\_minutes / provider\_delete\_timeout\_minutes. | `number` | `30` | no |
 | <a name="input_provider_update_timeout_minutes"></a> [provider\_update\_timeout\_minutes](#input\_provider\_update\_timeout\_minutes) | OPTIONAL: Timeout override (in minutes) for cluster updates (e.g. scaling, vm\_type changes). Defaults to provider\_timeout\_minutes if unset. The provider's own built-in default (used only if the whole timeouts block were omitted) is 60 minutes. | `number` | `null` | no |
 | <a name="input_provisioner_hooks_files"></a> [provisioner\_hooks\_files](#input\_provisioner\_hooks\_files) | OPTIONAL: Advanced use only. Filenames (relative to the hooks/ directory) spliced into the provisioner's boot script at pre\_run\_file / post\_run\_file anchors. `override_file` replaces the entire provisioner boot script. | `object({ pre_run_file = optional(string), post_run_file = optional(string), override_file = optional(string) })` | `null` | no |
-| <a name="input_provisioner_identity_id"></a> [provisioner\_identity\_id](#input\_provisioner\_identity\_id) | OPTIONAL: Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one. | `string` | `null` | no |
+| <a name="input_provisioner_identity_id"></a> [provisioner\_identity\_id](#input\_provisioner\_identity\_id) | OPTIONAL: Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one. `tools/least-privilege` grants it the roles it needs. | `string` | `null` | no |
 | <a name="input_provisioner_marketplace_image"></a> [provisioner\_marketplace\_image](#input\_provisioner\_marketplace\_image) | OPTIONAL: Azure Marketplace image specification for the provisioner VM. | `list(object({ publisher = string, offer = string, sku = string, version = string }))` | `null` | no |
 | <a name="input_provisioner_vm_type"></a> [provisioner\_vm\_type](#input\_provisioner\_vm\_type) | OPTIONAL: Azure VM size for the provisioner instance (used during deploy operations). Defaults to the provider's built-in default. | `string` | `null` | no |
 | <a name="input_provisioning_timeout_minutes"></a> [provisioning\_timeout\_minutes](#input\_provisioning\_timeout\_minutes) | OPTIONAL, DEPRECATED: ignored by provider 1.4.15 and later, which bound create, scale, and replacement only by the operation timeouts (provider\_timeout\_minutes and the per-operation provider\_\*\_timeout\_minutes overrides) plus cluster\_stall\_window for cluster-side stalls. Still passed through for configuration compatibility; setting it on 1.4.15+ produces a deprecation warning at every plan, so leave it null. Remove it from configurations and size provider\_timeout\_minutes for the platform's worst case instead. | `number` | `null` | no |

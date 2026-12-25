@@ -102,6 +102,17 @@ variable "deployer_principal_type" {
   }
 }
 
+variable "cluster_node_identity_id" {
+  description = "OPTIONAL: The wrapper's cluster_node_identity_id, the resource ID of the user-assigned managed identity the cluster nodes run as. This module grants it the node roles, wherever it lives. Null, the default, creates <resource_group_name>-node instead."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = can(regex("(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.cluster_node_identity_id)) || try(length(var.cluster_node_identity_id), 0) == 0
+    error_message = "cluster_node_identity_id must be a full resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>."
+  }
+}
+
 variable "constrain_deployer_role_assignments" {
   description = "Put a condition on the Qumulo CNQ Deployer assignment so the deployer can create and delete only one kind of role assignment: App Configuration Data Reader for itself, the one the provider makes. Leave true. Set false only if something else the deployer runs needs other role assignments in the deployment resource group (for example qumulo_threat_detection_azure, which grants Key Vault Secrets User to its appliance identity); then extend the condition instead if you can, as PERMISSIONS.md describes."
   type        = bool
@@ -256,6 +267,17 @@ variable "role_definitions" {
       var.grant_executor_operator_access || length(var.operator_principal_ids) > 0 ? ["operator"] : [],
     ), keys(coalesce(var.role_definitions, {})))) == 0
     error_message = "role_definitions must name every role this deployment assigns: deployer, deployer_subscription, deployer_network, subnet_join and cluster_node, plus deployer_storage when persistent_storage_resource_group is set, deployer_capacity_reservation when capacity_reservation_group_id is set, and operator when grant_executor_operator_access is true or operator_principal_ids is not empty."
+  }
+}
+
+variable "provisioner_identity_id" {
+  description = "OPTIONAL: The wrapper's provisioner_identity_id, the resource ID of the user-assigned managed identity the provisioner VM runs as. This module grants it the provisioner roles, wherever it lives. Null, the default, creates <resource_group_name>-provisioner instead."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = can(regex("(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.provisioner_identity_id)) || try(length(var.provisioner_identity_id), 0) == 0
+    error_message = "provisioner_identity_id must be a full resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>."
   }
 }
 

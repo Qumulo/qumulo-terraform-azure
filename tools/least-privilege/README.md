@@ -22,8 +22,8 @@ outputs feed the wrapper's inputs.
 | Custom role `Qumulo CNQ Subnet Join` | cluster virtual network | node identity |
 | Custom role `Qumulo CNQ Cluster Node` | deployment resource group | node identity |
 | Custom role `Qumulo CNQ Operator` (when there are operators) | deployment resource group | operators |
-| User-assigned identity `<rg>-node` + grants | resource group | cluster node VMs |
-| User-assigned identity `<rg>-provisioner` + grants | resource group | provisioner VM |
+| User-assigned identity `<rg>-node` (or [yours](#using-identities-you-already-have)) + grants | resource group | cluster node VMs |
+| User-assigned identity `<rg>-provisioner` (or yours) + grants | resource group | provisioner VM |
 | User-assigned identity `<rg>-deployer` (optional) | resource group | terraform runner VM |
 
 The node and provisioner identity outputs plug into the wrapper's
@@ -71,8 +71,8 @@ cluster_node_identity_id = "<output cluster_node_identity_id>"   # <rg>-node
 provisioner_identity_id  = "<output provisioner_identity_id>"    # <rg>-provisioner
 ```
 
-Set both, or neither. With only one set, the provider still manages roles for
-the other identity, which the narrow deployer cannot do.
+Set both. With only one set, the provider's roles for the other identity are
+missing, or need rights the narrow deployer does not have.
 
 ### What ends up attached to each VM
 
@@ -94,13 +94,103 @@ module) get read-only access at the deployment resource group: Reader, App
 Configuration Data Reader, Log Analytics Reader and the `Qumulo CNQ Operator`
 custom role (boot-diagnostics serial logs). They are not attached to any VM.
 
+## Using identities you already have
+
+Set `cluster_node_identity_id`, `provisioner_identity_id` or both in the
+wrapper's `terraform.tfvars` before you apply this module. It then gives those
+identities the roles above and creates none in their place. The output returns
+the IDs in use. With one of them set, it creates the other: copy that ID into
+the wrapper's file too.
+
+- One identity can serve as both.
+- The identity can be in another resource group or subscription. Whoever applies
+  this module then needs to read it and to assign roles on it, because the
+  deployer gets Managed Identity Operator there. The deployer needs that to
+  attach the identity to the VMs.
+- Pasting in the IDs this module created changes nothing. It recognizes them by
+  their name (`<rg>-node` or `<rg>-provisioner`) and resource group. If you made
+  an identity with that name there yourself, the apply stops with "already
+  exists"; import it the same way as a role below.
+- For a cluster converted from azure-terraform-cnq, also set
+  `create_resource_group = false`: its resource group exists. Never set that for
+  a group this module created, since the module would then delete it.
+
+### Roles the identity already holds
+
+Azure allows a role only once per principal and scope. If your identity already
+holds one that this module grants at the same scope, for example from the setup
+guide of the legacy azure-terraform-cnq module, the apply stops with
+`RoleAssignmentExists`. It removes nothing of yours, and you can import the role
+and apply again. Take the ID from the `az role assignment list` command below:
+the ID in the error message has no hyphens, so an import doesn't accept it. To
+avoid the stop, look before the first apply. Print the
+identity's principal ID, then its roles at each scope in the table:
+
+```
+az identity show --ids <identity ID> --query principalId -o tsv
+az role assignment list --scope <scope ID> \
+  --query "[?principalId=='<principal ID>'].[roleDefinitionName, id]" -o tsv
+```
+
+| Role | Scope | `to` |
+|---|---|---|
+| Key Vault Secrets User | `key_vault_id` if set, else the resource group | node: `azurerm_role_assignment.node_key_vault_secrets[0]`; a separate provisioner identity: `azurerm_role_assignment.provisioner_key_vault_secrets[0]` |
+| Storage Blob Data Reader (node) | `persistent_storage_resource_group` if set, else the resource group | `azurerm_role_assignment.node_blob_reader` |
+| App Configuration Data Owner (provisioner) | the resource group | `azurerm_role_assignment.provisioner_appconfig_data_owner` |
+| Reader (provisioner) | the resource group | `azurerm_role_assignment.provisioner_reader` |
+| Key Vault Administrator (`deployer_principal_id`) | `key_vault_id` | `azurerm_role_assignment.deployer_customer_key_vault[0]` |
+
+For each role it prints at that scope, add a block to a new file `imports.tf` in
+this directory. Leave out a role held only at another scope: importing that one
+would replace it. The upgrade script always sets `key_vault_id`, so there a Key
+Vault Secrets User on the resource group is left out. This is the full set for
+one identity in both roles, with neither `key_vault_id` nor
+`persistent_storage_resource_group` set:
+
+```hcl
+import {
+  to = azurerm_role_assignment.node_key_vault_secrets[0]
+  id = "<ID printed for Key Vault Secrets User>"
+}
+import {
+  to = azurerm_role_assignment.node_blob_reader
+  id = "<ID printed for Storage Blob Data Reader>"
+}
+import {
+  to = azurerm_role_assignment.provisioner_appconfig_data_owner
+  id = "<ID printed for App Configuration Data Owner>"
+}
+import {
+  to = azurerm_role_assignment.provisioner_reader
+  id = "<ID printed for Reader>"
+}
+```
+
+Then plan. It must import as many as you listed, and must not replace or destroy
+any of them. The cluster keeps these roles throughout. Delete `imports.tf` after the
+apply. From then on the roles belong to this module, so destroying it removes
+them.
+
+- **If you applied this module before with its own identities,** first run
+  `terraform state rm` on the same addresses. They still hold the grants of the
+  old identities, and Terraform doesn't import into an address in use.
+- **Key Vault Administrator** comes from the legacy `persistent-storage` root
+  (v1.2.9 and later), which grants it to whoever ran it. After the import, run
+  `terraform state rm azurerm_role_assignment.terraform_keyvault_admin` in that
+  root, so that only one state owns it.
+- The identity's other roles stay as they are. Those from the legacy guide (the
+  two custom roles, Key Vault Secrets Officer, App Configuration Reader and
+  Virtual Machine Contributor) aren't needed once this module's roles work. Wait
+  at least 30 minutes after the apply before you remove any.
+
 ## Usage
 
 The shared deployment values -- subscription, subnet, resource group, location,
 tags, `key_vault_id`, `admin_pwd_or_keyvault_secret_id`, `deletion_protection`,
 `persistent_storage_resource_group`, `ns_provision`,
 `ns_resource_group_name`, `custom_image_id`
-(which also supplies the provisioner's image), `ssh_public_key_id`, and the `*_private_dns_zone_id` and
+(which also supplies the provisioner's image), `ssh_public_key_id`,
+`cluster_node_identity_id`, `provisioner_identity_id`, and the `*_private_dns_zone_id` and
 `private_link_*_dns_zone_id` zones -- are
 inherited from the wrapper's
 top-level `terraform.tfvars`: this module declares the same variable names, so
@@ -277,8 +367,7 @@ here is configured for that subscription only).
   destroy.
 - Custom role names are tenant-unique; `name_suffix` (default: the resource
   group name) keeps parallel deployments from colliding.
-- **Node VMs must keep exactly one managed identity**, the node identity this
-  module creates. Qumulo Core asks Azure for tokens without naming an
+- **Node VMs must keep exactly one managed identity**, the node identity. Qumulo Core asks Azure for tokens without naming an
   identity, so if anything adds a second one (Azure Policy that installs
   monitoring agents often does), Core uses the wrong identity or none.
   Floating IPs stop attaching or moving. A node that reboots, upgrades or is

@@ -75,6 +75,44 @@ locals {
     var.grant_executor_operator_access ? [data.azurerm_client_config.current.object_id] : [],
     values(var.operator_principal_ids),
   ))
+
+  #The identities the cluster runs as: the ones the wrapper's terraform.tfvars names, else
+  #<resource_group_name>-node and -provisioner, created here. An ID that names one of those two is
+  #this module's own identity pasted back from its output: it stays managed here, since dropping it
+  #would delete an identity the cluster uses. Azure ignores the letter case of IDs, so they are
+  #compared in lower case.
+  identity_id_pattern = "(?i)^/subscriptions/(?P<subscription_id>[^/]+)/resourceGroups/(?P<resource_group>[^/]+)/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/(?P<name>[^/]+)$"
+  identity_id_prefix  = "/subscriptions/${var.azure_subscription_id}/resourceGroups/${var.resource_group_name}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/"
+  own_node_id         = "${local.identity_id_prefix}${var.resource_group_name}-node"
+  own_provisioner_id  = "${local.identity_id_prefix}${var.resource_group_name}-provisioner"
+
+  node_identity_id        = coalesce(var.cluster_node_identity_id, local.own_node_id)
+  provisioner_identity_id = coalesce(var.provisioner_identity_id, local.own_provisioner_id)
+  used_identity_ids       = [lower(local.node_identity_id), lower(local.provisioner_identity_id)]
+  one_identity            = local.used_identity_ids[0] == local.used_identity_ids[1]
+
+  create_node_identity        = contains(local.used_identity_ids, lower(local.own_node_id))
+  create_provisioner_identity = contains(local.used_identity_ids, lower(local.own_provisioner_id))
+
+  #Any other ID is looked up, in its own subscription (versions.tf). Each role refers only to its own
+  #resource: a node grant that also referred to the provisioner identity would be a dependency cycle
+  #when that identity is removed.
+  look_up_node_identity        = lower(local.node_identity_id) != lower(local.own_node_id)
+  look_up_provisioner_identity = lower(local.provisioner_identity_id) != lower(local.own_provisioner_id)
+  node_identity_parts          = regex(local.identity_id_pattern, local.node_identity_id)
+  provisioner_identity_parts   = regex(local.identity_id_pattern, local.provisioner_identity_id)
+
+  node_principal_id        = local.look_up_node_identity ? data.azurerm_user_assigned_identity.cluster_node[0].principal_id : azurerm_user_assigned_identity.cluster_node[0].principal_id
+  provisioner_principal_id = local.look_up_provisioner_identity ? data.azurerm_user_assigned_identity.provisioner[0].principal_id : azurerm_user_assigned_identity.provisioner[0].principal_id
+
+  #The Deployer role lets the deployer attach identities in the deployment resource group. One that
+  #lives elsewhere needs its own grant.
+  outside_identity_scopes = merge(
+    local.look_up_node_identity && !startswith(lower(local.node_identity_id), lower(local.identity_id_prefix)) ? { cluster_node = data.azurerm_user_assigned_identity.cluster_node[0].id } : {},
+    local.look_up_provisioner_identity && !local.one_identity && !startswith(lower(local.provisioner_identity_id), lower(local.identity_id_prefix)) ? { provisioner = data.azurerm_user_assigned_identity.provisioner[0].id } : {},
+  )
+
+  deployer_and_operator_ids = [for id in concat(compact([var.deployer_principal_id]), tolist(local.operator_ids)) : lower(id)]
 }
 
 data "azurerm_client_config" "current" {}
@@ -138,6 +176,8 @@ resource "azurerm_user_assigned_identity" "deployer" {
 }
 
 resource "azurerm_user_assigned_identity" "cluster_node" {
+  count = local.create_node_identity ? 1 : 0
+
   name                = "${var.resource_group_name}-node"
   location            = var.location
   resource_group_name = var.resource_group_name
@@ -147,12 +187,55 @@ resource "azurerm_user_assigned_identity" "cluster_node" {
 }
 
 resource "azurerm_user_assigned_identity" "provisioner" {
+  count = local.create_provisioner_identity ? 1 : 0
+
   name                = "${var.resource_group_name}-provisioner"
   location            = var.location
   resource_group_name = var.resource_group_name
   tags                = var.tags
 
   depends_on = [azurerm_resource_group.deployment]
+}
+
+#Existing users keep their identities: these addresses gained a count, nothing is replaced.
+moved {
+  from = azurerm_user_assigned_identity.cluster_node
+  to   = azurerm_user_assigned_identity.cluster_node[0]
+}
+
+moved {
+  from = azurerm_user_assigned_identity.provisioner
+  to   = azurerm_user_assigned_identity.provisioner[0]
+}
+
+data "azurerm_user_assigned_identity" "cluster_node" {
+  count    = local.look_up_node_identity ? 1 : 0
+  provider = azurerm.node_identity
+
+  name                = local.node_identity_parts.name
+  resource_group_name = local.node_identity_parts.resource_group
+
+  lifecycle {
+    postcondition {
+      condition     = !contains(local.deployer_and_operator_ids, lower(self.principal_id))
+      error_message = "cluster_node_identity_id names the principal that is also the deployer or an operator. Every node VM would hold those rights, and Azure refuses the same role twice. Use another principal for those (grant_executor_operator_access = false when this identity runs this module)."
+    }
+  }
+}
+
+data "azurerm_user_assigned_identity" "provisioner" {
+  count    = local.look_up_provisioner_identity ? 1 : 0
+  provider = azurerm.provisioner_identity
+
+  name                = local.provisioner_identity_parts.name
+  resource_group_name = local.provisioner_identity_parts.resource_group
+
+  lifecycle {
+    postcondition {
+      condition     = !contains(local.deployer_and_operator_ids, lower(self.principal_id))
+      error_message = "provisioner_identity_id names the principal that is also the deployer or an operator. The provisioner VM would hold those rights, and Azure refuses the same role twice. Use another principal for those (grant_executor_operator_access = false when this identity runs this module)."
+    }
+  }
 }
 
 #=======================================================================================
@@ -526,6 +609,11 @@ resource "azurerm_role_assignment" "deployer_customer_key_vault" {
   principal_id                     = local.deployer_principal_id
   principal_type                   = local.deployer_principal_type
   skip_service_principal_aad_check = local.create_deployer_identity
+
+  #For ignore_changes see node_key_vault_secrets.
+  lifecycle {
+    ignore_changes = [description, skip_service_principal_aad_check]
+  }
 }
 
 #Access-policy vault: the management-plane read the provider needs comes from Reader, the
@@ -693,6 +781,22 @@ resource "azurerm_role_assignment" "deployer_private_dns" {
   skip_service_principal_aad_check = local.create_deployer_identity
 }
 
+#Attach a cluster identity that lives outside the deployment resource group to the VMs, and read it.
+resource "azurerm_role_assignment" "deployer_cluster_identity" {
+  for_each = local.outside_identity_scopes
+
+  scope                            = each.value
+  role_definition_name             = "Managed Identity Operator"
+  principal_id                     = local.deployer_principal_id
+  principal_type                   = local.deployer_principal_type
+  skip_service_principal_aad_check = local.create_deployer_identity
+
+  #For ignore_changes see node_key_vault_secrets.
+  lifecycle {
+    ignore_changes = [description, skip_service_principal_aad_check]
+  }
+}
+
 resource "azurerm_role_assignment" "deployer_state_storage" {
   count = var.state_storage_account_id == null ? 0 : 1
 
@@ -752,26 +856,30 @@ resource "azurerm_role_assignment" "operator_boot_diagnostics" {
 resource "azurerm_role_assignment" "node_nics" {
   scope                            = local.resource_group_id
   role_definition_id               = local.role_definition_ids.cluster_node
-  principal_id                     = azurerm_user_assigned_identity.cluster_node.principal_id
+  principal_id                     = local.node_principal_id
   skip_service_principal_aad_check = true
 
   #Running clusters use this role (floating IPs). Moving to another role definition set replaces
   #the assignment; create the new one first so the node identity never goes without it.
+  #For ignore_changes see node_key_vault_secrets.
   lifecycle {
     create_before_destroy = true
+    ignore_changes        = [description, skip_service_principal_aad_check]
   }
 }
 
 resource "azurerm_role_assignment" "node_subnet_join" {
   scope                            = local.vnet_id
   role_definition_id               = local.role_definition_ids.subnet_join
-  principal_id                     = azurerm_user_assigned_identity.cluster_node.principal_id
+  principal_id                     = local.node_principal_id
   skip_service_principal_aad_check = true
 
   #Running clusters use this role (floating IPs). Moving to another role definition set replaces
   #the assignment; create the new one first so the node identity never goes without it.
+  #For ignore_changes see node_key_vault_secrets.
   lifecycle {
     create_before_destroy = true
+    ignore_changes        = [description, skip_service_principal_aad_check]
   }
 }
 
@@ -780,8 +888,17 @@ resource "azurerm_role_assignment" "node_key_vault_secrets" {
 
   scope                            = local.key_vault_scope
   role_definition_name             = "Key Vault Secrets User"
-  principal_id                     = azurerm_user_assigned_identity.cluster_node.principal_id
+  principal_id                     = local.node_principal_id
   skip_service_principal_aad_check = true
+
+  #An identity of your own may already hold a built-in role here, and is then imported (README.md).
+  #The two attributes exist only in that import or in this configuration; a difference must not plan
+  #a change, which azurerm refuses. A replacement creates first, so Azure refuses it as a duplicate
+  #before the running cluster loses the role.
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [description, skip_service_principal_aad_check]
+  }
 }
 
 moved {
@@ -799,7 +916,7 @@ resource "azurerm_key_vault_access_policy" "node_key_vault_secrets" {
 
   key_vault_id = var.key_vault_id
   tenant_id    = data.azurerm_client_config.current.tenant_id
-  object_id    = azurerm_user_assigned_identity.cluster_node.principal_id
+  object_id    = local.node_principal_id
 
   secret_permissions = ["Get", "List"]
 }
@@ -807,8 +924,14 @@ resource "azurerm_key_vault_access_policy" "node_key_vault_secrets" {
 resource "azurerm_role_assignment" "node_blob_reader" {
   scope                            = coalesce(local.persistent_storage_scope, local.resource_group_id)
   role_definition_name             = "Storage Blob Data Reader"
-  principal_id                     = azurerm_user_assigned_identity.cluster_node.principal_id
+  principal_id                     = local.node_principal_id
   skip_service_principal_aad_check = true
+
+  #See node_key_vault_secrets.
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [description, skip_service_principal_aad_check]
+  }
 }
 
 #=======================================================================================
@@ -818,32 +941,49 @@ resource "azurerm_role_assignment" "node_blob_reader" {
 resource "azurerm_role_assignment" "provisioner_appconfig_data_owner" {
   scope                            = local.resource_group_id
   role_definition_name             = "App Configuration Data Owner"
-  principal_id                     = azurerm_user_assigned_identity.provisioner.principal_id
+  principal_id                     = local.provisioner_principal_id
   skip_service_principal_aad_check = true
+
+  #See node_key_vault_secrets. No create_before_destroy: with it, moving from <rg>-provisioner to
+  #another identity is a dependency cycle for states written before the identities had a count.
+  lifecycle {
+    ignore_changes = [description, skip_service_principal_aad_check]
+  }
 }
 
 resource "azurerm_role_assignment" "provisioner_reader" {
   scope                            = local.resource_group_id
   role_definition_name             = "Reader"
-  principal_id                     = azurerm_user_assigned_identity.provisioner.principal_id
+  principal_id                     = local.provisioner_principal_id
   skip_service_principal_aad_check = true
+
+  #See node_key_vault_secrets.
+  lifecycle {
+    ignore_changes = [description, skip_service_principal_aad_check]
+  }
 }
 
+#One identity in both roles already has this grant as the node identity.
 resource "azurerm_role_assignment" "provisioner_key_vault_secrets" {
-  count = local.customer_key_vault_rbac ? 1 : 0
+  count = local.customer_key_vault_rbac && !local.one_identity ? 1 : 0
 
   scope                            = local.key_vault_scope
   role_definition_name             = "Key Vault Secrets User"
-  principal_id                     = azurerm_user_assigned_identity.provisioner.principal_id
+  principal_id                     = local.provisioner_principal_id
   skip_service_principal_aad_check = true
+
+  #See node_key_vault_secrets.
+  lifecycle {
+    ignore_changes = [description, skip_service_principal_aad_check]
+  }
 }
 
 resource "azurerm_key_vault_access_policy" "provisioner_key_vault_secrets" {
-  count = local.customer_key_vault_rbac ? 0 : 1
+  count = local.customer_key_vault_rbac || local.one_identity ? 0 : 1
 
   key_vault_id = var.key_vault_id
   tenant_id    = data.azurerm_client_config.current.tenant_id
-  object_id    = azurerm_user_assigned_identity.provisioner.principal_id
+  object_id    = local.provisioner_principal_id
 
   secret_permissions = ["Get", "List"]
 }

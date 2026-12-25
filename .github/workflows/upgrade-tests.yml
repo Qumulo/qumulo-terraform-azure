@@ -1,0 +1,41 @@
+# Tests of tools/upgrade: upgrade.sh on Linux and upgrade.ps1 under Windows PowerShell 5.1.
+# No secrets and no Azure access. The legacy conversion tests need the source of
+# azure-terraform-cnq, which this workflow cannot read, so they are skipped here; run
+# tools/upgrade/tests/run-all.sh with LEGREPO set to a clone of it.
+name: upgrade-tests
+on:
+  pull_request:
+    paths:
+      - tools/upgrade/**
+      - .github/workflows/upgrade-tests.yml
+permissions: {}
+jobs:
+  upgrade:
+    name: upgrade / ${{ matrix.impl }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, impl: sh }
+          - { os: windows-2025, impl: ps1 }
+    concurrency:
+      group: upgrade-tests-${{ matrix.impl }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the tests read the release tags and origin/main
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.12.0 # the wrapper's minimum minor version
+          terraform_wrapper: false # the wrapper script changes terraform's output and exit codes
+      - name: Run the suites
+        shell: bash
+        env:
+          IMPL: ${{ matrix.impl }}
+        run: tools/upgrade/tests/run-all.sh
