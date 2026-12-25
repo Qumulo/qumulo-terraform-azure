@@ -129,7 +129,7 @@ In CI, also set `TF_LOG_PROVIDER=INFO` on the runner for the provider's own prog
 
 Every node VM has a `qumulo` login, and the provider installs the SSH public key you supply on it. The key is installed only on nodes the provider creates, so set it before the first apply, or before a node replacement, for the key to land on those nodes.
 
-Supply the public key as an Azure SSH key resource (`Microsoft.Compute/sshPublicKeys`), the public key Azure stores for you, through `ssh_public_key_id`. This is the counterpart of `ec2_key_pair` in the AWS wrapper: the cloud holds the public key, and the private key stays wherever you keep it. Azure never stores the private key. The older `ssh_public_key_path`, a public key file on the host running Terraform, remains for configurations that already use it. One of the two is required: a plan with neither is refused, so no node is ever built without a key.
+Supply the public key as an Azure SSH key resource (`Microsoft.Compute/sshPublicKeys`), the public key Azure stores for you, through `ssh_public_key_id`. This is the counterpart of `ec2_key_pair` in the AWS wrapper: the cloud holds the public key, and the private key stays wherever you keep it. Azure never stores the private key. The older `ssh_public_key_path`, a public key file on the host running Terraform, remains for configurations that already use it. If your team keeps the public key in Azure Key Vault, use `ssh_public_key_keyvault_secret_id` instead. Exactly one of the three is required: a plan with none is refused, so no node is ever built without a key.
 
 ### Using an Azure SSH key
 
@@ -153,19 +153,35 @@ ssh_public_key_id = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsof
 
 `az sshkey show --name <name> --resource-group <rg> --query id -o tsv` prints the ID. The key must be in `azure_subscription_id`, and the identity running Terraform needs `Microsoft.Compute/sshPublicKeys/read` on it: the Reader role carries it, and `tools/least-privilege` grants the deployer Reader on the key when you pass it the same `ssh_public_key_id`. Terraform reads the key during `plan`, so a missing grant fails the plan before anything is created, with Azure's `AuthorizationFailed` naming the action and the key. If your team keeps private keys in Azure Key Vault, store it there as a secret with `az keyvault secret set --file`; that is also the form Azure Bastion reads for Key Vault logins. Log in with `ssh -i <private key> qumulo@<node-ip>`.
 
+### Using a public key kept in Key Vault
+
+`ssh_public_key_keyvault_secret_id` names a Key Vault secret that holds the public key, by its resource ID or its URI:
+
+```hcl
+ssh_public_key_keyvault_secret_id = "https://<vault>.vault.azure.net/secrets/<name>"
+```
+
+To store a public key as a secret:
+
+```sh
+az keyvault secret set --vault-name <vault> --name <name> --file ~/.ssh/id_rsa.pub
+```
+
+The secret must hold one RSA or Ed25519 public key in OpenSSH format, the text of a `.pub` file. A secret that holds anything else, such as the private key, is refused at plan. Terraform reads the secret's current version during `plan`, and ignores a version in the URI. The vault must be in `azure_subscription_id`, and the identity running Terraform needs Reader on it and read access to the secret. `tools/least-privilege` grants both when you pass it the same `ssh_public_key_keyvault_secret_id`.
+
 ### Changing or rotating the key
 
 The key is written into each node VM's OS profile only when the VM is created. These changes all reach the plan as an in-place update to `qumulo_filesystem_azure`, never a replacement:
 - pointing `ssh_public_key_id` at a different key
-- replacing the public key stored in the same SSH key resource (Terraform re-reads it at every plan)
-- switching between `ssh_public_key_id` and `ssh_public_key_path`
+- replacing the public key stored in the same SSH key resource or Key Vault secret (Terraform re-reads it at every plan)
+- switching between `ssh_public_key_id`, `ssh_public_key_keyvault_secret_id`, and `ssh_public_key_path`
 
 The nodes that already exist keep the old key. Only nodes built afterwards get the new one: scale-out, in-service node replacement, and each provisioner run.
 
 To rotate the key on running nodes, update the configuration and push the new key to each node:
 
 1. Point `ssh_public_key_id` at the new key, or update the public key in the existing SSH key resource, and run `terraform apply`. The apply changes no VMs, but from then on every node built by scale-out or replacement gets the new key.
-   If you deploy with `tools/least-privilege`, first re-apply it with `ssh_public_key_id` set to the new key. The deployer can read only the key the module last granted, so without this the wrapper plan fails. Updating the public key inside the same SSH key resource needs no re-apply.
+   If you deploy with `tools/least-privilege`, first re-apply it with `ssh_public_key_id` set to the new key. The deployer can read only the key the module last granted, so without this the wrapper plan fails. Updating the public key inside the same SSH key resource needs no re-apply. With `ssh_public_key_keyvault_secret_id`, the same steps apply to the secret; read it with `az keyvault secret show --vault-name <vault> --name <name> --query value -o tsv` in place of the `az sshkey show` in step 2.
 2. Push the new public key to each existing node. Either option works:
    - **Azure CLI.** This uses the VMAccess extension and needs no SSH session:
      ```sh
@@ -401,7 +417,7 @@ Password login is disabled. There are two ways in.
     --command-id RunShellScript --scripts "systemctl status neuralsearch"
   ```
 
-- **SSH.** Set `ssh_public_key_path` and connect as `qsadmin` from inside the VNet. Without `ssh_public_key_path` there is no SSH access.
+- **SSH.** Connect as `qsadmin` from inside the VNet, with the same key as the cluster nodes.
 
 ### First-boot setup
 
@@ -411,7 +427,7 @@ Password login is disabled. There are two ways in.
 
 ### Limitations
 
-`qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_resource_group_name` or `ssh_public_key_path` replaces the appliance. Changing `ns_vm_type` resizes it in place with qumulo provider 1.4.32 or later (search is down for about 5 to 10 minutes) and replaces it with earlier versions.
+`qumulo_neuralsearch_azure` does not support `terraform import`. Changing `ns_resource_group_name` or the SSH public key replaces the appliance. Any difference in the text counts, even the comment or a line break at the end. If you change where the key comes from, check that the plan does not replace `qumulo_neuralsearch_azure`. Changing `ns_vm_type` resizes it in place with qumulo provider 1.4.32 or later (search is down for about 5 to 10 minutes) and replaces it with earlier versions.
 
 ## Terraform Documentation
 
@@ -493,8 +509,9 @@ Password login is disabled. There are two ways in.
 | <a name="input_provisioning_timeout_minutes"></a> [provisioning\_timeout\_minutes](#input\_provisioning\_timeout\_minutes) | OPTIONAL, DEPRECATED: ignored by provider 1.4.15 and later, which bound create, scale, and replacement only by the operation timeouts (provider\_timeout\_minutes and the per-operation provider\_\*\_timeout\_minutes overrides) plus cluster\_stall\_window for cluster-side stalls. Still passed through for configuration compatibility; setting it on 1.4.15+ produces a deprecation warning at every plan, so leave it null. Remove it from configurations and size provider\_timeout\_minutes for the platform's worst case instead. | `number` | `null` | no |
 | <a name="input_resource_group_name"></a> [resource\_group\_name](#input\_resource\_group\_name) | Name of this deployment's Azure resource group, used exactly as given. The provider creates the group if absent; alternatively, pre-create it -- along with resources for the deployment such as the Key Vault (see `key_vault_id`) -- when RBAC grants or policy exemptions must exist before the first apply. Do not share the group with any other VMs. **On Qumulo Core versions below 7.10.1 this is a hard requirement**: the floating-IP reconciler on those versions strips secondary IPs from every NIC in the group it does not recognize (a plan-time warning reports this whenever the version to be installed -- explicit `cluster_version` or auto-selected latest -- is below 7.10.1). Versions 7.10.1 and later touch only addresses the cluster owns. | `string` | n/a | yes |
 | <a name="input_soft_capacity_limit_tb"></a> [soft\_capacity\_limit\_tb](#input\_soft\_capacity\_limit\_tb) | OPTIONAL: Soft capacity limit in TB (50 to 10000). Default is 500TB. Can be increased to add storage, but cannot be decreased. It's like a quota, unused capacity is not billed. | `number` | `500` | no |
-| <a name="input_ssh_public_key_id"></a> [ssh\_public\_key\_id](#input\_ssh\_public\_key\_id) | REQUIRED unless the legacy `ssh_public_key_path` is set: Resource ID of the Azure SSH key (`Microsoft.Compute/sshPublicKeys`) whose public key is installed on the cluster nodes, e.g. `/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>`. This is the preferred way to supply the key. Create one with `az sshkey create`, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in `azure_subscription_id`. Exactly one of this and `ssh_public_key_path` must be set. See [SSH access to cluster nodes](#ssh-access-to-cluster-nodes). | `string` | `null` | no |
-| <a name="input_ssh_public_key_path"></a> [ssh\_public\_key\_path](#input\_ssh\_public\_key\_path) | LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. `"~/.ssh/id_rsa.pub"`, kept for configurations written before `ssh_public_key_id` existed. Prefer `ssh_public_key_id`; exactly one of the two must be set. The file's contents are read on the host running Terraform and passed to the provider; `~` is expanded to the home directory. Do not set this to the key content itself. | `string` | `null` | no |
+| <a name="input_ssh_public_key_id"></a> [ssh\_public\_key\_id](#input\_ssh\_public\_key\_id) | REQUIRED unless `ssh_public_key_keyvault_secret_id` or the legacy `ssh_public_key_path` is set: Resource ID of the Azure SSH key (`Microsoft.Compute/sshPublicKeys`) whose public key is installed on the cluster nodes, e.g. `/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>`. This is the preferred way to supply the key. Create one with `az sshkey create`, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in `azure_subscription_id`. Exactly one of the three must be set. See [SSH access to cluster nodes](#ssh-access-to-cluster-nodes). | `string` | `null` | no |
+| <a name="input_ssh_public_key_keyvault_secret_id"></a> [ssh\_public\_key\_keyvault\_secret\_id](#input\_ssh\_public\_key\_keyvault\_secret\_id) | OPTIONAL: Azure Key Vault secret holding the SSH public key installed on the cluster nodes, for teams that keep it in Key Vault instead of an Azure SSH key resource (`ssh_public_key_id`). Provide the secret's resource ID (`<key_vault_resource_id>/secrets/<secret_name>`) or its URI (`https://<vault>.vault.azure.net/secrets/<secret_name>`). A version at the end of the URI is accepted but ignored: Terraform always reads the current version. The secret must hold one RSA or Ed25519 public key in OpenSSH format; a private key is refused. Exactly one of this, `ssh_public_key_id`, and `ssh_public_key_path` must be set. See [Using a public key kept in Key Vault](#using-a-public-key-kept-in-key-vault). | `string` | `null` | no |
+| <a name="input_ssh_public_key_path"></a> [ssh\_public\_key\_path](#input\_ssh\_public\_key\_path) | LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. `"~/.ssh/id_rsa.pub"`, kept for configurations written before `ssh_public_key_id` existed. Prefer `ssh_public_key_id` or `ssh_public_key_keyvault_secret_id`; exactly one of the three must be set. The file's contents are read on the host running Terraform and passed to the provider; `~` is expanded to the home directory. Do not set this to the key content itself. | `string` | `null` | no |
 | <a name="input_storage_class"></a> [storage\_class](#input\_storage\_class) | OPTIONAL: Storage backing the cluster's persistent data. HOT supports STANDARD and INTELLIGENT\_TIERING. Defaults to the provider's built-in default for the chosen cluster\_product\_type. | `string` | `null` | no |
 | <a name="input_storage_replication_type"></a> [storage\_replication\_type](#input\_storage\_replication\_type) | OPTIONAL: Azure storage replication type (immutable after creation). LRS or ZRS. | `string` | `null` | no |
 | <a name="input_subnet_id"></a> [subnet\_id](#input\_subnet\_id) | Full Azure resource ID of the subnet. The cluster's storage accounts are restricted to this subnet. The subnet must have the Microsoft.KeyVault and Microsoft.Storage service endpoints enabled. | `string` | n/a | yes |

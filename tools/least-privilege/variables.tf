@@ -173,6 +173,20 @@ variable "ssh_public_key_id" {
   }
 }
 
+variable "ssh_public_key_keyvault_secret_id" {
+  description = "OPTIONAL: Resource ID or URI of the Key Vault secret the wrapper's ssh_public_key_keyvault_secret_id names. The deployer gets read access to that secret, so the wrapper's plan can read the public key."
+  type        = string
+  default     = null
+  validation {
+    condition = (
+      var.ssh_public_key_keyvault_secret_id == null ||
+      can(regex("^/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/secrets/[^/]+$", var.ssh_public_key_keyvault_secret_id)) ||
+      can(regex("^https://[a-zA-Z0-9-]+\\.vault\\.(azure\\.net|usgovcloudapi\\.net)/secrets/[a-zA-Z0-9-]+(/[a-zA-Z0-9]+)?/?$", var.ssh_public_key_keyvault_secret_id))
+    )
+    error_message = "ssh_public_key_keyvault_secret_id must be a Key Vault secret: its resource ID (<key_vault_resource_id>/secrets/<secret_name>) or its URI (https://<vault>.vault.azure.net/secrets/<secret_name>)."
+  }
+}
+
 variable "custom_image_id" {
   description = "OPTIONAL: Custom VM image resource ID for cluster nodes (the wrapper's custom_image_id, which also supplies the provisioner's image -- there is no separate provisioner_custom_image_id). The deployer is granted Reader on the image (for a Compute Gallery image, on the whole gallery) so VMs can be created from it and from later images in the same gallery."
   type        = string

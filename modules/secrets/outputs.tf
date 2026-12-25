@@ -31,3 +31,8 @@ output "resolved_token" {
   sensitive   = true
   description = "The resolved Nexus API token, pulled either from the plaintext variable, the Azure Key Vault secret reference, or null if nexus_api_token_or_keyvault_secret_id was not set (the provider then needs QUMULO_NEXUS_API_TOKEN)."
 }
+
+output "resolved_ssh_public_key" {
+  value       = local.final_ssh_public_key
+  description = "The SSH public key read from Azure Key Vault, or null if ssh_public_key_keyvault_secret_id was not set."
+}

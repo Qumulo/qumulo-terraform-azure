@@ -533,9 +533,9 @@ upgrade_root() {
     keep_changed_defaults "$set" "$mapped" "$comments" "$ndir/variables.tf" "$odir" "$@"
 
     if grep -q -F 'variable "ssh_public_key_id"' "$ndir/variables.tf" \
-       && [ "$(jq -r --arg envonly "$env_only" '($envonly | split(" ")) as $eo | has("ssh_public_key_path") or has("ssh_public_key_id") or ($eo | index("ssh_public_key_path")) or ($eo | index("ssh_public_key_id")) | if . then true else false end' "$mapped")" = false ] \
+       && [ "$(jq -r --arg envonly "$env_only" '($envonly | split(" ")) as $eo | . as $m | any("ssh_public_key_path", "ssh_public_key_id", "ssh_public_key_keyvault_secret_id"; . as $k | ($m | has($k)) or ($eo | index($k) != null)) | if . then true else false end' "$mapped")" = false ] \
        && [ "$rules" = root ]; then
-      warn "$label: neither ssh_public_key_path nor ssh_public_key_id is set; the new release needs exactly one."
+      warn "$label: no SSH public key is set; the new release needs exactly one of ssh_public_key_id, ssh_public_key_keyvault_secret_id, or ssh_public_key_path."
     fi
 
     # The new release's own checks on the values, run where Terraform will run: a path that leaves the
@@ -1331,8 +1331,8 @@ inplace_root() {
       keep_changed_defaults "$set" "$mapped" "$comments" "$dir/variables.tf" "$dir" "$@"
     fi
     if grep -q -F 'variable "ssh_public_key_id"' "$dir/variables.tf" && [ "$rules" = root ] \
-       && [ "$(jq -r --arg envonly "$env_only" '($envonly | split(" ")) as $eo | has("ssh_public_key_path") or has("ssh_public_key_id") or ($eo | index("ssh_public_key_path")) or ($eo | index("ssh_public_key_id")) | if . then true else false end' "$mapped")" = false ]; then
-      warn "$label: neither ssh_public_key_path nor ssh_public_key_id is set; the release needs exactly one."
+       && [ "$(jq -r --arg envonly "$env_only" '($envonly | split(" ")) as $eo | . as $m | any("ssh_public_key_path", "ssh_public_key_id", "ssh_public_key_keyvault_secret_id"; . as $k | ($m | has($k)) or ($eo | index($k) != null)) | if . then true else false end' "$mapped")" = false ]; then
+      warn "$label: no SSH public key is set; the release needs exactly one of ssh_public_key_id, ssh_public_key_keyvault_secret_id, or ssh_public_key_path."
     fi
     probed=$(mktemp "$tmp/probed.XXXXXX")
     cp "$mapped" "$mapped.json"

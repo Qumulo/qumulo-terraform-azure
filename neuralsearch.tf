@@ -23,7 +23,7 @@
 #Optional Qumulo NeuralSearch appliance. It is a single VM placed in the cluster's VNet and
 #subnet. It lives in its own resource group, <cluster_rg>-search by default, and serves a web UI on
 #TCP 443 at its private IP. The VM needs outbound HTTPS at first boot. SSH (user qsadmin)
-#is available only when ssh_public_key_path is set.
+#uses the same public key as the cluster nodes.
 #
 #With ns_resource_group_name null, the provider uses <cluster_rg>-search. The variable refuses
 #the cluster resource group, which the floating-IP reconciler check in main.tf requires to stay

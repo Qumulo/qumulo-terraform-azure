@@ -711,7 +711,7 @@ variable "soft_capacity_limit_tb" {
 }
 
 variable "ssh_public_key_id" {
-  description = "REQUIRED unless the legacy ssh_public_key_path is set: Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) whose public key is installed on the cluster nodes, e.g. \"/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>\". This is the preferred way to supply the key. Create one with az sshkey create, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in azure_subscription_id. Exactly one of this and ssh_public_key_path must be set."
+  description = "REQUIRED unless ssh_public_key_keyvault_secret_id or the legacy ssh_public_key_path is set: Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) whose public key is installed on the cluster nodes, e.g. \"/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/sshPublicKeys/<name>\". This is the preferred way to supply the key. Create one with az sshkey create, generating a new key pair or uploading an existing public key; the private key stays with you. Must be in azure_subscription_id. Exactly one of the three must be set."
   type        = string
   default     = null
   nullable    = true
@@ -724,13 +724,28 @@ variable "ssh_public_key_id" {
     error_message = "ssh_public_key_id must be in azure_subscription_id; the azurerm provider reads it from that subscription."
   }
   validation {
-    condition     = (var.ssh_public_key_id != null) != (var.ssh_public_key_path != null)
-    error_message = "Set exactly one of ssh_public_key_id or ssh_public_key_path: the cluster nodes need an SSH public key."
+    condition     = length([for v in [var.ssh_public_key_id, var.ssh_public_key_keyvault_secret_id, var.ssh_public_key_path] : v if v != null]) == 1
+    error_message = "Set exactly one of ssh_public_key_id, ssh_public_key_keyvault_secret_id, or ssh_public_key_path: the cluster nodes need an SSH public key."
+  }
+}
+
+variable "ssh_public_key_keyvault_secret_id" {
+  description = "OPTIONAL: Azure Key Vault secret holding the SSH public key installed on the cluster nodes, for teams that keep it in Key Vault instead of an Azure SSH key resource (ssh_public_key_id). Provide the secret's resource ID (<key_vault_resource_id>/secrets/<secret_name>) or its URI (https://<vault>.vault.azure.net/secrets/<secret_name>). A version at the end of the URI is accepted but ignored: Terraform always reads the current version. The secret must hold one RSA or Ed25519 public key in OpenSSH format; a private key is refused. Exactly one of this, ssh_public_key_id, and ssh_public_key_path must be set."
+  type        = string
+  default     = null
+  nullable    = true
+  validation {
+    condition = (
+      var.ssh_public_key_keyvault_secret_id == null ||
+      can(regex("^/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/secrets/[^/]+$", var.ssh_public_key_keyvault_secret_id)) ||
+      can(regex("^https://[a-zA-Z0-9-]+\\.vault\\.(azure\\.net|usgovcloudapi\\.net)/secrets/[a-zA-Z0-9-]+(/[a-zA-Z0-9]+)?/?$", var.ssh_public_key_keyvault_secret_id))
+    )
+    error_message = "ssh_public_key_keyvault_secret_id must be a Key Vault secret: its resource ID (<key_vault_resource_id>/secrets/<secret_name>) or its URI (https://<vault>.vault.azure.net/secrets/<secret_name>)."
   }
 }
 
 variable "ssh_public_key_path" {
-  description = "LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. \"~/.ssh/id_rsa.pub\", kept for configurations written before ssh_public_key_id existed. Prefer ssh_public_key_id; exactly one of the two must be set. The file's contents are read on the host running Terraform and passed to the provider; \"~\" is expanded to the home directory. Do not set this to the key content itself."
+  description = "LEGACY: Path to a local SSH public key file for SSH access to cluster nodes, e.g. \"~/.ssh/id_rsa.pub\", kept for configurations written before ssh_public_key_id existed. Prefer ssh_public_key_id or ssh_public_key_keyvault_secret_id; exactly one of the three must be set. The file's contents are read on the host running Terraform and passed to the provider; \"~\" is expanded to the home directory. Do not set this to the key content itself."
   type        = string
   default     = null
   nullable    = true

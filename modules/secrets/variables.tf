@@ -33,3 +33,10 @@ variable "nexus_api_token_or_keyvault_secret_id" {
   default     = null
   nullable    = true
 }
+
+variable "ssh_public_key_keyvault_secret_id" {
+  description = "OPTIONAL: Resource ID or URI of the Azure Key Vault secret that holds the SSH public key for the cluster nodes. Null when the key comes from somewhere else."
+  type        = string
+  default     = null
+  nullable    = true
+}

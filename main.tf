@@ -49,6 +49,7 @@ locals {
   allow_cidrs = var.allow_cidrs == null ? data.azurerm_subnet.selected.address_prefixes : var.allow_cidrs
   ssh_public_key = (
     var.ssh_public_key_id != null ? data.azurerm_ssh_public_key.selected[0].public_key :
+    var.ssh_public_key_keyvault_secret_id != null ? module.secrets.resolved_ssh_public_key :
     var.ssh_public_key_path != null ? file(pathexpand(var.ssh_public_key_path)) :
     null
   )
@@ -115,12 +116,14 @@ check "floating_ip_reconciler_scope" {
 
 #This resource reads an Azure Key Vault secret if a secret resource ID is provided, or accepts a text based admin password.  One or the other must be provided.
 #A best practice is to put your password in Azure Key Vault. Note, you will need to update it in Key Vault if you change the Admin Password via the Qumulo Core UI/CLI/API.
+#It also reads the SSH public key when that is kept in Key Vault.
 #Text based password input is treated as sensitive and is provided for environments where another vault solution is being used outside of Azure or for simple test environments.
 module "secrets" {
   source = "./modules/secrets"
 
   admin_pwd_or_keyvault_secret_id       = var.admin_pwd_or_keyvault_secret_id
   nexus_api_token_or_keyvault_secret_id = var.nexus_api_token_or_keyvault_secret_id
+  ssh_public_key_keyvault_secret_id     = var.ssh_public_key_keyvault_secret_id
 }
 
 # The public key of an Azure SSH key resource. Only the public key is read; the

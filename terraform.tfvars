@@ -20,12 +20,14 @@
 # key_vault_id                  - (OPTIONAL) Full Azure resource ID of a customer-managed Key Vault. If omitted, the provider creates one.
 # provisioner_identity_id       - (OPTIONAL) Resource ID of a user-assigned managed identity for the provisioner VM. If omitted, the provider creates one.
 # provisioner_vm_type           - (OPTIONAL) Azure VM size for the provisioner instance (used during deploy operations). Defaults to the provider's built-in default.
-# ssh_public_key_id             - (REQUIRED unless ssh_public_key_path) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
+# ssh_public_key_id             - (REQUIRED unless one of the next two is set) Resource ID of the Azure SSH key (Microsoft.Compute/sshPublicKeys) installed on the cluster nodes.
+# ssh_public_key_keyvault_secret_id - (OPTIONAL) Key Vault secret holding the SSH public key, instead of ssh_public_key_id. Its resource ID or URI.
 # ssh_public_key_path           - (LEGACY) Path to a local SSH public key file; prefer ssh_public_key_id. ie: "~/.ssh/id_rsa.pub"
 # tags                          - (OPTIONAL) Tags to apply to all Azure resources created for this cluster.
 # node_tags                     - (OPTIONAL) Tag values that differ per node, to stagger patch windows. Each list needs at least node_count values, and the key should be in tags too. See "Staggering node maintenance windows" in the README. Example: { maintenanceWindow = ["sun-0200", "sun-0300", "sun-0400"] }
 #subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-network-rg/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet"
 #ssh_public_key_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/my-keys-rg/providers/Microsoft.Compute/sshPublicKeys/my-ssh-key"
+# ssh_public_key_keyvault_secret_id = "https://my-keyvault.vault.azure.net/secrets/my-ssh-public-key"   # alternative to ssh_public_key_id
 # ssh_public_key_path = "~/.ssh/id_rsa.pub"   # legacy alternative to ssh_public_key_id
 
 #-----------REQUIRED-------------------

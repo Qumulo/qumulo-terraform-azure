@@ -56,6 +56,13 @@ fresh_new b10; U b10 --from a10 >r10 2>&1; rc=$?; [ $rc = 2 ] && ! grep -q 'SHOR
 mkdir -p keys-outside; echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGout x' > keys-outside/id.pub
 mkold a12; sed -i 's#ssh_public_key_path *= .*#ssh_public_key_path = "../keys-outside/id.pub"#' a12/terraform.tfvars
 fresh_new b12; U b12 --from a12 >r12 2>&1; rc=$?; [ $rc = 0 ] && grep -q 'ssh_public_key_path *= "../keys-outside/id.pub"' b12/terraform.tfvars && ok "../ path checked from the new checkout" || bad "../ path rc=$rc"
+# SSH key: a warning when none is set, and none when it comes from Key Vault
+mkold a14; sed -i '/^ssh_public_key_path/d' a14/terraform.tfvars
+fresh_new b14; U b14 --from a14 >r14 2>&1; grep -q 'no SSH public key is set' r14 && ok "missing SSH key warned" || bad "missing SSH key"
+kv=ssh_public_key_keyvault_secret_id
+mkold a15; sed -i "s#^ssh_public_key_path .*#$kv = \"https://kv.vault.azure.net/secrets/key\"#" a15/terraform.tfvars
+fresh_new b15; for d in a15 b15; do grep -q "\"$kv\"" $d/variables.tf || printf 'variable "%s" {\n  type    = string\n  default = null\n}\n' $kv >> $d/variables.tf; done
+U b15 --from a15 >r15 2>&1; grep -q "^$kv *= \"https://kv.vault.azure.net/secrets/key\"" b15/terraform.tfvars && ! grep -q 'no SSH public key is set' r15 && ok "SSH key from Key Vault carried" || bad "SSH key from Key Vault"
 # long required variable name, supplied only by TF_VAR_ (wrapped "not set" message)
 mkold a13; printf 'variable "a_very_long_variable_name_for_wrapping_terraform_messages_xyz" {\n  type = string\n}\n' >> a13/variables.tf
 fresh_new b13; TF_VAR_a_very_long_variable_name_for_wrapping_terraform_messages_xyz=v U b13 --from a13 >r13 2>&1; grep -q 'keep  a_very_long_variable_name_for_wrapping_terraform_messages_xyz in your environment' r13 && ok "long TF_VAR-only name detected" || bad "long name"
