@@ -29,33 +29,49 @@ locals {
   customer_key_vault_parts = var.key_vault_id == null ? null : regex(local.key_vault_id_pattern, var.key_vault_id)
   customer_key_vault_rbac  = var.key_vault_id == null ? true : data.azurerm_key_vault.customer[0].rbac_authorization_enabled
 
+  #A secret URI names its vault but not the vault's resource group, so the vault is looked up by name.
+  secret_uri_pattern = "^https://(?P<vault>[^./]+)\\.vault\\.[^/]+/secrets/(?P<secret>[^/]+)(?:/[^/]*)?/?$"
+
   #The admin password reference is sensitive as a whole (it may be the password itself); only a
   #Key Vault secret resource ID is extracted from it, and that is not secret.
   admin_secret_id = nonsensitive(var.admin_pwd_or_keyvault_secret_id == null) ? null : nonsensitive(try(
     regex("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/secrets/[^/]+$", var.admin_pwd_or_keyvault_secret_id),
     null,
   ))
-  admin_password_vault_id    = var.admin_password_key_vault_id != null ? var.admin_password_key_vault_id : (local.admin_secret_id == null ? null : regex("^(.*)/secrets/[^/]+$", local.admin_secret_id)[0])
+  admin_secret_uri = nonsensitive(try(regex(local.secret_uri_pattern, var.admin_pwd_or_keyvault_secret_id), null))
+  #A vault found by name gives the secret's resource ID, so the grant covers only that secret.
+  admin_found_secret_id      = var.admin_password_key_vault_id != null || local.admin_secret_uri == null ? null : "${data.azurerm_resources.secret_vault[lower(local.admin_secret_uri.vault)].resources[0].id}/secrets/${local.admin_secret_uri.secret}"
+  admin_named_secret_id      = local.admin_secret_id != null ? local.admin_secret_id : local.admin_found_secret_id
+  admin_password_vault_id    = var.admin_password_key_vault_id != null ? var.admin_password_key_vault_id : (local.admin_named_secret_id == null ? null : regex("^(.*)/secrets/[^/]+$", local.admin_named_secret_id)[0])
   admin_password_vault_parts = local.admin_password_vault_id == null ? null : regex(local.key_vault_id_pattern, local.admin_password_vault_id)
   admin_password_vault_rbac  = local.admin_password_vault_id == null ? true : data.azurerm_key_vault.admin_password[0].rbac_authorization_enabled
   #The read grant lands on the secret itself when the reference names it, else on the vault.
-  admin_password_read_scope = local.admin_password_vault_id == null ? null : coalesce(local.admin_secret_id, local.admin_password_vault_id)
+  admin_password_read_scope = local.admin_password_vault_id == null ? null : coalesce(local.admin_named_secret_id, local.admin_password_vault_id)
 
   #The Nexus API token reference works the same way (the provider requires a token since 1.4.39).
   nexus_secret_id = nonsensitive(var.nexus_api_token_or_keyvault_secret_id == null) ? null : nonsensitive(try(
     regex("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+/secrets/[^/]+$", var.nexus_api_token_or_keyvault_secret_id),
     null,
   ))
-  nexus_vault_id    = var.nexus_key_vault_id != null ? var.nexus_key_vault_id : (local.nexus_secret_id == null ? null : regex("^(.*)/secrets/[^/]+$", local.nexus_secret_id)[0])
-  nexus_vault_parts = local.nexus_vault_id == null ? null : regex(local.key_vault_id_pattern, local.nexus_vault_id)
-  nexus_vault_rbac  = local.nexus_vault_id == null ? true : data.azurerm_key_vault.nexus[0].rbac_authorization_enabled
-  nexus_read_scope  = local.nexus_vault_id == null ? null : coalesce(local.nexus_secret_id, local.nexus_vault_id)
+  nexus_secret_uri      = nonsensitive(try(regex(local.secret_uri_pattern, var.nexus_api_token_or_keyvault_secret_id), null))
+  nexus_found_secret_id = var.nexus_key_vault_id != null || local.nexus_secret_uri == null ? null : "${data.azurerm_resources.secret_vault[lower(local.nexus_secret_uri.vault)].resources[0].id}/secrets/${local.nexus_secret_uri.secret}"
+  nexus_named_secret_id = local.nexus_secret_id != null ? local.nexus_secret_id : local.nexus_found_secret_id
+  nexus_vault_id        = var.nexus_key_vault_id != null ? var.nexus_key_vault_id : (local.nexus_named_secret_id == null ? null : regex("^(.*)/secrets/[^/]+$", local.nexus_named_secret_id)[0])
+  nexus_vault_parts     = local.nexus_vault_id == null ? null : regex(local.key_vault_id_pattern, local.nexus_vault_id)
+  nexus_vault_rbac      = local.nexus_vault_id == null ? true : data.azurerm_key_vault.nexus[0].rbac_authorization_enabled
+  nexus_read_scope      = local.nexus_vault_id == null ? null : coalesce(local.nexus_named_secret_id, local.nexus_vault_id)
+
+  #The vaults to look up: those of secret URIs without a vault resource ID beside them.
+  secret_vault_names = toset(compact([
+    var.admin_password_key_vault_id == null ? try(lower(local.admin_secret_uri.vault), null) : null,
+    var.nexus_key_vault_id == null ? try(lower(local.nexus_secret_uri.vault), null) : null,
+  ]))
 
   #The wrapper looks each referenced vault up (management plane) before reading the secret, so the
   #deployer needs Reader on the vault itself. The customer vault (key_vault_id) already has it.
   secret_vault_reader_scopes = toset([
-    for v in distinct(compact([local.admin_password_vault_id, local.nexus_vault_id])) : v
-    if var.key_vault_id == null || lower(v) != lower(coalesce(var.key_vault_id, "-"))
+    for ids in values({ for v in compact([local.admin_password_vault_id, local.nexus_vault_id]) : lower(v) => v... }) : ids[0]
+    if var.key_vault_id == null || lower(ids[0]) != lower(coalesce(var.key_vault_id, "-"))
   ])
 
   #A gallery image is granted at its gallery, so a new image definition or version needs no new grant.
@@ -689,6 +705,20 @@ resource "azurerm_role_assignment" "deployer_capacity_reservation" {
   }
 }
 
+data "azurerm_resources" "secret_vault" {
+  for_each = local.secret_vault_names
+
+  type = "Microsoft.KeyVault/vaults"
+  name = each.value
+
+  lifecycle {
+    postcondition {
+      condition     = length(self.resources) == 1
+      error_message = "Key Vault ${each.value}, named in a secret URI, was not found in azure_subscription_id, or you can't read it. Give the secret as a resource ID, or set admin_password_key_vault_id or nexus_key_vault_id to the vault's resource ID."
+    }
+  }
+}
+
 data "azurerm_key_vault" "admin_password" {
   count = local.admin_password_vault_id == null ? 0 : 1
 
@@ -724,7 +754,7 @@ data "azurerm_key_vault" "nexus" {
 }
 
 resource "azurerm_role_assignment" "deployer_nexus_secret" {
-  count = local.nexus_vault_id != null && local.nexus_vault_rbac && local.nexus_read_scope != local.admin_password_read_scope ? 1 : 0
+  count = local.nexus_vault_id != null && local.nexus_vault_rbac && lower(coalesce(local.nexus_read_scope, "-")) != lower(coalesce(local.admin_password_read_scope, "-")) ? 1 : 0
 
   scope                            = local.nexus_read_scope
   role_definition_name             = "Key Vault Secrets User"

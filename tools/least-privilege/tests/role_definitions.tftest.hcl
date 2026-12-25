@@ -17,6 +17,15 @@ mock_provider "azurerm" {
   mock_data "azurerm_resource_group" {
     defaults = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/cnq-storage-rg" }
   }
+  mock_data "azurerm_client_config" {
+    defaults = { tenant_id = "00000000-0000-0000-0000-000000000000" }
+  }
+  mock_data "azurerm_key_vault" {
+    defaults = { rbac_authorization_enabled = true }
+  }
+  mock_data "azurerm_resources" {
+    defaults = { resources = [{ id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv" }] }
+  }
 }
 
 mock_provider "azurerm" {
@@ -375,6 +384,151 @@ run "neuralsearch_existing_group_in_another_region_is_refused" {
   }
 
   expect_failures = [data.azurerm_resource_group.search]
+}
+
+run "secret_resource_ids_are_granted_to_the_deployer" {
+  command = plan
+
+  variables {
+    admin_pwd_or_keyvault_secret_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/admin"
+    nexus_api_token_or_keyvault_secret_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/nexus"
+    ssh_public_key_id                     = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.Compute/sshPublicKeys/cnq"
+  }
+
+  assert {
+    condition = (
+      azurerm_role_assignment.deployer_admin_password_secret[0].scope == var.admin_pwd_or_keyvault_secret_id &&
+      azurerm_role_assignment.deployer_nexus_secret[0].scope == var.nexus_api_token_or_keyvault_secret_id &&
+      azurerm_role_assignment.deployer_admin_password_secret[0].role_definition_name == "Key Vault Secrets User" &&
+      azurerm_role_assignment.deployer_nexus_secret[0].role_definition_name == "Key Vault Secrets User"
+    )
+    error_message = "The deployer must be able to read the password and the token, and no other secret."
+  }
+
+  assert {
+    condition = (
+      toset(keys(azurerm_role_assignment.deployer_secret_vault_reader)) == toset(["/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv"]) &&
+      azurerm_role_assignment.deployer_ssh_public_key[0].scope == var.ssh_public_key_id &&
+      azurerm_role_assignment.deployer_ssh_public_key[0].role_definition_name == "Reader"
+    )
+    error_message = "The deployer must get Reader once on the shared vault, and Reader on the SSH key."
+  }
+
+  assert {
+    condition     = length(data.azurerm_resources.secret_vault) == 0
+    error_message = "A resource ID needs no vault lookup."
+  }
+}
+
+run "secret_uris_find_their_vault" {
+  command = plan
+
+  variables {
+    admin_pwd_or_keyvault_secret_id       = "https://Secrets-kv.vault.azure.net/secrets/admin/0123456789abcdef0123456789abcdef/"
+    nexus_api_token_or_keyvault_secret_id = "https://secrets-kv.vault.azure.net/secrets/nexus"
+  }
+
+  assert {
+    condition     = keys(data.azurerm_resources.secret_vault) == ["secrets-kv"]
+    error_message = "Two secrets in one vault need one lookup."
+  }
+
+  assert {
+    condition = (
+      azurerm_role_assignment.deployer_admin_password_secret[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/admin" &&
+      azurerm_role_assignment.deployer_nexus_secret[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/secrets-kv/secrets/nexus" &&
+      length(azurerm_role_assignment.deployer_secret_vault_reader) == 1
+    )
+    error_message = "The grants must be on the two secrets in the vault that was found, without their version."
+  }
+}
+
+run "secret_uri_with_a_vault_id_needs_no_lookup" {
+  command = plan
+
+  variables {
+    nexus_api_token_or_keyvault_secret_id = "https://other-kv.vault.azure.net/secrets/nexus"
+    nexus_key_vault_id                    = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/secrets-rg/providers/Microsoft.KeyVault/vaults/other-kv"
+  }
+
+  assert {
+    condition     = length(data.azurerm_resources.secret_vault) == 0 && azurerm_role_assignment.deployer_nexus_secret[0].scope == var.nexus_key_vault_id
+    error_message = "With nexus_key_vault_id the grant must stay on that vault, as before."
+  }
+}
+
+run "secret_uri_of_an_unknown_vault_is_refused" {
+  command = plan
+
+  override_data {
+    target = data.azurerm_resources.secret_vault
+    values = { resources = [] }
+  }
+
+  variables {
+    nexus_api_token_or_keyvault_secret_id = "https://missing-kv.vault.azure.net/secrets/nexus"
+  }
+
+  expect_failures = [data.azurerm_resources.secret_vault]
+}
+
+run "vaults_with_access_policies_get_one_policy" {
+  command = plan
+
+  override_data {
+    target = data.azurerm_key_vault.admin_password
+    values = { rbac_authorization_enabled = false }
+  }
+  override_data {
+    target = data.azurerm_key_vault.nexus
+    values = { rbac_authorization_enabled = false }
+  }
+
+  variables {
+    admin_pwd_or_keyvault_secret_id       = "https://secrets-kv.vault.azure.net/secrets/admin"
+    nexus_api_token_or_keyvault_secret_id = "https://secrets-kv.vault.azure.net/secrets/nexus"
+  }
+
+  assert {
+    condition = (
+      length(azurerm_key_vault_access_policy.deployer_admin_password_secret) == 1 &&
+      length(azurerm_key_vault_access_policy.deployer_nexus_secret) == 0 &&
+      length(azurerm_role_assignment.deployer_admin_password_secret) + length(azurerm_role_assignment.deployer_nexus_secret) == 0
+    )
+    error_message = "Two secrets in one vault with access policies need one Get policy and no secret role."
+  }
+}
+
+run "plain_text_secrets_grant_nothing" {
+  command = plan
+
+  variables {
+    admin_pwd_or_keyvault_secret_id       = "not-a-real-password"
+    nexus_api_token_or_keyvault_secret_id = "not-a-real-token"
+  }
+
+  assert {
+    condition     = length(azurerm_role_assignment.deployer_admin_password_secret) + length(azurerm_role_assignment.deployer_nexus_secret) + length(azurerm_role_assignment.deployer_secret_vault_reader) == 0
+    error_message = "Plain text needs no grant."
+  }
+}
+
+run "letter_case_does_not_double_a_vault" {
+  command = plan
+
+  variables {
+    admin_pwd_or_keyvault_secret_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/Secrets-RG/providers/Microsoft.KeyVault/vaults/Secrets-KV/secrets/shared"
+    nexus_api_token_or_keyvault_secret_id = "https://secrets-kv.vault.azure.net/secrets/shared"
+  }
+
+  assert {
+    condition = (
+      length(azurerm_role_assignment.deployer_secret_vault_reader) == 1 &&
+      length(azurerm_role_assignment.deployer_admin_password_secret) == 1 &&
+      length(azurerm_role_assignment.deployer_nexus_secret) == 0
+    )
+    error_message = "Azure refuses a second identical role assignment, and it ignores letter case in the scope."
+  }
 }
 
 run "provider_registered_zones_are_granted" {

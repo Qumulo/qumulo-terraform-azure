@@ -1,12 +1,7 @@
 variable "admin_password_key_vault_id" {
-  description = "OPTIONAL: Resource ID of the Key Vault holding the cluster admin password, needed only when admin_pwd_or_keyvault_secret_id is a secret URI (https://<vault>.vault.azure.net/secrets/...), which does not name the vault's resource group. The resource-ID form of the secret needs no help."
+  description = "OPTIONAL: Resource ID of the Key Vault holding the cluster admin password. Needed only when admin_pwd_or_keyvault_secret_id is a secret URI and this module can't find its vault by name in azure_subscription_id. When set, the deployer is granted read access to all secrets in that vault if the password is given as a URI."
   type        = string
   default     = null
-
-  validation {
-    condition     = var.admin_password_key_vault_id != null || var.admin_pwd_or_keyvault_secret_id == null || !startswith(var.admin_pwd_or_keyvault_secret_id, "https://")
-    error_message = "admin_pwd_or_keyvault_secret_id is a Key Vault secret URI, which does not carry the vault's resource group. Set admin_password_key_vault_id to that vault's resource ID so the deployer can be granted read access to the secret."
-  }
 }
 
 variable "admin_pwd_or_keyvault_secret_id" {
@@ -24,14 +19,9 @@ variable "nexus_api_token_or_keyvault_secret_id" {
 }
 
 variable "nexus_key_vault_id" {
-  description = "OPTIONAL: Resource ID of the Key Vault holding the Nexus API token, needed only when nexus_api_token_or_keyvault_secret_id is a secret URI, which does not name the vault's resource group."
+  description = "OPTIONAL: Resource ID of the Key Vault holding the Nexus API token. Needed only when nexus_api_token_or_keyvault_secret_id is a secret URI and this module can't find its vault by name in azure_subscription_id. When set, the deployer is granted read access to all secrets in that vault if the token is given as a URI."
   type        = string
   default     = null
-
-  validation {
-    condition     = var.nexus_key_vault_id != null || var.nexus_api_token_or_keyvault_secret_id == null || !startswith(coalesce(var.nexus_api_token_or_keyvault_secret_id, "-"), "https://")
-    error_message = "nexus_api_token_or_keyvault_secret_id is a Key Vault secret URI, which does not carry the vault's resource group. Set nexus_key_vault_id to that vault's resource ID."
-  }
 }
 
 variable "azure_subscription_id" {
