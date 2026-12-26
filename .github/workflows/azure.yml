@@ -1,6 +1,7 @@
 # .github/workflows/azure.yml
 # Starts the Azure test in Qumulo/cnq-wrapper-ci and reports it as the check "azure / test".
-# azure-topology.yml calls this file for the presets topology and default, so all use the same code.
+# azure-topology.yml calls this file for the presets topology and default, and azure-legacy-test.yml for the preset
+# legacy, so all use the same code.
 # Never add pull_request_target, workflow_run, issue_comment or any trigger outside the lint's allow-list (the step "lint").
 name: azure
 # Blank, so GitHub's usual title, but for a hand start that names a provider version: azure-watch.sh reads the title.
@@ -17,9 +18,9 @@ on:
         required: false
         default: ""
         description: "X.Y.Z, or empty for the newest provider release"
-  workflow_call: # only from azure-topology.yml; the event stays the caller's
+  workflow_call: # only from azure-topology.yml and azure-legacy-test.yml; the event stays the caller's
     inputs:
-      preset: # basic, topology, or default
+      preset: # basic, topology, default, or legacy
         type: string
         required: true
       provider_version:
@@ -73,11 +74,12 @@ jobs:
           # START: every deadline of this job is measured from it.
           date -u +%s >"$dir/start"
 
-          # Only a call from azure-topology.yml names a preset; every other start is basic.
+          # Only a call from azure-topology.yml or azure-legacy-test.yml names a preset; every other start is basic.
           preset=${IN_PRESET:-basic}
           check='azure / test'
           case $preset in
             topology | default) check='azure / topology' ;;
+            legacy) check='azure / legacy' ;;
             *) ;;
           esac
 
@@ -128,10 +130,11 @@ jobs:
             || ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]{0,19}$ || ! "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]{0,2}$ ]]; then
             stop refused 'not tested: inputs refused'
           fi
-          # The two parts of azure-topology.yml always run with a named provider version, from a hand start.
+          # The two parts of azure-topology.yml always run with a named provider version, from a hand start; so does
+          # azure-legacy-test.yml.
           case $preset in
             basic) ;;
-            topology | default)
+            topology | default | legacy)
               [[ "$EVENT" == workflow_dispatch && -n "$provider_version" ]] || stop refused 'not tested: inputs refused'
               ;;
             *) stop refused 'not tested: inputs refused' ;;
@@ -146,8 +149,9 @@ jobs:
           printf '%s\n' "$commit" >"$dir/commit"
           printf '%s\n' "$preset" >"$dir/preset"
           cat >"$dir/lib.part" <<'AZURE_CI_LIB'
-          # The helper library of "azure / test" and "azure / topology". The steps "start" and
-          # "library" write it; the steps "lint", "docs", "wait" and "release" source it. Nothing here
+          # The helper library of "azure / test", "azure / topology" and "azure / legacy". The
+          # steps "start" and "library" write it; the steps "lint", "docs", "wait" and
+          # "release" source it. Nothing here
           # prints the body of an API answer, a token, or the key: the log holds only
           # the lines listed under "log" below and HTTP status codes.
           set +x
@@ -222,14 +226,15 @@ jobs:
           if [[ -z "${COMMIT-}" && -f "$AZ_DIR/commit" ]]; then COMMIT=$(<"$AZ_DIR/commit"); fi
 
           # The preset the step "start" accepted, and what goes with it: the name in
-          # the annotations, the private test job's timeout, and the number before the
-          # first dispatch. Topology and default are called from one public run and
-          # attempt, so their numbers must differ: the private run's name holds the
-          # number, and a second run of one name is cancelled. Any other word leaves
-          # PRESET empty, and the step "wait" refuses it.
+          # the annotations, the private workflow, the private test job's timeout, and
+          # the number before the first dispatch. Topology and default are called from
+          # one public run and attempt, so their numbers must differ: the private run's
+          # name holds the number, and a second run of one name is cancelled. Any other
+          # word leaves PRESET empty, and the step "wait" refuses it.
           PRESET=''
           if [[ -f "$AZ_DIR/preset" ]]; then PRESET=$(<"$AZ_DIR/preset"); fi
           CHECK='azure / test'
+          PRIVATE_WORKFLOW=azure-test
           TEST_JOB_TIMEOUT=$TEST_JOB_TIMEOUT_BASIC
           FIRST_SEQ=0
           case $PRESET in
@@ -241,6 +246,10 @@ jobs:
             default)
               CHECK='azure / topology'
               FIRST_SEQ=5000
+              ;;
+            legacy)
+              CHECK='azure / legacy'
+              PRIVATE_WORKFLOW=azure-legacy
               ;;
             *) PRESET='' ;;
           esac
@@ -308,6 +317,8 @@ jobs:
               deadline) printf 'failure: deadline' ;;
               killed) printf 'failure: killed' ;;
               not-tested) printf 'not tested: %s FAILED' "$value" ;;
+              not-tested-leak) printf 'not tested: %s FAILED, resources left in the test group' "$value" ;;
+              overdue) printf 'not tested: no result in time, the private run goes on' ;;
               quota) printf 'not tested: quota' ;;
               rights-not-ready) printf 'not tested: rights not ready' ;;
               runner-lost) printf 'not tested: runner lost' ;;
@@ -334,7 +345,8 @@ jobs:
           # with it. Sets REPORT_KIND to notice (success),
           # warning (cancelled), or error (failure). A part of azure-topology.yml is
           # never cancelled but fails: the cancel would stop the whole public run, and
-          # with it the other part, whose test may be running.
+          # with it the other part, whose test may be running. The same holds for
+          # azure-legacy-test.yml, whose last job posts the result.
           report() {
             local code=$1 value=${2-} number=${3-} text kind
             if ! text=$(verdict_text "$code" "$value" "$number"); then
@@ -708,17 +720,17 @@ jobs:
           }
 
           # lookup <seq> <gh_api|gh_try>: the private runs whose name is exactly
-          # "azure-test <run id>-<attempt>-<seq> <commit>", among the dispatched runs
-          # made since five minutes before this job started, on up to three pages of
-          # 100. Sets FOUND_IDS and FOUND_NUMBERS, lowest id first. Return 1 when
+          # "$PRIVATE_WORKFLOW <run id>-<attempt>-<seq> <commit>", among the dispatched
+          # runs made since five minutes before this job started, on up to three pages
+          # of 100. Sets FOUND_IDS and FOUND_NUMBERS, lowest id first. Return 1 when
           # the first page could not be read.
           lookup() {
             local seq=$1 call=$2 name since path page lines id number
             FOUND_IDS=()
             FOUND_NUMBERS=()
-            name="azure-test $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$seq $COMMIT"
+            name="$PRIVATE_WORKFLOW $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$seq $COMMIT"
             since=$(utc "$((START - 300))") || return 1
-            path="/repos/$PRIVATE_REPO/actions/workflows/azure-test.yml/runs?event=workflow_dispatch&created=%3E%3D$since&per_page=100"
+            path="/repos/$PRIVATE_REPO/actions/workflows/$PRIVATE_WORKFLOW.yml/runs?event=workflow_dispatch&created=%3E%3D$since&per_page=100"
             lines=''
             for ((page = 1; page <= 3; page++)); do
               "$call" GET "$path"
@@ -773,14 +785,18 @@ jobs:
             # hand start sends the version it named and every other event sends
             # none: the step "start" passes a version on for workflow_dispatch
             # alone. The private run accepts a version from a hand start and from no
-            # other event of this workflow.
+            # other event of this workflow. The private legacy test has inputs of its
+            # own: a mode, and neither an event nor a preset.
             version=${PROVIDER_VERSION-}
             jq -cj -n --arg commit "$COMMIT" --arg branch "$BRANCH" --arg event "$EVENT" \
               --arg version "$version" --arg run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$1" --arg preset "$PRESET" \
               --argjson details "$WITH_DETAILS" '
               {ref: "main",
-               inputs: {commit: $commit, branch: $branch, event: $event, preset: $preset,
-                        provider_version: $version, public_run: $run}}
+               inputs: (if $preset == "legacy"
+                        then {mode: "test", commit: $commit, branch: $branch,
+                              provider_version: $version, public_run: $run}
+                        else {commit: $commit, branch: $branch, event: $event, preset: $preset,
+                              provider_version: $version, public_run: $run} end)}
               + (if $details then {return_run_details: true} else {} end)' >"$AZ_DIR/payload.json"
           }
 
@@ -812,7 +828,7 @@ jobs:
               while :; do
                 payload "$seq"
                 state_write "$seq" '' true false
-                gh_api POST "/repos/$PRIVATE_REPO/actions/workflows/azure-test.yml/dispatches" "$AZ_DIR/payload.json"
+                gh_api POST "/repos/$PRIVATE_REPO/actions/workflows/$PRIVATE_WORKFLOW.yml/dispatches" "$AZ_DIR/payload.json"
                 # A 422 to a body that asks for the run's id: the field is taken to
                 # be the refused part. The same body goes once more, at once, without
                 # it, and no later POST of this job carries it.
@@ -1172,14 +1188,61 @@ jobs:
                 ] | join(" ")' "$2" 2>/dev/null
           }
 
+          # read_legacy: the result of the legacy test, from its summary, in V_CODE
+          # and V_VALUE. The tested code runs where the summary is written, so only
+          # words listed here are shown. Return: as read_verdict.
+          read_legacy() {
+            local line pass=0 fail=0 untested=0 leak=0
+            fetch_artifact "$PRIVATE_RUN" legacy-summary summary.txt || return $?
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              case $line in
+                'RESULT pass') pass=1 ;;
+                'RESULT fail') fail=1 ;;
+                'RESULT not-tested') untested=1 ;;
+                'RESULT leak') leak=1 ;;
+                *' FAILED: '*)
+                  # The first step that failed.
+                  [[ -z "$V_VALUE" ]] || continue
+                  case ${line%% *} in
+                    prepare | settings | sign-in | preflight | source | prerequisites | packages | storage | cluster | network-mode | \
+                      core-upgrade | data | expand | convert | grants | import | adopt | floating-ips | replace-nodes | scale-out | scale-in)
+                      V_VALUE=${line%% *}
+                      ;;
+                    *) V_VALUE='?' ;;
+                  esac
+                  ;;
+                *) ;;
+              esac
+            done <"$AZ_DIR/member.json"
+            rm -f "$AZ_DIR/member.json"
+            if ((fail)); then
+              V_CODE=fail
+            elif ((leak && !pass)); then
+              V_CODE=not-tested-leak
+            elif ((untested)); then
+              V_CODE=not-tested
+            elif ((leak)); then
+              V_CODE=leak
+            elif ((pass)) && [[ "${J_CONCLUSION[test]}" == success ]]; then
+              V_CODE=pass
+            else
+              return 1
+            fi
+          }
+
           # read_verdict <job>: the verdict artifact of the followed run's roles,
           # launch, or test job, through verdict_fields. Sets V_CODE, V_HASH,
-          # V_SETTLE, V_APPROVAL, and V_VALUE.
+          # V_SETTLE, V_APPROVAL, and V_VALUE. The legacy test's test job has a
+          # summary in place of the artifact.
           # Return: 0 present; 1 absent, which an artifact that breaks a rule is
           # too; 2 unreadable.
           read_verdict() {
             local job=$1 rc=0 line
             V_CODE='' V_HASH='' V_SETTLE='' V_APPROVAL='' V_VALUE=''
+            if [[ "$PRESET" == legacy && "$job" == test ]]; then
+              read_legacy || rc=$?
+              return "$rc"
+            fi
             fetch_artifact "$PRIVATE_RUN" "verdict-$job" verdict.json || rc=$?
             if ((rc != 0)); then return "$rc"; fi
             line=$(verdict_fields "$job" "$AZ_DIR/member.json") || line=''
@@ -1414,8 +1477,15 @@ jobs:
             fi
             row_5 && return 0
             # Row 6: the run is still queued or in progress: keep reading.
-            # Row 7: the run completed and no row above decided.
-            if [[ "$RUN_STATUS" == completed ]]; then final runner-lost; fi
+            # Row 7: the run completed and no row above decided. The legacy test skips
+            # its launch when it is switched off or refuses the commit.
+            if [[ "$RUN_STATUS" == completed ]]; then
+              if [[ "$PRESET" == legacy ]] && skipped launch; then
+                final launch-failed inputs
+              else
+                final runner-lost
+              fi
+            fi
             return 0
           }
 
@@ -1434,7 +1504,8 @@ jobs:
           }
 
           # watchdog_force: the test job has still not started: the run is
-          # force-cancelled, which skips its cleanup job, so the sweep is started.
+          # force-cancelled, which skips its cleanup job, so the sweep is started. The
+          # legacy test has a sweep of its own, which only a person starts.
           watchdog_force() {
             gh_try POST "/repos/$PRIVATE_REPO/actions/runs/$PRIVATE_RUN/force-cancel"
             if [[ "$HTTP_CODE" == 2?? ]]; then
@@ -1442,7 +1513,9 @@ jobs:
             else
               log "watchdog: force-cancel HTTP $HTTP_CODE"
             fi
-            if dispatch_sweep; then
+            if [[ "$PRESET" == legacy ]]; then
+              log 'watchdog: start the private legacy sweep by hand'
+            elif dispatch_sweep; then
               log 'watchdog: sweep started'
             else
               log 'watchdog: sweep not started'
@@ -1505,7 +1578,11 @@ jobs:
               if ((t >= END_OF_TIME)); then
                 # The end of time: the job reports its own conclusion.
                 cancel_unstarted
-                final queue-too-long
+                if [[ "$PRESET" == legacy && "${J_STARTED[test]-}" == 1 ]]; then
+                  final overdue
+                else
+                  final queue-too-long
+                fi
                 return 0
               fi
               rc=0
@@ -1727,7 +1804,7 @@ jobs:
             fi
             case $PRESET in
               basic) ;;
-              topology | default)
+              topology | default | legacy)
                 if [[ "$EVENT" != workflow_dispatch || -z "${PROVIDER_VERSION-}" ]]; then conclude refused; fi
                 ;;
               *) conclude refused ;;

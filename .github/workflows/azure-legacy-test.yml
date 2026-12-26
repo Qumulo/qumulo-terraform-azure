@@ -1,0 +1,76 @@
+# .github/workflows/azure-legacy-test.yml
+# Runs the legacy migration test on the commit it is started on: a cluster of the legacy module is moved to this wrapper
+# with tools/upgrade. Posts the result as the commit status "azure / legacy". Started by hand on any branch, and by
+# azure-watch.yml on main. The test is azure.yml, called with the preset legacy.
+# Never add a pull request trigger: a run takes about two hours and many vCPUs.
+name: azure-legacy-test
+run-name: azure-legacy-test ${{ inputs.provider_version }}
+on:
+  workflow_dispatch:
+    inputs:
+      provider_version:
+        type: string
+        required: true # the run's title names it, and azure-watch.sh reads the title
+        description: "X.Y.Z, a provider release"
+permissions: {}
+concurrency:
+  group: azure-legacy-test
+  cancel-in-progress: false
+jobs:
+  begin: # checks the provider version before anything is started
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # WATCH_JOB_TIMEOUT
+    permissions:
+      contents: read
+      statuses: write
+    outputs:
+      version: ${{ steps.newest.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: newest
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          IN_PROVIDER_VERSION: ${{ inputs.provider_version }}
+        run: ci/azure-watch.sh newest
+      - id: pending
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.newest.outputs.version }}
+        run: ci/azure-watch.sh status pending legacy
+  legacy:
+    needs: begin
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/azure.yml # zizmor: ignore[self-repository] of the same commit
+    with:
+      preset: legacy
+      provider_version: ${{ needs.begin.outputs.version }}
+    secrets:
+      CI_DISPATCH_PRIVATE_KEY: ${{ secrets.CI_DISPATCH_PRIVATE_KEY }}
+  report: # after every outcome; without a version nothing was started and no status was posted
+    needs: [begin, legacy]
+    if: ${{ always() && needs.begin.outputs.version != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # WATCH_JOB_TIMEOUT
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: final
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.begin.outputs.version }}
+          RESULT: ${{ needs.legacy.result }}
+          CODE: ${{ needs.legacy.outputs.code }}
+          TEXT: ${{ needs.legacy.outputs.text }}
+        run: ci/azure-watch.sh status final legacy
