@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016  # jq's own variables, in single quotes
 #
-# The topology and provider side of the Azure test, beside the workflow azure.yml.
+# The side of the Azure tests beside the workflow azure.yml: topology, provider releases, and the legacy migration test.
 #
 #   azure-watch.sh newest           the provider version to test: the one IN_PROVIDER_VERSION names,
 #                                   or the newest release. Writes version=X.Y.Z to GITHUB_OUTPUT.
 #   azure-watch.sh status pending   posts the commit status "azure / topology" on GITHUB_SHA
 #   azure-watch.sh status final     the same with the result of both parts: RESULT (of the job), CODE, and TEXT
 #                                   of topology, DEFAULT_RESULT, DEFAULT_CODE, and DEFAULT_TEXT of the default deploy
+#   azure-watch.sh status pending legacy, status final legacy
+#                                   the same for the commit status "azure / legacy", of one test: RESULT, CODE, TEXT
 #   azure-watch.sh pass             one pass of the watch on main: keeps the issue about failed runs,
 #                                   and starts at most one run
 #
-# "status" also reads VERSION, the provider version. All but "newest" need GH_TOKEN, the job's own token.
+# "status" also reads VERSION, the provider version. All but "newest" need GH_TOKEN, the job's own token. "pass" reads
+# LEGACY_AUTO, the repository variable AZURE_LEGACY_AUTO.
 #
 # What a pass starts, always by a workflow_dispatch on main, and only while no such run is unfinished:
 #   1. the newest provider release, when no run "azure X.Y.Z" is on main: azure.yml with that version;
@@ -22,8 +25,21 @@
 #      commit today. A commit that was not tested, status error, is tried again the next evening. Nor does it
 #      start when an earlier commit has passed or failed with that release and only documentation changed since.
 #      When that is not certain, it starts. A failure whose other part was not tested does not count for this.
-# A run counts as a start whatever its end, so a cancelled one is not started again; the issue names it.
-# The run titles and the commit statuses are the only memory. A list that cannot be read starts nothing.
+# When these start nothing, or GitHub refuses the start: azure-legacy-test.yml with the newest release whose files are
+# there. Of these lines the first one that applies decides:
+#   1. LEGACY_AUTO is not "on": nothing;
+#   2. such a run is unfinished, on any branch: nothing. An unfinished run of the other two does not matter;
+#   3. the head commit has passed or failed with that version: nothing;
+#   4. the newest runs on main with it ended without a result: a start at once when tools/upgrade changed since the
+#      newest of them, otherwise one a day after it, and after two in a row none: a person starts the next;
+#   5. an earlier commit has passed or failed with it: a start only when tools/upgrade changed since the newest such
+#      commit. A fix elsewhere after a failure is started by hand;
+#   6. no run with it is on main: a start.
+# A commit that passed or failed keeps that result when a later run on it ends without one.
+# Documentation and tools/upgrade/tests do not count as a change of tools/upgrade.
+# For azure.yml and azure-topology.yml a run counts as a start whatever its end, so a cancelled one is not started
+# again; the issue names it. The run titles and the commit statuses are the only memory. A list that cannot be read
+# starts nothing; that of the legacy test stops that test alone.
 #
 # Exit: 0 done; 1 something could not be read, started, or written; 64 usage error.
 
@@ -41,11 +57,14 @@ readonly LOOKUP_POLL=10              # LOOKUP_POLL, seconds: between tries, and 
 readonly PROVIDER_ANSWER_MAX=1000000 # PROVIDER_ANSWER_MAX, bytes: of one answer of the provider registry
 readonly DAILY_FROM_HOUR=22          # DAILY_FROM_HOUR, hour: US Pacific time, from which the daily topology may start
 readonly DAILY_UNTIL_HOUR=3          # DAILY_UNTIL_HOUR, hour: the next morning, from which it may not
+readonly LEGACY_RETRY_AFTER=24       # LEGACY_RETRY_AFTER, hours: from a legacy run without a result to the next try
+readonly LEGACY_TRIES_MAX=2          # LEGACY_TRIES_MAX, runs: without a result in a row, past which a person starts the next
 readonly DAILY_STARTS_MAX=3          # DAILY_STARTS_MAX, runs: of one workflow on main in 24 hours, whoever started them
 
 readonly REGISTRY='https://qumulo-terraform-registry.s3.us-east-1.amazonaws.com/v1/providers/qumulo/qumulo'
 readonly VERSION_RE='^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$'
 readonly CONTEXT='azure / topology'
+readonly LEGACY_CONTEXT='azure / legacy'
 readonly STATUS_TEXT_MAX=140 # characters: GitHub's limit for the text of a status
 readonly BOT='github-actions[bot]'
 readonly ZONE='America/Los_Angeles'
@@ -61,7 +80,7 @@ trap 'if [[ -n "$WORK" ]]; then rm -rf -- "$WORK"; fi' EXIT
 PROBLEM=0
 
 usage() {
-  printf 'usage: azure-watch.sh newest | status pending|final | pass\n' >&2
+  printf 'usage: azure-watch.sh newest | status pending|final [legacy] | pass\n' >&2
   exit 64
 }
 
@@ -254,38 +273,45 @@ both_parts() {
   STATUS_TEXT=$name${text:0:most}$rest
 }
 
-# command_status pending|final
+# command_status pending|final [<context>]: of azure-topology.yml's two parts, or of the one test of another context.
 command_status() {
-  local state=pending text='running' tail body
+  local state=pending text='running' context=${2:-$CONTEXT} tail body
   if [[ ! "${VERSION-}" =~ $VERSION_RE || ! "${GITHUB_SHA-}" =~ ^[0-9a-f]{40}$ || ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]{0,19}$ ]]; then
     problem 'no version, commit, or run to post a status for'
     return 0
   fi
   tail="; provider $VERSION"
   if [[ "$1" == final ]]; then
-    both_parts "$((STATUS_TEXT_MAX - ${#tail}))"
-    state=$STATE text=$STATUS_TEXT
+    if [[ "$context" == "$CONTEXT" ]]; then
+      both_parts "$((STATUS_TEXT_MAX - ${#tail}))"
+      state=$STATE text=$STATUS_TEXT
+    else
+      read_part "${RESULT-}" "${CODE-}" "${TEXT-}"
+      state=$PART_STATE text=$PART_TEXT
+    fi
   fi
-  body=$(jq -cn --arg state "$state" --arg context "$CONTEXT" --arg text "$text$tail" \
+  body=$(jq -cn --arg state "$state" --arg context "$context" --arg text "$text$tail" \
     --arg url "$WEB/$REPO/actions/runs/$GITHUB_RUN_ID" '{state: $state, context: $context, description: $text, target_url: $url}')
   call "$STATUS_READ_TRIES" POST "/statuses/$GITHUB_SHA" "$body"
   if [[ "$CODE_HTTP" == 201 ]]; then
-    say "$CONTEXT: $state, $text$tail"
+    say "$context: $state, $text$tail"
   else
     problem "the status could not be posted (HTTP $CODE_HTTP)"
   fi
 }
 
-# read_status <commit> <version>: STATUS, the state of the newest final status of that commit and version, or none.
+# read_status <commit> <version> [<context>]: STATUS, the state of the newest final status of that commit and version, or none.
+# Of the legacy test, the newest that passed or failed, if there is one: a run without a result takes no result away.
 # HALF is 1 when its text says, in the words of both_parts, that the other part was not tested, otherwise 0.
 # Return 1 when the statuses could not be read.
 STATUS=none HALF=0
 read_status() {
   local answer
   list "/commits/$1/statuses" '' "$WORK/statuses" || return 1
-  answer=$(jq -r --arg context "$CONTEXT" --arg bot "$BOT" --arg tail "; provider $2" '
+  answer=$(jq -r --arg context "${3:-$CONTEXT}" --arg legacy "$LEGACY_CONTEXT" --arg bot "$BOT" --arg tail "; provider $2" '
     [.[] | select(.context == $context and .creator.login == $bot and .state != "pending")
-         | select(.description | strings | endswith($tail))] | sort_by(.id) | last
+         | select(.description | strings | endswith($tail))] | sort_by(.id)
+    | (if $context == $legacy then map(select(.state | IN("success", "failure"))) | last else null end) // last
     | if . == null then "none 0" else "\(.state) \(if .description | endswith(" not tested" + $tail) then 1 else 0 end)" end' \
     "$WORK/statuses" 2>/dev/null) || return 1
   read -r STATUS HALF <<<"$answer"
@@ -313,6 +339,8 @@ has_run() {
 
 # start <workflow file> <version>: one dispatch, never repeated: when its answer is lost, the next pass finds
 # the run in the list, or none. The pass stays until the list shows the run, so that a pass right after it does.
+# STARTED is 1 when there may be a run, 0 when the start was refused.
+STARTED=0
 start() {
   local file=$1 version=$2 now count try
   now=$(date -u +%s)
@@ -321,12 +349,14 @@ start() {
     say "$file with provider $version not started: $count runs on main in the last 24 hours"
     return 0
   fi
+  STARTED=1
   call 1 POST "/actions/workflows/$file/dispatches" "$(jq -cn --arg version "$version" '{ref: "main", inputs: {provider_version: $version}}')"
   case $CODE_HTTP in
     2??) say "started $file with provider $version" ;;
     000 | 5??) problem "the start of $file with provider $version got no clear answer (HTTP $CODE_HTTP)" ;;
     *)
       problem "the start of $file with provider $version was refused (HTTP $CODE_HTTP)"
+      STARTED=0
       return 0
       ;;
   esac
@@ -394,11 +424,11 @@ is_documentation() {
   esac
 }
 
-# only_documentation_since <from> <to>: return 0 when <to> is ahead of <from> and every path changed between them is
-# documentation, the old name of a renamed file too. Return 1 otherwise, and whenever it is not certain.
-only_documentation_since() {
-  local state base count path
-  local -a paths
+# changed_since <from> <to>: PATHS, every path changed between them, the old name of a renamed file too. Return: 1 when
+# the list is not certain to be whole, or <to> is not ahead of <from>; 2 when it could not be read.
+PATHS=()
+changed_since() {
+  local state base count
   # The page is one of commits. The files are all on the first one, but GitHub lists no more than 300.
   call "$STATUS_READ_TRIES" GET "/compare/$1...$2?per_page=1&page=1"
   # A line break in a name becomes a "?", which changes nothing for the patterns.
@@ -407,18 +437,54 @@ only_documentation_since() {
     "\(.files | if type == "array" then length else error("no list") end) \(.status | text) \(.merge_base_commit.sha | text)",
     (.files[] | (.filename | text), (if .status == "renamed" or .previous_filename != null then .previous_filename | text else empty end))' \
     "$WORK/answer" >"$WORK/changed" 2>/dev/null; then
-    problem "the changes since $1 could not be read (HTTP $CODE_HTTP); they count as more than documentation"
+    problem "the changes since $1 could not be read (HTTP $CODE_HTTP)"
+    if [[ "$CODE_HTTP" == 404 ]]; then return 1; fi
+    return 2
+  fi
+  mapfile -t PATHS <"$WORK/changed"
+  read -r count state base <<<"${PATHS[0]}"
+  PATHS=("${PATHS[@]:1}")
+  if [[ "$state" != ahead || "$base" != "$1" ]] || ((count >= 300)); then
+    say "the changes since $1 are not certain ($state, $count files)"
     return 1
   fi
-  mapfile -t paths <"$WORK/changed"
-  read -r count state base <<<"${paths[0]}"
-  if [[ "$state" != ahead || "$base" != "$1" ]] || ((count == 0 || count >= 300)); then
-    say "the changes since $1 are not certain ($state, $count files): they count as more than documentation"
+}
+
+# only_documentation_since <from> <to>: return 0 when every path changed between them is documentation. Return 1
+# otherwise, and whenever it is not certain.
+only_documentation_since() {
+  local path
+  changed_since "$1" "$2" || return 1
+  if ((${#PATHS[@]} == 0)); then
+    say "the changes since $1 are not certain (0 files)"
     return 1
   fi
-  for path in "${paths[@]:1}"; do
+  for path in "${PATHS[@]}"; do
     is_documentation "$path" || return 1
   done
+}
+
+# upgrade_changed_since <from> <to>: return 0 when a file of tools/upgrade changed that is neither documentation nor one
+# of its tests, or when that is not certain; 1 when none did; 2 when the changes could not be read.
+upgrade_changed_since() {
+  local path rc=0
+  changed_since "$1" "$2" || rc=$?
+  case $rc in 1) return 0 ;; 2) return 2 ;; *) ;; esac
+  for path in "${PATHS[@]}"; do
+    if [[ "$path" == tools/upgrade/* && "$path" != tools/upgrade/tests/* ]] && ! is_documentation "$path"; then return 0; fi
+  done
+  return 1
+}
+
+# read_head: HEAD, the head of main.
+HEAD=''
+read_head() {
+  call "$STATUS_READ_TRIES" GET /branches/main
+  HEAD=$(jq -r '.commit.sha | strings' "$WORK/answer" 2>/dev/null) || HEAD=''
+  if [[ "$CODE_HTTP" != 200 || ! "$HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+    problem "the head of main could not be read (HTTP $CODE_HTTP); nothing started"
+    return 1
+  fi
 }
 
 # start_one <CUT of azure.yml's list> <CUT of azure-topology.yml's>: the pass's one start, by the rules at the top.
@@ -433,12 +499,8 @@ start_one() {
     problem 'the provider releases could not be read; nothing started'
     return 0
   fi
-  call "$STATUS_READ_TRIES" GET /branches/main
-  head=$(jq -r '.commit.sha | strings' "$WORK/answer" 2>/dev/null) || head=''
-  if [[ "$CODE_HTTP" != 200 || ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-    problem "the head of main could not be read (HTTP $CODE_HTTP); nothing started"
-    return 0
-  fi
+  read_head || return 0
+  head=$HEAD
   if ! read_status "$head" "$AVAILABLE"; then
     problem "the statuses of main could not be read (HTTP $CODE_HTTP); nothing started"
     return 0
@@ -489,6 +551,90 @@ start_one() {
   fi
 }
 
+# legacy_history <version>: from the runs on main with that version, the newest first: LAST, the commit of the newest one
+# that passed or failed, and LAST_STATE; TRIES, how many newer ones ended without a result; TRIED and TRIED_AT, the
+# commit and the start of the newest of those. Looks at ten runs. Return 1 when a status could not be read.
+LAST='' LAST_STATE='' TRIES=0 TRIED='' TRIED_AT=0
+legacy_history() {
+  local sha created found
+  LAST='' LAST_STATE='' TRIES=0 TRIED='' TRIED_AT=0
+  found=$(jq -r --arg title "azure-legacy-test $1" '[.[] | select(.branch == "main" and .title == $title)][:10][]
+    | "\(.sha) \(.created)"' "$WORK/azure-legacy-test.yml") || return 1
+  while read -r sha created; do
+    [[ -n "$sha" ]] || return 0
+    read_status "$sha" "$1" "$LEGACY_CONTEXT" || return 1
+    if [[ "$STATUS" == success || "$STATUS" == failure ]]; then
+      LAST=$sha LAST_STATE=$STATUS
+      return 0
+    fi
+    if ((!TRIES)); then TRIED=$sha TRIED_AT=$created; fi
+    TRIES=$((TRIES + 1))
+  done <<<"$found"
+}
+
+# start_legacy <CUT of the list>: starts the legacy migration test when one is due, by the rules at the top. It has a
+# place of its own in Azure, so it runs beside the other two.
+start_legacy() {
+  local cut=$1 version same=1
+  if [[ "${LEGACY_AUTO-}" != on ]]; then
+    say 'legacy: switched off (AZURE_LEGACY_AUTO)'
+    return 0
+  fi
+  if jq -e 'any(.[]; .status != "completed")' "$WORK/azure-legacy-test.yml" >/dev/null; then
+    say 'legacy: a run is not finished'
+    return 0
+  fi
+  if [[ -z "$AVAILABLE" ]] && ! find_available; then
+    problem 'legacy: the provider releases could not be read'
+    return 0
+  fi
+  version=$AVAILABLE
+  read_head || return 0
+  if ! read_status "$HEAD" "$version" "$LEGACY_CONTEXT"; then
+    problem "legacy: the statuses of main could not be read (HTTP $CODE_HTTP)"
+    return 0
+  fi
+  if [[ "$STATUS" == success || "$STATUS" == failure ]]; then
+    say "legacy: $HEAD has a result with provider $version: $STATUS"
+    return 0
+  fi
+  if ! legacy_history "$version"; then
+    problem "legacy: the earlier results could not be read (HTTP $CODE_HTTP)"
+    return 0
+  fi
+
+  if ((TRIES)); then
+    # The newest run has no result. A newer change of the tool is tested at once, the same one after a while.
+    if [[ "$TRIED" != "$HEAD" ]]; then
+      same=0
+      upgrade_changed_since "$TRIED" "$HEAD" || same=$?
+      ((same != 2)) || return 0
+    fi
+    if ((same)); then
+      if ((TRIES >= LEGACY_TRIES_MAX)); then
+        say "legacy: $TRIES runs in a row gave no result with provider $version; start the next by hand"
+        return 0
+      fi
+      if (($(date -u +%s) - TRIED_AT < LEGACY_RETRY_AFTER * 3600)); then
+        say "legacy: a run without a result began in the last $LEGACY_RETRY_AFTER hours"
+        return 0
+      fi
+    fi
+  elif [[ -n "$LAST" ]]; then
+    same=0
+    upgrade_changed_since "$LAST" "$HEAD" || same=$?
+    ((same != 2)) || return 0
+    if ((same)); then
+      say "legacy: nothing to test since $LAST: $LAST_STATE with provider $version"
+      return 0
+    fi
+  elif ((cut)); then
+    problem 'too many runs of azure-legacy-test.yml to read; nothing started'
+    return 0
+  fi
+  start azure-legacy-test.yml "$version"
+}
+
 # ---------------------------------------------------------------------------
 # The issue
 # ---------------------------------------------------------------------------
@@ -496,7 +642,8 @@ start_one() {
 # newest_result <workflow file>: NEWEST, "<state> <run id> <attempt> <commit> <provider version or newest>" of the
 # newest run on main that says something, or nothing. The states:
 #   passed, failed   its end. A push that changed documentation alone passed without a test and does not count.
-#   cancelled        a hand start for a named version that no other run gave a result for
+#   cancelled        a hand start for a named version that no other run gave a result for. Of azure-legacy-test.yml:
+#                    that none gave one for on the same commit
 #   again            started again, and not finished or cancelled: its last result no longer holds
 # A run for a version that is not listed, or older than one that has a state here, does not count.
 # Return 1 when something could not be read.
@@ -505,15 +652,16 @@ newest_result() {
   local state id event rest try
   local -a files=("$WORK/$1")
   if [[ "$1" == azure.yml ]]; then files+=("$WORK/pushes"); fi
-  jq -s --rawfile sorted "$WORK/sorted" '
+  jq -s --arg file "$1" --rawfile sorted "$WORK/sorted" '
     [add[] | select(.branch == "main") | .version = (if .event == "push" then "newest"
-        else (.title | strings | (capture("\\Aazure(-topology)? (?<v>[0-9]+\\.[0-9]+\\.[0-9]+)\\z").v // "newest")) end)]
-    | [.[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure")) | .version] as $ended
+        else (.title | strings | (capture("\\Aazure(-topology|-legacy-test)? (?<v>[0-9]+\\.[0-9]+\\.[0-9]+)\\z").v // "newest")) end)]
+    | def tested: if $file == "azure-legacy-test.yml" then "\(.version) \(.sha)" else .version end;
+      [.[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure")) | tested] as $ended
     | [.[] | .state = (
         if .status != "completed" then (if .attempt > 1 then "again" else empty end)
         elif .conclusion == "success" then "passed"
         elif .conclusion | IN("failure", "timed_out", "startup_failure") then "failed"
-        elif .conclusion == "cancelled" and .version != "newest" and (.version | IN($ended[]) | not) then "cancelled"
+        elif .conclusion == "cancelled" and .version != "newest" and (tested | IN($ended[]) | not) then "cancelled"
         elif .conclusion == "cancelled" and .attempt > 1 then "again"
         else empty end)]
     | [.[].version] as $named
@@ -537,13 +685,16 @@ newest_result() {
   return 1
 }
 
-# keep_issue: a newest run of either workflow that failed, or was cancelled, opens the one issue, or is a comment on
-# the open one, once an attempt; when both passed, the issue is closed. Only the issues this repository's workflows
-# opened count.
+# keep_issue: a newest run of one of the workflows that failed, or was cancelled, opens the one issue, or is a comment on
+# the open one, once an attempt; when all passed, the issue is closed. Only the issues this repository's workflows
+# opened count. LEGACY_READ is 0 when the runs of the legacy test could not be read: then the issue stays open.
+LEGACY_READ=1
 keep_issue() {
   local file state id attempt sha version number open text='' lines='' line key note passes=0 again=0
   local -a failed=()
-  for file in azure.yml azure-topology.yml; do
+  if ((!LEGACY_READ)); then again=1; fi
+  for file in azure.yml azure-topology.yml azure-legacy-test.yml; do
+    if [[ "$file" == azure-legacy-test.yml ]] && ((!LEGACY_READ)); then continue; fi
     if ! newest_result "$file"; then
       problem "the results of $file could not be read; the issue is left as it is"
       return 0
@@ -618,7 +769,7 @@ keep_issue() {
 }
 
 command_pass() {
-  local basic_cut topology_cut
+  local basic_cut topology_cut legacy_cut=0
   if ! runs azure.yml workflow_dispatch '&branch=main' azure.yml; then
     problem "the runs of azure.yml could not be read (HTTP $CODE_HTTP); nothing started"
     return 0
@@ -638,13 +789,21 @@ command_pass() {
     problem 'the provider releases could not be read; nothing started'
     return 0
   fi
+  # Last, since its failure stops the legacy test alone, and leaves the issue open.
+  if runs azure-legacy-test.yml workflow_dispatch '' azure-legacy-test.yml; then
+    legacy_cut=$CUT
+  else
+    problem "the runs of azure-legacy-test.yml could not be read (HTTP $CODE_HTTP)"
+    LEGACY_READ=0
+  fi
   keep_issue
   start_one "$basic_cut" "$topology_cut"
+  if ((LEGACY_READ && !STARTED)); then start_legacy "$legacy_cut"; fi
 }
 
 main() {
   local command="$*"
-  [[ "$command" =~ ^(newest|status\ (pending|final)|pass)$ ]] || usage
+  [[ "$command" =~ ^(newest|status\ (pending|final)(\ legacy)?|pass)$ ]] || usage
   if [[ "$command" != newest && (-z "$TOKEN" || ! "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$) ]]; then
     printf 'azure-watch.sh: GH_TOKEN or GITHUB_REPOSITORY is missing\n' >&2
     exit 64
@@ -654,6 +813,8 @@ main() {
     newest) command_newest ;;
     'status pending') command_status pending ;;
     'status final') command_status final ;;
+    'status pending legacy') command_status pending "$LEGACY_CONTEXT" ;;
+    'status final legacy') command_status final "$LEGACY_CONTEXT" ;;
     pass) command_pass ;;
   esac
   exit "$PROBLEM"

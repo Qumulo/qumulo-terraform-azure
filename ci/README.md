@@ -400,12 +400,13 @@ Needs only bash, coreutils, grep, sed and awk. Prints a pass/fail count; exits 1
 
 ## Azure tests: `azure-watch.sh` and the workflows
 
-Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there is one copy of the code.
+Three workflows test a commit on Azure. All use the job of `azure.yml`, so there is one copy of the code.
 
 | Workflow | Starts | Tests | Result |
 |---|---|---|---|
 | `azure.yml` | pull request that is not a draft, push to `main`, by hand | the basic lifecycle | the check `azure / test` |
 | `azure-topology.yml` | by hand on any branch | node count, zone and VM size changes, and the SSH key rotation; beside it, a deployment of one node without NeuralSearch and without optional steps | the commit status `azure / topology` |
+| `azure-legacy-test.yml` | by hand on any branch, and by `azure-watch.yml` on `main` | the legacy migration: a cluster of the legacy module moves to this wrapper with `tools/upgrade`, and the wrapper then changes it | the commit status `azure / legacy` |
 
 - **Start topology by hand:** `gh workflow run azure-topology.yml --ref <branch> [-f provider_version=X.Y.Z]`.
   Without a version it takes the newest provider release. The branch must contain the workflow.
@@ -428,10 +429,41 @@ Two workflows test a commit on Azure. Both use the job of `azure.yml`, so there 
 `azure-watch.sh newest` finds the provider version, and `azure-watch.sh status` posts the commit status. The
 head of the script describes both. The script needs bash, curl, and jq.
 
+### The legacy migration test: `azure-legacy-test.yml`
+
+- **Start it by hand:** `gh workflow run azure-legacy-test.yml --ref <branch> -f provider_version=X.Y.Z`. The
+  version is required. On a pull request this is the only way: the test never starts there by itself. The branch
+  must contain the workflow. A run takes about two hours and many vCPUs.
+- **One at a time:** a second run waits for the first. GitHub keeps one waiting run: starting a third cancels
+  the one that waits.
+- **An older commit of `main`:** make a branch at it and start the test there.
+- **The status** is `success` when the test passed, `failure` when the tested code failed or left something
+  behind, and `error` when there is no result. These texts of an `error` need a person:
+
+  | Text | Meaning |
+  |---|---|
+  | `launch failed (groups)` | The test group is not empty or cannot be read. It probably needs a sweep |
+  | `launch failed (usage)` | Too little quota, or the quota cannot be read |
+  | `launch failed (inputs)` | The test is switched off, the commit was refused, or a value is missing |
+  | `<step> FAILED, resources left in the test group` | The test ended before it could test the wrapper, and its cleanup did not finish. The group needs a sweep |
+  | `no result in time` | The private run goes on. Look at its result there |
+
+- **What a `success` does not cover:** the step `grants`, which this test always skips.
+- **For a release gate:** the status alone is not enough, because any writer can post one of this name. Follow
+  its link and require all of these of the run:
+  - its workflow path is `.github/workflows/azure-legacy-test.yml`
+  - its event is `workflow_dispatch`
+  - its `head_branch` is `main`
+  - its `head_sha` is the release commit
+  - its conclusion is `success`
+
+  A run on a branch made at an older commit does not meet the third. So start the test for a release before the
+  next merge. Don't make the status a required check of pull requests: every merge would wait for it.
+
 ### The schedule: `azure-watch.yml`
 
-Once an hour `azure-watch.sh pass` starts at most one run on `main`, and none while an earlier one is
-unfinished:
+Once an hour `azure-watch.sh pass` starts at most one run on `main`. The first two rules start none while an
+earlier run of `azure.yml` or `azure-topology.yml` is unfinished:
 
 1. For a new provider release: `azure.yml` with that version, then `azure-topology.yml`. Each is started once
    for a release, also when it fails or is cancelled. Only the highest version listed counts as new: one that a
@@ -453,6 +485,19 @@ unfinished:
    more changed. What counts as documentation is the rule of the step `docs` in `azure.yml`. `azure-watch.sh`
    holds a copy of it: change both together. This does not apply to a new provider release or to a start by
    hand.
+3. When the first two start nothing, or GitHub refuses their start: `azure-legacy-test.yml` with the newest
+   release whose files are there, while the repository variable `AZURE_LEGACY_AUTO` is `on` and no run of this
+   workflow is unfinished on any branch. It runs beside the other two. It starts:
+   - for a new provider release;
+   - after a change of `tools/upgrade` since the last commit on `main` that passed or failed with that release.
+     Documentation and `tools/upgrade/tests` do not count. When the changes are not certain, for example because
+     `main` was rewritten or 300 files or more changed, it starts;
+   - again after a run without a result: at once when `tools/upgrade` changed since, otherwise 24 hours after
+     that run began. After two such runs in a row a person starts the next. A commit that passed or failed
+     keeps that result when a later run on it ends without one, so it is not tested again by itself.
+
+   A failure counts as a result. So a fix outside `tools/upgrade` after a failure is not tested by itself: start
+   the test by hand.
 
 After three runs of a workflow on `main` in 24 hours, whoever started them, it starts no more of that
 workflow. GitHub can start a scheduled run late or leave one out; the next pass then does the work.
@@ -460,15 +505,19 @@ workflow. GitHub can start a scheduled run late or leave one out; the next pass 
 It also keeps the issue "Azure tests failed on main". Pushes to `main` count for it, and so do runs started
 by hand there:
 
-- When the newest run of either workflow fails, it opens the issue, or adds a comment to the open one.
+- When the newest run of one of the three workflows fails, it opens the issue, or adds a comment to the open one.
 - A cancelled run for a named provider version is reported too, when that version has no other result: it is
   not started again. Re-run it, for example once a role change is approved. (A topology run that waits for
-  that approval fails, and is reported as a failed one.)
-- It closes the issue when the newest run of both has passed, and not while that run is being run again.
+  that approval fails, and is reported as a failed one.) A cancelled legacy run is reported when that version has
+  no other result on the same commit; the watch may start that test again.
+- A legacy run without a result is reported as a failed one.
+- It closes the issue when the newest run of each has passed, and not while that run is being run again, nor when
+  the runs of the legacy test cannot be read. A workflow without a run on `main` does not count.
 - A push that changed only documentation does not count, nor does a run with an older provider version than one
   already tested.
 
-- **To stop it:** disable the workflow `azure-watch` on the Actions page.
+- **To stop it:** disable the workflow `azure-watch` on the Actions page. To stop only the legacy test's starts,
+  unset the repository variable `AZURE_LEGACY_AUTO`.
 - **To run a pass now:** `gh workflow run azure-watch.yml --ref main`.
 - **After 60 days without activity in the repository** GitHub disables the schedule. Enable it again on the
   Actions page.

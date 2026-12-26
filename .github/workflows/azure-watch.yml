@@ -1,6 +1,7 @@
 # .github/workflows/azure-watch.yml
-# Every hour: starts the Azure tests of a new provider release and the daily topology on main, at most one run a pass,
-# and keeps one issue about failed runs. ci/azure-watch.sh holds the rules. It never sees the dispatch key.
+# Every hour: starts the Azure tests of a new provider release, the daily topology, and the legacy migration test on
+# main, at most one run a pass, and keeps one issue about failed runs. ci/azure-watch.sh holds the rules. It never sees
+# the dispatch key.
 name: azure-watch
 on:
   schedule:
@@ -18,7 +19,7 @@ jobs:
     permissions:
       contents: read
       statuses: read
-      actions: write # lists the runs, and starts azure.yml and azure-topology.yml on main
+      actions: write # lists the runs, and starts azure.yml, azure-topology.yml and azure-legacy-test.yml on main
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,4 +30,5 @@ jobs:
         shell: bash --noprofile --norc -euo pipefail {0}
         env:
           GH_TOKEN: ${{ github.token }}
+          LEGACY_AUTO: ${{ vars.AZURE_LEGACY_AUTO }}
         run: ci/azure-watch.sh pass
